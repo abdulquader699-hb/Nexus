@@ -84,10 +84,14 @@ test.describe("NEXUS Phase 1 UI & Navigation Verification", () => {
     // Create real project and verify reload persistence
     await page.getByLabel("Project name").fill("Phase 1 Verification Project");
     await page.getByRole("button", { name: "Create project" }).click();
-    await expect(page.getByText("Phase 1 Verification Project").first()).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Phase 1 Verification Project", exact: true })
+    ).toBeVisible();
 
     await page.reload({ waitUntil: "networkidle" });
-    await expect(page.getByText("Phase 1 Verification Project").first()).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Phase 1 Verification Project", exact: true })
+    ).toBeVisible();
 
     const overflow = await page.evaluate(() => {
       return document.documentElement.scrollWidth > document.documentElement.clientWidth;
@@ -124,7 +128,9 @@ test.describe("NEXUS Phase 1 UI & Navigation Verification", () => {
     await page.getByLabel("Password").fill(password);
     await page.getByRole("button", { name: "Sign in" }).click();
     await page.waitForURL("**/app");
-    await expect(page.getByText("Phase 1 Verification Project").first()).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Phase 1 Verification Project", exact: true })
+    ).toBeVisible();
     await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
 
     expect(consoleErrors).toEqual([]);

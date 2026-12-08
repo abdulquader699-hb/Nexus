@@ -4,12 +4,20 @@ import * as schema from "./schema.js";
 
 export type NexusDatabase = NodePgDatabase<typeof schema>;
 
-export function createDbPool(connectionString: string): Pool {
+export interface DbPoolOptions {
+  /** Optional PostgreSQL role to activate per session (e.g. "nexus_app" for NOBYPASSRLS enforcement). */
+  role?: string;
+  max?: number;
+}
+
+export function createDbPool(connectionString: string, opts?: DbPoolOptions): Pool {
+  const safeRole = opts?.role && /^[a-z_][a-z0-9_]*$/i.test(opts.role) ? opts.role : undefined;
   return new Pool({
     connectionString,
-    max: 10,
+    max: opts?.max ?? 10,
     idleTimeoutMillis: 15_000,
     connectionTimeoutMillis: 5_000,
+    ...(safeRole ? { options: `-c role=${safeRole}` } : {}),
   });
 }
 

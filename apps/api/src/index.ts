@@ -5,7 +5,7 @@ import { loadRootEnvFile, parseApiEnv } from "./env.js";
 async function main() {
   loadRootEnvFile();
   const env = parseApiEnv();
-  const pool = createDbPool(env.DATABASE_URL);
+  const pool = createDbPool(env.DATABASE_URL, { role: "nexus_app" });
   const db = createDbClient(pool);
   const app = await buildApp({ env, db, pool });
 

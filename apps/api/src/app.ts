@@ -39,7 +39,7 @@ import {
   WorkspaceSettingsSchema,
 } from "@nexus/shared-types";
 import { createAuth } from "./auth.js";
-import type { ApiEnv } from "./env.js";
+import { resolveAllowedWebOrigins, type ApiEnv } from "./env.js";
 
 export interface BuildAppOptions {
   env: ApiEnv;
@@ -89,7 +89,7 @@ export async function buildApp({ env, db, pool }: BuildAppOptions): Promise<Fast
   });
 
   await app.register(cors, {
-    origin: [env.WEB_ORIGIN],
+    origin: resolveAllowedWebOrigins(env),
     credentials: true,
     methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],

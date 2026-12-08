@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Writable } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { Pool } from "pg";
+import type { Pool } from "pg";
 import { createDbClient, createDbPool, runMigrations } from "@nexus/db";
 import { buildApp } from "./app.js";
 import { loadRootEnvFile, parseApiEnv } from "./env.js";
@@ -43,7 +43,7 @@ describe("NEXUS API core contract & log redaction (no DB required)", () => {
       WEB_ORIGIN: "http://localhost:3000",
       LOG_LEVEL: "silent",
     });
-    pool = createDbPool(env.DATABASE_URL);
+    pool = createDbPool(env.DATABASE_URL, { role: "nexus_app" });
     const db = createDbClient(pool);
     app = await buildApp({ env, db, pool });
   });
@@ -136,7 +136,7 @@ describe.skipIf(!dbAvailable)("NEXUS API + PostgreSQL + Better Auth + RLS + Tena
       WEB_ORIGIN: "http://localhost:3000",
       LOG_LEVEL: "silent",
     });
-    pool = createDbPool(env.DATABASE_URL);
+    pool = createDbPool(env.DATABASE_URL, { role: "nexus_app" });
     const db = createDbClient(pool);
     app = await buildApp({ env, db, pool });
   });
@@ -323,8 +323,8 @@ describe.skipIf(!dbAvailable)("NEXUS API + PostgreSQL + Better Auth + RLS + Tena
     const me2 = await app.inject({ method: "GET", url: "/api/v1/me", headers: { cookie: cookie2 } });
     const ws2 = me2.json().workspaces[0].id as string;
 
-    // Single-connection pool proves same underlying PG backend does not leak SET LOCAL state
-    const singlePool = new Pool({ connectionString: testDbUrl!, max: 1 });
+    // Single-connection pool as NOBYPASSRLS role proves same underlying PG backend does not leak SET LOCAL state
+    const singlePool = createDbPool(testDbUrl!, { role: "nexus_app", max: 1 });
     try {
       // Unscoped SELECT without setting app.current_workspace_id must return 0 rows
       const unscoped = await singlePool.query("SELECT id FROM projects");

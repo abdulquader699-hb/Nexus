@@ -8,7 +8,7 @@ import {
   verification,
   type NexusDatabase,
 } from "@nexus/db";
-import type { ApiEnv } from "./env.js";
+import { resolveAllowedWebOrigins, type ApiEnv } from "./env.js";
 
 export function createAuth(db: NexusDatabase, env: ApiEnv) {
   return betterAuth({
@@ -24,7 +24,7 @@ export function createAuth(db: NexusDatabase, env: ApiEnv) {
     basePath: "/api/v1/auth",
     secret: env.BETTER_AUTH_SECRET,
     baseURL: env.BETTER_AUTH_URL,
-    trustedOrigins: [env.WEB_ORIGIN],
+    trustedOrigins: resolveAllowedWebOrigins(env),
     emailAndPassword: {
       enabled: true,
       minPasswordLength: 8,

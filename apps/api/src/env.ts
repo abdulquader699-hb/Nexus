@@ -36,3 +36,21 @@ export function parseApiEnv(overrides?: Partial<Record<string, string>>): ApiEnv
   const merged = { ...process.env, ...overrides };
   return ApiEnvSchema.parse(merged);
 }
+
+export function resolveAllowedWebOrigins(env: ApiEnv): string[] {
+  const origins = new Set<string>([env.WEB_ORIGIN]);
+  if (env.NODE_ENV !== "production") {
+    try {
+      const parsed = new URL(env.WEB_ORIGIN);
+      const portPart = parsed.port ? `:${parsed.port}` : "";
+      if (parsed.hostname === "localhost") {
+        origins.add(`${parsed.protocol}//127.0.0.1${portPart}`);
+      } else if (parsed.hostname === "127.0.0.1") {
+        origins.add(`${parsed.protocol}//localhost${portPart}`);
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return [...origins];
+}

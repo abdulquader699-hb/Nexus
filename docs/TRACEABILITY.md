@@ -2,17 +2,17 @@
 
 > **Purpose:** Maps every major capability, pillar, screen, integration, and acceptance test in `NEXUS_SPEC.md` to a planned phase (0–12). Nothing in the specification may be silently omitted.
 
-| Spec Section | Feature / Capability | Planned Phase | Deliverable Module(s) | Acceptance Gate / Test |
-| :--- | :--- | :--- | :--- | :--- |
-| **Part I & XVI** | Corrections, working rules, licence/terms verification, lean infra decisions | Phase 0 | `docs/*` | Phase 0 Exit Review |
-| **Part XII (38)** | Colour tokens (dark/light, WCAG AA), typography scale, 4px spacing, radii | Phase 1 | `packages/design-tokens` | Visual Gate (contrast & token audit) |
-| **Part XII (40)** | Motion system tokens (120/200/320/600 ms, reduced-motion, interactive states) | Phase 1 (base), Phase 5 (polish) | `packages/design-tokens`, `packages/ui` | Visual Gate (reduced motion & 60fps) |
-| **Part XII (37)** | "The Thread" luminous work motif (moves only on real activity) | Phase 1 (shell/loading), Phase 2–10 (live wiring) | `packages/ui` | Visual Gate (no fake activity) |
-| **Part XII (39)** | Landing page shell + sign-in/register CTA + static fallback | Phase 1 (base), Phase 5 (cinematic R3F & 3.5s intro) | `apps/web` | Phase 1 & Phase 5 Visual Gates |
-| **Part III (4–5)** | Global Application Shell (12 main nav + 4 bottom nav, collapsible sidebar, `Ctrl+K`, context panel, responsive) | Phase 1 | `apps/web`, `packages/ui` | Phase 1 Desktop & Mobile Visual Gate |
-| **Part III (6)** | Home Dashboard (real control centre + Universal Command Flow) | Phase 1 (real project/workspace/auth status), Phase 6/10 (Universal Command Flow) | `apps/web`, `apps/api` | No fake counts/metrics; end-to-end command flow in Phase 10 |
-| **Part III (7)** | Shared Project Identity & bounded context (`project_id` links all pillars) | Phase 1 (core entity), Phase 3–11 (cross-pillar links) | `packages/db`, `packages/project-context` | Foreign-key & tenant isolation tests |
-| **Part XIII (41–43)** | TypeScript monorepo, Fastify `/api/v1`, Zod, OpenAPI, Better Auth, PostgreSQL + Drizzle + pgvector, tenant isolation | Phase 1 | `apps/api`, `packages/db`, `packages/shared-types`, `packages/security` | Tenant isolation & auth integration tests |
+| Spec Section | Feature / Capability | Planned Phase | Deliverable Module(s) | Acceptance Gate / Test | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Part I & XVI** | Corrections, working rules, licence/terms verification, lean infra decisions | Phase 0 | `docs/*` | Phase 0 Exit Review | **Verified (Phase 0)** |
+| **Part XII (38)** | Colour tokens (dark/light, WCAG AA), typography scale, 4px spacing, radii | Phase 1 | `packages/design-tokens` | Visual Gate (contrast & token audit) | **Verified (Phase 1)** |
+| **Part XII (40)** | Motion system tokens (120/200/320/600 ms, reduced-motion, interactive states) | Phase 1 (base), Phase 5 (polish) | `packages/design-tokens`, `packages/ui` | Visual Gate (reduced motion & 60fps) | **Base Verified (Phase 1)** |
+| **Part XII (37)** | "The Thread" luminous work motif (moves only on real activity) | Phase 1 (shell/loading), Phase 2–10 (live wiring) | `packages/ui` | Visual Gate (no fake activity) | **Base Verified (Phase 1)** |
+| **Part XII (39)** | Landing page shell + sign-in/register CTA + static fallback | Phase 1 (base), Phase 5 (cinematic R3F & 3.5s intro) | `apps/web` | Phase 1 & Phase 5 Visual Gates | **Base Verified (Phase 1)** |
+| **Part III (4–5)** | Global Application Shell (12 main nav + 4 bottom nav, collapsible sidebar, `Ctrl+K`, context panel, responsive) | Phase 1 | `apps/web`, `packages/ui` | Phase 1 Desktop & Mobile Visual Gate | **Verified (Phase 1)** |
+| **Part III (6)** | Home Dashboard (real control centre + Universal Command Flow) | Phase 1 (real project/workspace/auth status), Phase 6/10 (Universal Command Flow) | `apps/web`, `apps/api` | No fake counts/metrics; end-to-end command flow in Phase 10 | **Phase 1 Scope Verified** |
+| **Part III (7)** | Shared Project Identity & bounded context (`project_id` links all pillars) | Phase 1 (core entity), Phase 3–11 (cross-pillar links) | `packages/db`, `packages/project-context` | Foreign-key & tenant isolation tests | **Core Entity Verified (Phase 1)** |
+| **Part XIII (41–43)** | TypeScript monorepo, Fastify `/api/v1`, Zod, OpenAPI, Better Auth, PostgreSQL + Drizzle + pgvector, tenant isolation | Phase 1 | `apps/api`, `packages/db`, `packages/shared-types`, `packages/security` | Tenant isolation & auth integration tests | **Verified (Phase 1)** |
 | **Part IV (11)** | Provider Manager, AES-256-GCM credentials vault, write-only UI, key/terms warnings | Phase 2 | `packages/security`, `apps/api`, `apps/web` | Test 1 (masked keys, real test request) |
 | **Part IV (11)** | Dynamic Model Registry (NVIDIA NIM, Gemini, Groq, OpenRouter, Ollama, OpenAI-compat; live discovery + capability probes + open-weight/free-API/local distinction) | Phase 2 | `packages/model-registry`, `packages/provider-adapters` | Test 1 (model discovery & verification) |
 | **Part IV (11)** | Provider Gateway, normalised streaming (SSE), Router modes (Manual, Auto, Nemotron default, etc.), 429 cooldown & compatible failover | Phase 2 | `packages/provider-gateway`, `integrations/nvidia`, `integrations/ollama` | Tests 1 & 3 (simulated 429 cooldown & failover) |

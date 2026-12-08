@@ -49,10 +49,11 @@ All agent, terminal, companion, workflow, and MCP actions classify risk:
 - Never exposes local shell, filesystem, or Hermes API (`acp_adapter` / `mcp_serve` / `tui_gateway`) to any public URL.
 - User can revoke/disconnect any paired device immediately from Settings > Companion.
 
-## 8. Phase 1 Security Checklist
-- [ ] Strict TypeScript (`strict: true`, `noUncheckedIndexedAccess: true`) enabled across all packages.
-- [ ] Every `/api/v1/*` route validates input via Zod and enforces Better Auth session + `workspaceId` membership.
-- [ ] Rate limiting enabled on auth and mutation routes.
-- [ ] Security headers (`@fastify/helmet` or equivalent CSP/X-Content-Type-Options/X-Frame-Options) configured.
-- [ ] Log redaction verified so session cookies/tokens never appear in stdout/log files.
-- [ ] Automated tenant isolation tests verify User B receives `403`/`404` when requesting User A's workspace, project, or settings.
+## 8. Phase 1 Security Verification & Hardening Findings
+- [x] Strict TypeScript (`strict: true`, `noUncheckedIndexedAccess: true`) enabled across all packages.
+- [x] Every `/api/v1/*` route validates input via Zod and enforces Better Auth session + `workspaceId` membership.
+- [x] Rate limiting enabled on auth (`30/min`) and mutation/API (`120/min`) routes.
+- [x] Security headers (`@fastify/helmet`) and origin checks (`@fastify/cors`, Better Auth `trustedOrigins`) configured.
+- [x] **Finding & Fix — Pino Log Redaction:** Initial `LOG_REDACT_PATHS` (`*.password`, `*.apiKey`) did not redact top-level log keys in `fast-redact`. Added explicit top-level and nested paths (`password`, `token`, `apiKey`, `secret`, `*.password`, `*.*.password`, etc.) and verified via Fastify stream test.
+- [x] **Finding & Fix — PostgreSQL RLS Superuser Bypass:** `POSTGRES_USER=nexus` is a PostgreSQL superuser (`rolbypassrls = true`), which bypasses `FORCE ROW LEVEL SECURITY`. Added migration `0001_rls_app_role.sql` creating `nexus_app` (`NOSUPERUSER NOBYPASSRLS`) and updated runtime `createDbPool(..., { role: "nexus_app" })` so all runtime queries execute under `nexus_app` with `SET LOCAL app.current_workspace_id` scoped to each transaction. Verified independently on a `max: 1` pool (`SELECT` returns 0 rows unscoped, cross-tenant `INSERT` throws `42501`, and `SET LOCAL` does not leak across pooled connections). *Stage 2/3 production note:* connect runtime services directly as a non-superuser DB user (no `RESET ROLE` capability) while reserving admin credentials strictly for migrations.
+- [x] Automated tenant isolation tests verify User B receives `403` on `GET`, `PATCH`, and `DELETE` against User A's workspace, projects, and settings.
