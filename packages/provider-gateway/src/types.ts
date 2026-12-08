@@ -51,7 +51,14 @@ export interface GatewayErrorInfo {
   code: string;
   message: string;
   providerKey: ProviderKey | null;
-  errorClass: ProviderErrorClass | "no_eligible_model" | "policy_denied" | "validation_error";
+  errorClass:
+    | ProviderErrorClass
+    | "no_eligible_model"
+    | "policy_denied"
+    | "validation_error"
+    | "idempotency_conflict"
+    | "idempotency_in_progress"
+    | "idempotency_failed";
   httpStatus: number | null;
   retryAfterSeconds: number | null;
   rateLimitScope: RateLimitScope;
@@ -112,6 +119,55 @@ export class GatewayIdempotencyConflictError extends Error {
     this.name = "GatewayIdempotencyConflictError";
   }
 }
+
+export class GatewayIdempotencyInProgressError extends Error {
+  readonly statusCode = 202;
+  readonly code = "IDEMPOTENCY_IN_PROGRESS";
+  readonly recordId: string;
+  readonly clientRequestId: string;
+
+  constructor(params: { message: string; recordId: string; clientRequestId: string }) {
+    super(params.message);
+    this.name = "GatewayIdempotencyInProgressError";
+    this.recordId = params.recordId;
+    this.clientRequestId = params.clientRequestId;
+  }
+}
+
+export class GatewayIdempotencyFailedError extends Error {
+  readonly statusCode = 409;
+  readonly code = "IDEMPOTENCY_PREVIOUSLY_FAILED";
+  readonly recordId: string;
+  readonly clientRequestId: string;
+  readonly previousStatus: "failed" | "interrupted" | "cancelled";
+
+  constructor(params: {
+    message: string;
+    recordId: string;
+    clientRequestId: string;
+    previousStatus: "failed" | "interrupted" | "cancelled";
+  }) {
+    super(params.message);
+    this.name = "GatewayIdempotencyFailedError";
+    this.recordId = params.recordId;
+    this.clientRequestId = params.clientRequestId;
+    this.previousStatus = params.previousStatus;
+  }
+}
+
+export interface IdempotencyPolicy {
+  waitForInProgressMs: number;
+  pollIntervalMs: number;
+  staleInProgressMs: number;
+  allowFailedKeyRecovery: boolean;
+}
+
+export const DEFAULT_IDEMPOTENCY_POLICY: IdempotencyPolicy = {
+  waitForInProgressMs: 2_000,
+  pollIntervalMs: 25,
+  staleInProgressMs: 120_000,
+  allowFailedKeyRecovery: false,
+};
 
 export interface GatewayCandidateModel {
   workspaceModelId: string;
@@ -195,6 +251,7 @@ export interface GatewayExecutionRequest {
   leaseTtlSeconds?: number;
   leaseRenewIntervalMs?: number;
   retryPolicy?: Partial<GatewayRetryPolicy>;
+  idempotencyPolicy?: Partial<IdempotencyPolicy>;
   abortSignal?: AbortSignal;
   /** Test-only fixture selector invoked for providerKey === "test_adapter". */
   testFixtureResolver?: (candidate: GatewayCandidateModel) => TestAdapterFixture | undefined;

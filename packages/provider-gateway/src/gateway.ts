@@ -11,10 +11,10 @@ import type { CapabilityName, RouterMode, TaskCategory } from "@nexus/shared-typ
 import { createDefaultAdapterRegistry, type AdapterRegistry } from "./adapter-registry.js";
 import {
   assertOwnedConversation,
-  beginIdempotentExecution,
   computeGatewayPayloadHash,
   extractReusedUsage,
   finalizeIdempotentExecution,
+  resolveOrAwaitIdempotency,
 } from "./idempotency.js";
 import {
   decideRetryOrFailover,
@@ -285,12 +285,15 @@ export class ProviderGateway {
     // 1. Validate conversation ownership & idempotency if conversation context is provided
     let idempotencyActive = false;
     if (req.conversationId && req.clientRequestId) {
-      const idemp = await beginIdempotentExecution(this.db, {
+      const idemp = await resolveOrAwaitIdempotency(this.db, {
         workspaceId: req.workspaceId,
         userId: req.userId,
         conversationId: req.conversationId,
         clientRequestId: req.clientRequestId,
         payloadHash: this.buildPayloadHash(req),
+        policy: req.idempotencyPolicy,
+        abortSignal: req.abortSignal,
+        now: this.now,
       });
       if (idemp.kind === "reused") {
         const reusedUsage = extractReusedUsage(idemp.assistantMessage?.tokenUsage ?? null);
@@ -487,6 +490,7 @@ export class ProviderGateway {
                 clientRequestId: req.clientRequestId,
                 status: "completed",
               });
+              idempotencyActive = false;
             }
 
             return {
@@ -590,6 +594,7 @@ export class ProviderGateway {
                     clientRequestId: req.clientRequestId,
                     status: "cancelled",
                   });
+                  idempotencyActive = false;
                 }
                 throw new GatewayError({
                   code: "PROVIDER_CANCELLED",
@@ -614,6 +619,7 @@ export class ProviderGateway {
                 clientRequestId: req.clientRequestId,
                 status: normErr.errorClass === "cancelled" ? "cancelled" : "failed",
               });
+              idempotencyActive = false;
             }
 
             throw this.buildGatewayError(
@@ -676,12 +682,15 @@ export class ProviderGateway {
 
     let idempotencyActive = false;
     if (req.conversationId && req.clientRequestId) {
-      const idemp = await beginIdempotentExecution(this.db, {
+      const idemp = await resolveOrAwaitIdempotency(this.db, {
         workspaceId: req.workspaceId,
         userId: req.userId,
         conversationId: req.conversationId,
         clientRequestId: req.clientRequestId,
         payloadHash: this.buildPayloadHash(req),
+        policy: req.idempotencyPolicy,
+        abortSignal: req.abortSignal,
+        now: this.now,
       });
       if (idemp.kind === "reused") {
         const reusedUsage = extractReusedUsage(idemp.assistantMessage?.tokenUsage ?? null);
@@ -1011,6 +1020,7 @@ export class ProviderGateway {
                 clientRequestId: req.clientRequestId,
                 status: "completed",
               });
+              idempotencyActive = false;
             }
 
             terminalRecorded = true;

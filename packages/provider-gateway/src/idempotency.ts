@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import {
+  activeStreamSlots,
   chatIdempotencyRecords,
   conversations,
   messages,
@@ -9,7 +10,28 @@ import {
 } from "@nexus/db";
 import type { AdapterMessage } from "@nexus/provider-adapters";
 import type { ProviderKey, RouterMode, TaskCategory } from "@nexus/shared-types";
-import { GatewayError, GatewayIdempotencyConflictError } from "./types.js";
+import { sleepWithAbort } from "./retry-cooldown.js";
+import {
+  DEFAULT_IDEMPOTENCY_POLICY,
+  GatewayError,
+  GatewayIdempotencyConflictError,
+  GatewayIdempotencyFailedError,
+  GatewayIdempotencyInProgressError,
+  type IdempotencyPolicy,
+} from "./types.js";
+
+const NS_IDEMPOTENCY_LOCK = 0x4e580003; // NX_IDEMP
+
+export function deriveIdempotencyLockKey(
+  workspaceId: string,
+  conversationId: string,
+  clientRequestId: string
+): [number, number] {
+  const digest = createHash("sha256")
+    .update(`nexus:idemp:${workspaceId}:${conversationId}:${clientRequestId}`, "utf8")
+    .digest();
+  return [NS_IDEMPOTENCY_LOCK, digest.readInt32BE(0)];
+}
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -49,21 +71,37 @@ export function computeGatewayPayloadHash(params: {
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
+export interface StoredAssistantMessageSnapshot {
+  id: string;
+  content: string;
+  modelUsed: string | null;
+  providerUsed: string | null;
+  routeReason: string | null;
+  tokenUsage: Record<string, unknown> | null;
+  latencyMs: number | null;
+}
+
 export type BeginIdempotencyResult =
-  | { kind: "proceed"; recordId: string }
+  | {
+      kind: "proceed";
+      recordId: string;
+      recoveredFrom?: "stale_in_progress" | "failed" | "interrupted" | "cancelled";
+    }
   | {
       kind: "reused";
       recordId: string;
-      status: string;
-      assistantMessage: {
-        id: string;
-        content: string;
-        modelUsed: string | null;
-        providerUsed: string | null;
-        routeReason: string | null;
-        tokenUsage: Record<string, unknown> | null;
-        latencyMs: number | null;
-      } | null;
+      status: "completed";
+      assistantMessage: StoredAssistantMessageSnapshot | null;
+    }
+  | {
+      kind: "in_progress";
+      recordId: string;
+      startedAt: Date;
+    }
+  | {
+      kind: "previously_failed";
+      recordId: string;
+      previousStatus: "failed" | "interrupted" | "cancelled";
     };
 
 export async function assertOwnedConversation(
@@ -99,8 +137,18 @@ export async function assertOwnedConversation(
 }
 
 /**
- * Atomic idempotency guard backed by chat_idempotency_records unique index
- * (workspace_id, conversation_id, client_request_id) + PostgreSQL private RLS.
+ * Atomic idempotency guard serialized by a deterministic per-key PostgreSQL advisory lock
+ * inside private conversation RLS (`workspace_id` + `created_by_user_id`).
+ *
+ * Behaviour for identical `(workspaceId, conversationId, clientRequestId)`:
+ * - Mismatched `payloadHash` -> `GatewayIdempotencyConflictError` (409 IDEMPOTENCY_CONFLICT).
+ * - `completed` + identical payload -> `{ kind: "reused" }` (returns stored result, zero provider call).
+ * - `in_progress` + identical payload:
+ *   - If orphaned past `staleInProgressMs` AND no active non-expired `active_stream_slots` holds the conversation -> crash recovery reclaims `{ kind: "proceed" }`.
+ *   - Otherwise returns `{ kind: "in_progress" }` (never conflated with 409 payload conflict).
+ * - `failed | interrupted | cancelled` + identical payload:
+ *   - By default returns `{ kind: "previously_failed" }` (prevents accidental duplicate execution).
+ *   - If `allowFailedKeyRecovery: true`, atomically transitions back to `in_progress` and returns `{ kind: "proceed" }`.
  */
 export async function beginIdempotentExecution(
   db: NexusDatabase,
@@ -110,8 +158,21 @@ export async function beginIdempotentExecution(
     conversationId: string;
     clientRequestId: string;
     payloadHash: string;
+    staleInProgressMs?: number;
+    allowFailedKeyRecovery?: boolean;
+    now?: Date;
   }
 ): Promise<BeginIdempotencyResult> {
+  const now = params.now ?? new Date();
+  const staleInProgressMs = params.staleInProgressMs ?? DEFAULT_IDEMPOTENCY_POLICY.staleInProgressMs;
+  const allowFailedKeyRecovery =
+    params.allowFailedKeyRecovery ?? DEFAULT_IDEMPOTENCY_POLICY.allowFailedKeyRecovery;
+  const [lockNs, lockKey] = deriveIdempotencyLockKey(
+    params.workspaceId,
+    params.conversationId,
+    params.clientRequestId
+  );
+
   return withWorkspaceScope(
     db,
     { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
@@ -137,28 +198,8 @@ export async function beginIdempotentExecution(
         });
       }
 
-      const inserted = await tx
-        .insert(chatIdempotencyRecords)
-        .values({
-          workspaceId,
-          conversationId: params.conversationId,
-          userId,
-          clientRequestId: params.clientRequestId,
-          payloadHash: params.payloadHash,
-          status: "in_progress",
-        })
-        .onConflictDoNothing({
-          target: [
-            chatIdempotencyRecords.workspaceId,
-            chatIdempotencyRecords.conversationId,
-            chatIdempotencyRecords.clientRequestId,
-          ],
-        })
-        .returning({ id: chatIdempotencyRecords.id });
-
-      if (inserted[0]) {
-        return { kind: "proceed", recordId: inserted[0].id };
-      }
+      // Serialize state inspection + mutation for this exact idempotency key
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${lockNs}::int4, ${lockKey}::int4)`);
 
       const [existing] = await tx
         .select()
@@ -173,7 +214,24 @@ export async function beginIdempotentExecution(
         .limit(1);
 
       if (!existing) {
-        throw new GatewayIdempotencyConflictError("Idempotency record conflict or access denied.");
+        const [inserted] = await tx
+          .insert(chatIdempotencyRecords)
+          .values({
+            workspaceId,
+            conversationId: params.conversationId,
+            userId,
+            clientRequestId: params.clientRequestId,
+            payloadHash: params.payloadHash,
+            status: "in_progress",
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning({ id: chatIdempotencyRecords.id });
+
+        if (!inserted) {
+          throw new Error("Failed to insert idempotency record.");
+        }
+        return { kind: "proceed", recordId: inserted.id };
       }
 
       if (existing.payloadHash !== params.payloadHash) {
@@ -183,21 +241,66 @@ export async function beginIdempotentExecution(
       }
 
       if (existing.status === "in_progress") {
-        throw new GatewayIdempotencyConflictError(
-          "A request with this clientRequestId is already in progress."
-        );
+        const ageMs = now.getTime() - existing.updatedAt.getTime();
+        if (ageMs >= staleInProgressMs) {
+          const liveSlots = await tx
+            .select({ id: activeStreamSlots.id })
+            .from(activeStreamSlots)
+            .where(
+              and(
+                eq(activeStreamSlots.workspaceId, workspaceId),
+                eq(activeStreamSlots.userId, userId),
+                eq(activeStreamSlots.conversationId, params.conversationId),
+                gt(activeStreamSlots.expiresAt, now)
+              )
+            )
+            .limit(1);
+
+          if (liveSlots.length === 0) {
+            await tx
+              .update(chatIdempotencyRecords)
+              .set({ status: "in_progress", updatedAt: now })
+              .where(eq(chatIdempotencyRecords.id, existing.id));
+            return {
+              kind: "proceed",
+              recordId: existing.id,
+              recoveredFrom: "stale_in_progress",
+            };
+          }
+        }
+
+        return {
+          kind: "in_progress",
+          recordId: existing.id,
+          startedAt: existing.updatedAt,
+        };
       }
 
-      let assistantMessage: {
-        id: string;
-        content: string;
-        modelUsed: string | null;
-        providerUsed: string | null;
-        routeReason: string | null;
-        tokenUsage: Record<string, unknown> | null;
-        latencyMs: number | null;
-      } | null = null;
+      if (
+        existing.status === "failed" ||
+        existing.status === "interrupted" ||
+        existing.status === "cancelled"
+      ) {
+        const prevStatus = existing.status;
+        if (allowFailedKeyRecovery && !existing.assistantMessageId) {
+          await tx
+            .update(chatIdempotencyRecords)
+            .set({ status: "in_progress", updatedAt: now })
+            .where(eq(chatIdempotencyRecords.id, existing.id));
+          return {
+            kind: "proceed",
+            recordId: existing.id,
+            recoveredFrom: prevStatus,
+          };
+        }
+        return {
+          kind: "previously_failed",
+          recordId: existing.id,
+          previousStatus: prevStatus,
+        };
+      }
 
+      let assistantMessage: StoredAssistantMessageSnapshot | null = null;
       if (existing.assistantMessageId) {
         const [msg] = await tx
           .select({
@@ -226,11 +329,93 @@ export async function beginIdempotentExecution(
       return {
         kind: "reused",
         recordId: existing.id,
-        status: existing.status,
+        status: "completed",
         assistantMessage,
       };
     }
   );
+}
+
+/**
+ * Acquires execution rights or safely coalesces/awaits a concurrent identical request
+ * up to `waitForInProgressMs`. Throws distinct documented errors for in-progress vs previously-failed
+ * vs 409 payload conflict without ever triggering a duplicate provider call.
+ */
+export async function resolveOrAwaitIdempotency(
+  db: NexusDatabase,
+  params: {
+    workspaceId: string;
+    userId: string;
+    conversationId: string;
+    clientRequestId: string;
+    payloadHash: string;
+    policy?: Partial<IdempotencyPolicy>;
+    abortSignal?: AbortSignal;
+    now?: () => Date;
+    sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  }
+): Promise<
+  | { kind: "proceed"; recordId: string; recoveredFrom?: string }
+  | {
+      kind: "reused";
+      recordId: string;
+      status: "completed";
+      assistantMessage: StoredAssistantMessageSnapshot | null;
+    }
+> {
+  const effective: IdempotencyPolicy = {
+    ...DEFAULT_IDEMPOTENCY_POLICY,
+    ...(params.policy ?? {}),
+  };
+  const nowFn = params.now ?? (() => new Date());
+  const sleepFn = params.sleep ?? sleepWithAbort;
+  const deadline = nowFn().getTime() + Math.max(0, effective.waitForInProgressMs);
+
+  let result = await beginIdempotentExecution(db, {
+    workspaceId: params.workspaceId,
+    userId: params.userId,
+    conversationId: params.conversationId,
+    clientRequestId: params.clientRequestId,
+    payloadHash: params.payloadHash,
+    staleInProgressMs: effective.staleInProgressMs,
+    allowFailedKeyRecovery: effective.allowFailedKeyRecovery,
+    now: nowFn(),
+  });
+
+  while (result.kind === "in_progress") {
+    const remaining = deadline - nowFn().getTime();
+    if (remaining <= 0) {
+      throw new GatewayIdempotencyInProgressError({
+        recordId: result.recordId,
+        clientRequestId: params.clientRequestId,
+        message:
+          "An identical request with this clientRequestId is currently processing; poll or retry once finalized.",
+      });
+    }
+    const stepMs = Math.min(remaining, Math.max(5, effective.pollIntervalMs));
+    await sleepFn(stepMs, params.abortSignal);
+    result = await beginIdempotentExecution(db, {
+      workspaceId: params.workspaceId,
+      userId: params.userId,
+      conversationId: params.conversationId,
+      clientRequestId: params.clientRequestId,
+      payloadHash: params.payloadHash,
+      staleInProgressMs: effective.staleInProgressMs,
+      allowFailedKeyRecovery: effective.allowFailedKeyRecovery,
+      now: nowFn(),
+    });
+  }
+
+  if (result.kind === "previously_failed") {
+    throw new GatewayIdempotencyFailedError({
+      recordId: result.recordId,
+      clientRequestId: params.clientRequestId,
+      previousStatus: result.previousStatus,
+      message: `Previous execution for clientRequestId ended with '${result.previousStatus}'; issue a new clientRequestId or enable explicit failed-key recovery.`,
+    });
+  }
+
+  return result;
 }
 
 export async function finalizeIdempotentExecution(
