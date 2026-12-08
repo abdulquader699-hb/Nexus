@@ -17,7 +17,6 @@ test.describe("NEXUS Phase 1 UI & Navigation Verification", () => {
     await expect(page.getByRole("link", { name: /Create account/i })).toBeVisible();
     await expect(page.getByRole("link", { name: /Sign in/i }).first()).toBeVisible();
 
-    // Ensure no horizontal overflow on desktop or mobile
     const overflow = await page.evaluate(() => {
       return document.documentElement.scrollWidth > document.documentElement.clientWidth;
     });
@@ -49,7 +48,7 @@ test.describe("NEXUS Phase 1 UI & Navigation Verification", () => {
     });
   });
 
-  test("end-to-end sign-up, dashboard project CRUD, settings persistence, and tenant shell when API+DB are live", async ({
+  test("end-to-end sign-up, dashboard project CRUD, settings persistence, logout/login & screenshots when API+DB are live", async ({
     page,
   }, testInfo) => {
     const healthRes = await page.request.get("/api/v1/health").catch(() => null);
@@ -63,20 +62,37 @@ test.describe("NEXUS Phase 1 UI & Navigation Verification", () => {
       return;
     }
 
-    const suffix = Date.now().toString(36);
+    const consoleErrors: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", (err) => consoleErrors.push(err.message));
+
+    const suffix = `${Date.now().toString(36)}-${testInfo.project.name}`;
+    const email = `e2e-${suffix}@nexus.local`;
+    const password = "NexusPlaywright!123";
+
     await page.goto("/register", { waitUntil: "networkidle" });
     await page.getByLabel("Full name").fill(`Test User ${suffix}`);
-    await page.getByLabel("Email").fill(`e2e-${suffix}@nexus.local`);
-    await page.getByLabel(/Password/i).fill("NexusPlaywright!123");
+    await page.getByLabel("Email").fill(email);
+    await page.getByLabel(/Password/i).fill(password);
     await page.getByRole("button", { name: "Create account" }).click();
 
     await page.waitForURL("**/app");
     await expect(page.getByRole("heading", { name: /Welcome back/i })).toBeVisible();
 
-    // Create real project
+    // Create real project and verify reload persistence
     await page.getByLabel("Project name").fill("Phase 1 Verification Project");
     await page.getByRole("button", { name: "Create project" }).click();
-    await expect(page.getByText("Phase 1 Verification Project")).toBeVisible();
+    await expect(page.getByText("Phase 1 Verification Project").first()).toBeVisible();
+
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(page.getByText("Phase 1 Verification Project").first()).toBeVisible();
+
+    const overflow = await page.evaluate(() => {
+      return document.documentElement.scrollWidth > document.documentElement.clientWidth;
+    });
+    expect(overflow).toBe(false);
 
     await page.screenshot({
       path: `test-results/dashboard-${testInfo.project.name}.png`,
@@ -99,5 +115,18 @@ test.describe("NEXUS Phase 1 UI & Navigation Verification", () => {
       path: `test-results/settings-${testInfo.project.name}.png`,
       fullPage: true,
     });
+
+    // Sign out and sign back in to confirm full session lifecycle
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.waitForURL("**/login");
+
+    await page.getByLabel("Email").fill(email);
+    await page.getByLabel("Password").fill(password);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.waitForURL("**/app");
+    await expect(page.getByText("Phase 1 Verification Project").first()).toBeVisible();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+
+    expect(consoleErrors).toEqual([]);
   });
 });

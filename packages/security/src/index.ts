@@ -5,11 +5,20 @@ export const LOG_REDACT_PATHS: string[] = [
   "req.headers.authorization",
   "req.headers.cookie",
   "res.headers['set-cookie']",
+  "password",
+  "token",
+  "apiKey",
+  "secret",
+  "betterAuthSecret",
   "*.password",
   "*.token",
   "*.apiKey",
   "*.secret",
   "*.betterAuthSecret",
+  "*.*.password",
+  "*.*.token",
+  "*.*.apiKey",
+  "*.*.secret",
 ];
 
 const SENSITIVE_KEY_RE = /(password|secret|token|apikey|api_key|authorization|cookie)/i;
