@@ -16,6 +16,7 @@
 | `zod` | `4.6.7` | MIT | Permissive | Active; lightweight | Yes | Shared schemas & validation | Compatible with `fastify-type-provider-zod@7.0.0`, `drizzle-zod@0.8.3`, MCP SDK `1.32.2` |
 | `drizzle-orm` / `drizzle-kit` | `0.45.4` / `0.31.11` | Apache-2.0 / MIT | Permissive | Active; zero native deps | Yes | Database ORM & migrations | Requires `moduleResolution: "bundler"` or `"nodenext"` |
 | `pg` | `8.23.1` | MIT | Permissive | Active; pure JS + optional native | Yes | PostgreSQL driver | Works natively on Windows |
+| `undici` | `8.14.1` | MIT | Permissive | Active (Node.js HTTP client) | Yes | Pinned-IP SSRF dispatcher (`packages/security`) | Enables DNS-rebinding-safe TLS connections with SNI & manual redirect control |
 | `pgvector` (PG ext) | PG ext | PostgreSQL License | Permissive (BSD/MIT-like) | Active | Yes (Docker/WSL2 easiest; native needs MSVC) | Vector storage in Postgres | Use Docker `pgvector/pgvector:pg17` or managed PG |
 | `pg-boss` | `12.41.0` | MIT | Permissive | Active; PG `SKIP LOCKED` | Yes | Initial job & workflow queue | Peer dep `@opentelemetry/api@^1.9.0` |
 | `better-auth` | `1.7.30` | MIT (paid optional EE cloud) | Core MIT free for commercial use | Active | Yes | Auth & multi-tenant sessions | Supports `next@16`, `drizzle-orm@0.45`, `pg@8` |

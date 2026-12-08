@@ -24,6 +24,10 @@ logs/
 Thumbs.db
 desktop.ini
 
+# Local attachment & runtime storage
+data/
+data/attachments/
+
 # IDE / local tooling
 .vscode/
 .idea/

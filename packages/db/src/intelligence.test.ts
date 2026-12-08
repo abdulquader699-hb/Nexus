@@ -1,0 +1,534 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { CredentialCipher } from "@nexus/security";
+import { createDbClient, createDbPool, type NexusDatabase } from "./client.js";
+import {
+  activeStreamSlots,
+  conversations,
+  globalModelCatalog,
+  messageAttachments,
+  messages,
+  modelRoutes,
+  providerCredentials,
+  usageEvents,
+  workspaceAiLimits,
+  workspaceModels,
+} from "./intelligence-schema.js";
+import { runMigrations } from "./migrate.js";
+import { rotateCredentialMasterKeys } from "./rotate-keys.js";
+import { projects, user, workspaceMembers } from "./schema.js";
+import { seedGlobalModelCatalog } from "./seed-models.js";
+import {
+  deriveAdvisoryLockKeys,
+  releaseStreamSlot,
+  renewStreamSlot,
+  reserveStreamSlot,
+  StreamConcurrencyLimitError,
+} from "./stream-locks.js";
+import { createWorkspaceWithDefaults, withWorkspaceScope } from "./tenant.js";
+
+function loadRootEnv(): void {
+  const envPath = resolve(import.meta.dirname, "../../../.env");
+  if (!existsSync(envPath)) return;
+  for (const line of readFileSync(envPath, "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const k = trimmed.slice(0, eqIdx).trim();
+    const v = trimmed.slice(eqIdx + 1).trim();
+    if (!(k in process.env)) process.env[k] = v;
+  }
+}
+
+loadRootEnv();
+const dbUrl = process.env.DATABASE_URL;
+
+function extractPgCauseMessage(err: unknown): string {
+  if (!err || typeof err !== "object") return String(err);
+  const rec = err as { message?: string; cause?: { message?: string; code?: string } };
+  return `${rec.cause?.code ?? ""} ${rec.cause?.message ?? ""} ${rec.message ?? ""}`;
+}
+
+describe.skipIf(!dbUrl)("Phase 2 Stage 1 PostgreSQL 17 Schema, FKs, RLS, Rotation & Concurrency", () => {
+  const adminPool = createDbPool(dbUrl!);
+  const adminDb: NexusDatabase = createDbClient(adminPool);
+  const appPool = createDbPool(dbUrl!, { role: "nexus_app", max: 10 });
+  const appDb: NexusDatabase = createDbClient(appPool);
+
+  beforeAll(async () => {
+    await runMigrations(dbUrl!);
+  });
+
+  afterAll(async () => {
+    await appPool.end();
+    await adminPool.end();
+  });
+
+  it("seeds global_model_catalog as admin and enforces read-only for nexus_app", async () => {
+    const seeded = await seedGlobalModelCatalog(adminDb);
+    expect(seeded).toBeGreaterThanOrEqual(3);
+
+    const rows = await appDb.select().from(globalModelCatalog);
+    expect(rows.length).toBeGreaterThanOrEqual(3);
+
+    let insertErr: unknown;
+    try {
+      await appDb.insert(globalModelCatalog).values({
+        providerKey: "nvidia",
+        externalModelId: "unauthorized-write",
+        displayName: "Should fail",
+        inferenceHosting: "cloud_third_party",
+      });
+    } catch (e) {
+      insertErr = e;
+    }
+    expect(extractPgCauseMessage(insertErr)).toMatch(/42501|permission denied/i);
+
+    let updateErr: unknown;
+    try {
+      await appDb
+        .update(globalModelCatalog)
+        .set({ displayName: "Tampered" })
+        .where(eq(globalModelCatalog.providerKey, "nvidia"));
+    } catch (e) {
+      updateErr = e;
+    }
+    expect(extractPgCauseMessage(updateErr)).toMatch(/42501|permission denied/i);
+
+    let deleteErr: unknown;
+    try {
+      await appDb.delete(globalModelCatalog).where(eq(globalModelCatalog.providerKey, "nvidia"));
+    } catch (e) {
+      deleteErr = e;
+    }
+    expect(extractPgCauseMessage(deleteErr)).toMatch(/42501|permission denied/i);
+  });
+
+  it("enforces column-specific ON DELETE SET NULL, 3-col self-FK, deferred leaf FK & private conversation RLS", async () => {
+    const suffix = randomBytes(4).toString("hex");
+    const userA = `stage1-a-${suffix}`;
+    const userB = `stage1-b-${suffix}`;
+
+    await adminDb.insert(user).values([
+      { id: userA, name: "Stage1 User A", email: `${userA}@nexus.local`, emailVerified: false },
+      { id: userB, name: "Stage1 User B", email: `${userB}@nexus.local`, emailVerified: false },
+    ]);
+
+    const ws = await createWorkspaceWithDefaults(appDb, {
+      name: `Stage1 WS ${suffix}`,
+      ownerUserId: userA,
+    });
+    // Add User B as ADMIN in the SAME workspace to test private conversation isolation
+    await adminDb.insert(workspaceMembers).values({
+      workspaceId: ws.id,
+      userId: userB,
+      role: "admin",
+    });
+
+    const credId = randomUUID();
+    const cipher = new CredentialCipher({ activeKeyVersion: 1, keys: { 1: randomBytes(32) } });
+    const enc = cipher.encrypt("nvapi-stage1-secret-9999", {
+      workspaceId: ws.id,
+      credentialId: credId,
+      providerKey: "nvidia",
+    });
+
+    const fixture = await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: userA, minimumRole: "owner" },
+      async ({ tx }) => {
+        const [proj] = await tx
+          .insert(projects)
+          .values({
+            workspaceId: ws.id,
+            name: "Stage1 Project",
+            slug: `stage1-proj-${suffix}`,
+            createdByUserId: userA,
+          })
+          .returning();
+
+        await tx.insert(providerCredentials).values({
+          id: credId,
+          workspaceId: ws.id,
+          createdByUserId: userA,
+          providerKey: "nvidia",
+          nickname: "NVIDIA Eval",
+          encryptedSecret: enc.encryptedSecret,
+          encryptionVersion: enc.encryptionVersion,
+          keyVersion: enc.keyVersion,
+          keyFingerprint: enc.keyFingerprint,
+          billingClassification: "free_trial",
+          dataRetentionPolicy: "may_retain_for_improvement",
+        });
+
+        const [model] = await tx
+          .insert(workspaceModels)
+          .values({
+            workspaceId: ws.id,
+            credentialId: credId,
+            providerKey: "nvidia",
+            externalModelId: "nvidia/test-model",
+            displayName: "NVIDIA Test Model",
+          })
+          .returning();
+
+        const [route] = await tx
+          .insert(modelRoutes)
+          .values({
+            workspaceId: ws.id,
+            taskCategory: "general",
+            routerMode: "auto",
+            preferredModelId: model!.id,
+          })
+          .returning();
+
+        const [conv] = await tx
+          .insert(conversations)
+          .values({
+            workspaceId: ws.id,
+            projectId: proj!.id,
+            createdByUserId: userA,
+            title: "Private Branch Test",
+            selectedModelId: model!.id,
+          })
+          .returning();
+
+        const [msg1] = await tx
+          .insert(messages)
+          .values({
+            workspaceId: ws.id,
+            conversationId: conv!.id,
+            role: "user",
+            content: "Parent message",
+          })
+          .returning();
+
+        const [msg2] = await tx
+          .insert(messages)
+          .values({
+            workspaceId: ws.id,
+            conversationId: conv!.id,
+            parentMessageId: msg1!.id,
+            role: "assistant",
+            content: "Child message",
+          })
+          .returning();
+
+        // Deferred FK permits setting active_leaf_message_id inside same transaction
+        await tx
+          .update(conversations)
+          .set({ activeLeafMessageId: msg2!.id })
+          .where(eq(conversations.id, conv!.id));
+
+        await tx.insert(messageAttachments).values({
+          workspaceId: ws.id,
+          conversationId: conv!.id,
+          messageId: msg1!.id,
+          uploadedByUserId: userA,
+          filename: "notes.txt",
+          mimeType: "text/plain",
+          byteSize: 12,
+          sha256: "abc",
+          storageKey: `${ws.id}/notes.txt`,
+        });
+
+        const [usage] = await tx
+          .insert(usageEvents)
+          .values({
+            workspaceId: ws.id,
+            userId: userA,
+            projectId: proj!.id,
+            credentialId: credId,
+            workspaceModelId: model!.id,
+            providerKey: "nvidia",
+            externalModelId: "nvidia/test-model",
+            status: "success",
+            latencyMs: 120,
+            routeReason: "test",
+          })
+          .returning();
+
+        return {
+          projId: proj!.id,
+          modelId: model!.id,
+          routeId: route!.id,
+          convId: conv!.id,
+          msg1Id: msg1!.id,
+          msg2Id: msg2!.id,
+          usageId: usage!.id,
+        };
+      }
+    );
+
+    // Same-workspace Admin User B MUST NOT read or write User A's private conversation, messages, or attachments
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: userB, minimumRole: "admin" },
+      async ({ tx }) => {
+        const seenConvs = await tx.select().from(conversations);
+        expect(seenConvs).toHaveLength(0);
+
+        const seenMsgs = await tx.select().from(messages);
+        expect(seenMsgs).toHaveLength(0);
+
+        const seenAtts = await tx.select().from(messageAttachments);
+        expect(seenAtts).toHaveLength(0);
+
+        let rlsErr: unknown;
+        try {
+          await tx.insert(messages).values({
+            workspaceId: ws.id,
+            conversationId: fixture.convId,
+            role: "user",
+            content: "Cross-user injection",
+          });
+        } catch (e) {
+          rlsErr = e;
+        }
+        expect(extractPgCauseMessage(rlsErr)).toMatch(/42501|row-level security policy/i);
+      }
+    );
+
+    // Delete parent message M1 -> M2 stays, only M2.parentMessageId becomes NULL
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: userA, minimumRole: "member" },
+      async ({ tx }) => {
+        await tx.delete(messages).where(eq(messages.id, fixture.msg1Id));
+        const [remaining] = await tx
+          .select()
+          .from(messages)
+          .where(eq(messages.id, fixture.msg2Id));
+        expect(remaining).toBeDefined();
+        expect(remaining!.parentMessageId).toBeNull();
+        expect(remaining!.workspaceId).toBe(ws.id);
+        expect(remaining!.conversationId).toBe(fixture.convId);
+
+        // Delete project -> only projectId becomes NULL on conversation & usage_events
+        await tx.delete(projects).where(eq(projects.id, fixture.projId));
+        const [convAfterProj] = await tx
+          .select()
+          .from(conversations)
+          .where(eq(conversations.id, fixture.convId));
+        expect(convAfterProj!.projectId).toBeNull();
+        expect(convAfterProj!.workspaceId).toBe(ws.id);
+
+        // Delete workspace_model -> only preferredModelId / selectedModelId / workspaceModelId become NULL
+        await tx.delete(workspaceModels).where(eq(workspaceModels.id, fixture.modelId));
+        const [routeAfterModel] = await tx
+          .select()
+          .from(modelRoutes)
+          .where(eq(modelRoutes.id, fixture.routeId));
+        expect(routeAfterModel!.preferredModelId).toBeNull();
+        expect(routeAfterModel!.workspaceId).toBe(ws.id);
+
+        const [usageAfterModel] = await tx
+          .select()
+          .from(usageEvents)
+          .where(eq(usageEvents.id, fixture.usageId));
+        expect(usageAfterModel!.workspaceModelId).toBeNull();
+        expect(usageAfterModel!.projectId).toBeNull();
+        expect(usageAfterModel!.workspaceId).toBe(ws.id);
+      }
+    );
+  });
+
+  it("rotates credential master keys in DB from k1 to k2 while preserving AAD", async () => {
+    const suffix = randomBytes(4).toString("hex");
+    const userId = `rot-${suffix}`;
+    await adminDb.insert(user).values({
+      id: userId,
+      name: "Rotator",
+      email: `${userId}@nexus.local`,
+      emailVerified: false,
+    });
+    const ws = await createWorkspaceWithDefaults(appDb, {
+      name: `Rot WS ${suffix}`,
+      ownerUserId: userId,
+    });
+
+    const key1 = randomBytes(32);
+    const key2 = randomBytes(32);
+    const cipherV1 = new CredentialCipher({ activeKeyVersion: 1, keys: { 1: key1 } });
+    const credId = randomUUID();
+    const enc1 = cipherV1.encrypt("sk-rotate-secret-4321", {
+      workspaceId: ws.id,
+      credentialId: credId,
+      providerKey: "groq",
+    });
+
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId, minimumRole: "owner" },
+      async ({ tx }) => {
+        await tx.insert(providerCredentials).values({
+          id: credId,
+          workspaceId: ws.id,
+          createdByUserId: userId,
+          providerKey: "groq",
+          nickname: "Groq Rot",
+          encryptedSecret: enc1.encryptedSecret,
+          encryptionVersion: 1,
+          keyVersion: 1,
+          keyFingerprint: enc1.keyFingerprint,
+        });
+      }
+    );
+
+    const cipherV2 = new CredentialCipher({ activeKeyVersion: 2, keys: { 1: key1, 2: key2 } });
+    const summary = await rotateCredentialMasterKeys(adminDb, cipherV2, { workspaceId: ws.id });
+    expect(summary.rotated).toBe(1);
+
+    const [updated] = await adminDb
+      .select()
+      .from(providerCredentials)
+      .where(eq(providerCredentials.id, credId));
+    expect(updated!.keyVersion).toBe(2);
+    expect(updated!.encryptedSecret).toMatch(/^enc:v1:k2:/);
+
+    const cipherV2Only = new CredentialCipher({ activeKeyVersion: 2, keys: { 2: key2 } });
+    expect(
+      cipherV2Only.decrypt(updated!.encryptedSecret!, {
+        workspaceId: ws.id,
+        credentialId: credId,
+        providerKey: "groq",
+      })
+    ).toBe("sk-rotate-secret-4321");
+  });
+
+  it("enforces two-level advisory locks for multi-user and same-user stream concurrency & lease recovery", async () => {
+    const suffix = randomBytes(4).toString("hex");
+    const u1 = `conc1-${suffix}`;
+    const u2 = `conc2-${suffix}`;
+    await adminDb.insert(user).values([
+      { id: u1, name: "Conc 1", email: `${u1}@nexus.local`, emailVerified: false },
+      { id: u2, name: "Conc 2", email: `${u2}@nexus.local`, emailVerified: false },
+    ]);
+    const ws = await createWorkspaceWithDefaults(appDb, {
+      name: `Conc WS ${suffix}`,
+      ownerUserId: u1,
+    });
+    await adminDb.insert(workspaceMembers).values({
+      workspaceId: ws.id,
+      userId: u2,
+      role: "member",
+    });
+
+    // Deterministic lock keys differ for workspace vs user
+    const locks1 = deriveAdvisoryLockKeys(ws.id, u1);
+    const locks2 = deriveAdvisoryLockKeys(ws.id, u2);
+    expect(locks1.workspaceLock).toEqual(locks2.workspaceLock);
+    expect(locks1.userLock).not.toEqual(locks2.userLock);
+
+    const conv1 = await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: u1, minimumRole: "member" },
+      async ({ tx }) => {
+        await tx.insert(workspaceAiLimits).values({
+          workspaceId: ws.id,
+          maxConcurrentStreamsPerWorkspace: 2,
+          maxConcurrentStreamsPerUser: 2,
+        });
+        const [c] = await tx
+          .insert(conversations)
+          .values({ workspaceId: ws.id, createdByUserId: u1, title: "U1 Conv" })
+          .returning();
+        return c!.id;
+      }
+    );
+
+    const conv2 = await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: u2, minimumRole: "member" },
+      async ({ tx }) => {
+        const [c] = await tx
+          .insert(conversations)
+          .values({ workspaceId: ws.id, createdByUserId: u2, title: "U2 Conv" })
+          .returning();
+        return c!.id;
+      }
+    );
+
+    // Cross-user conversation FK on active_stream_slots must reject referencing U1's conversation for U2
+    await expect(
+      withWorkspaceScope(
+        appDb,
+        { workspaceId: ws.id, userId: u2, minimumRole: "member" },
+        async ({ tx }) => {
+          await tx.insert(activeStreamSlots).values({
+            workspaceId: ws.id,
+            userId: u2,
+            conversationId: conv1,
+            expiresAt: new Date(Date.now() + 60_000),
+          });
+        }
+      )
+    ).rejects.toThrow();
+
+    // Parallel multi-user race test: workspace cap = 2, 6 simultaneous requests across u1 & u2
+    const multiRace = await Promise.allSettled([
+      reserveStreamSlot(appDb, { workspaceId: ws.id, userId: u1, conversationId: conv1 }),
+      reserveStreamSlot(appDb, { workspaceId: ws.id, userId: u2, conversationId: conv2 }),
+      reserveStreamSlot(appDb, { workspaceId: ws.id, userId: u1, conversationId: conv1 }),
+      reserveStreamSlot(appDb, { workspaceId: ws.id, userId: u2, conversationId: conv2 }),
+      reserveStreamSlot(appDb, { workspaceId: ws.id, userId: u1, conversationId: conv1 }),
+      reserveStreamSlot(appDb, { workspaceId: ws.id, userId: u2, conversationId: conv2 }),
+    ]);
+
+    const succeeded = multiRace.filter((r) => r.status === "fulfilled");
+    const rejected = multiRace.filter((r) => r.status === "rejected");
+    expect(succeeded).toHaveLength(2);
+    expect(rejected).toHaveLength(4);
+    for (const r of rejected) {
+      expect(r.reason).toBeInstanceOf(StreamConcurrencyLimitError);
+    }
+
+    // Release slots, tighten per-user cap to 1 (workspace cap 5), run parallel same-user race test
+    for (const r of succeeded) {
+      const uid = r.value.slotId;
+      // Release under respective owner or admin
+      await adminDb.delete(activeStreamSlots).where(eq(activeStreamSlots.id, uid));
+    }
+    await adminDb
+      .update(workspaceAiLimits)
+      .set({ maxConcurrentStreamsPerWorkspace: 5, maxConcurrentStreamsPerUser: 1 })
+      .where(eq(workspaceAiLimits.workspaceId, ws.id));
+
+    const userRace = await Promise.allSettled(
+      Array.from({ length: 4 }, () =>
+        reserveStreamSlot(appDb, { workspaceId: ws.id, userId: u1, conversationId: conv1 })
+      )
+    );
+    const userOk = userRace.filter((r) => r.status === "fulfilled");
+    const userErr = userRace.filter((r) => r.status === "rejected");
+    expect(userOk).toHaveLength(1);
+    expect(userErr).toHaveLength(3);
+
+    const slotId = userOk[0]!.value.slotId;
+    expect(await renewStreamSlot(appDb, { workspaceId: ws.id, userId: u1, slotId })).toBe(true);
+    await releaseStreamSlot(appDb, { workspaceId: ws.id, userId: u1, slotId });
+
+    // Crash recovery: expired slot is automatically pruned when reserving next slot
+    await adminDb.insert(activeStreamSlots).values({
+      workspaceId: ws.id,
+      userId: u1,
+      conversationId: conv1,
+      expiresAt: sql`now() - interval '10 seconds'`,
+    });
+    const recovered = await reserveStreamSlot(appDb, {
+      workspaceId: ws.id,
+      userId: u1,
+      conversationId: conv1,
+    });
+    expect(recovered.slotId).toBeDefined();
+    await releaseStreamSlot(appDb, {
+      workspaceId: ws.id,
+      userId: u1,
+      slotId: recovered.slotId,
+    });
+  });
+});

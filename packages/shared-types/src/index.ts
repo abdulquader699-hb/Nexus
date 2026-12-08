@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { isAccentAllowedForTheme } from "@nexus/design-tokens";
 
+export * from "./intelligence.js";
+
 export const ApiErrorSchema = z.object({
   error: z.object({
     code: z.string(),

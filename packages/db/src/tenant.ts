@@ -30,7 +30,8 @@ export interface TenantScopeContext {
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Enforces workspace membership & role at both application and PostgreSQL RLS layers.
+ * Enforces workspace membership & role at both application and PostgreSQL RLS layers
+ * using parameterized set_config() calls (never SQL string interpolation).
  */
 export async function withWorkspaceScope<T>(
   db: NexusDatabase,
@@ -74,10 +75,8 @@ export async function withWorkspaceScope<T>(
       );
     }
 
-    // Bind PostgreSQL session setting for Row-Level Security defense in depth.
-    // Validated UUID format guarantees safe literal binding inside SET LOCAL.
     await tx.execute(
-      sql.raw(`SET LOCAL app.current_workspace_id = '${params.workspaceId}'`)
+      sql`SELECT set_config('app.current_workspace_id', ${params.workspaceId}, true), set_config('app.current_user_id', ${params.userId}, true)`
     );
 
     return fn({
@@ -120,7 +119,9 @@ export async function createWorkspaceWithDefaults(
       role: "owner",
     });
 
-    await tx.execute(sql.raw(`SET LOCAL app.current_workspace_id = '${created.id}'`));
+    await tx.execute(
+      sql`SELECT set_config('app.current_workspace_id', ${created.id}, true), set_config('app.current_user_id', ${params.ownerUserId}, true)`
+    );
 
     await tx.insert(workspaceSettings).values({
       workspaceId: created.id,

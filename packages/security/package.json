@@ -17,7 +17,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@nexus/shared-types": "workspace:*"
+    "@nexus/shared-types": "workspace:*",
+    "undici": "8.14.1"
   },
   "devDependencies": {
     "@types/node": "24.10.1",

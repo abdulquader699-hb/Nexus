@@ -16,17 +16,19 @@
 - **Password & Rate Limiting:** Enforce strong password hashing (Better Auth default scrypt/argon2) and `@fastify/rate-limit` on `/api/v1/auth/*` endpoints to mitigate brute-force attacks.
 - **CSRF & Origin Checks:** Strict CORS allowlist (`@fastify/cors`) restricted to the configured `WEB_ORIGIN` (`http://localhost:3000` in dev) and Better Auth trusted origins check.
 
-## 3. Secrets Encryption at Rest (Phase 2+)
-- **Algorithm:** AES-256-GCM authenticated encryption with unique 96-bit random IV per secret and 128-bit auth tag, stored as versioned ciphertext (`v1:<iv>:<tag>:<ciphertext>`).
-- **Key Custody:** `NEXUS_MASTER_KEY` (32-byte base64/hex) stored outside PostgreSQL in environment/secret manager. Support key-version tagging for future rotation.
-- **UI Handling:** Write-only in UI (never returned in GET responses; only masked suffix/nickname and verification metadata returned).
-- **Redaction:** Structured logger (`pino` in Fastify) configured with explicit redaction paths (`req.headers.authorization`, `req.headers.cookie`, `*.apiKey`, `*.token`, `*.secret`, `*.password`).
+## 3. Secrets Encryption at Rest (Phase 2 Stage 1 Implemented)
+- **Algorithm:** AES-256-GCM (`CredentialCipher` in `packages/security/src/crypto.ts`) with unique 96-bit random IV per secret, 128-bit auth tag, and authenticated context **AAD** bound to `${workspaceId}:${credentialId}:${providerKey}`, stored as versioned envelope `enc:v1:k<keyVersion>:<iv_b64u>:<tag_b64u>:<ciphertext_b64u>`.
+- **Key Custody & Rotation:** `NEXUS_MASTER_KEY` (32-byte key for `NEXUS_ACTIVE_KEY_VERSION`) lives outside PostgreSQL in `.env` / secret storage. `NEXUS_MASTER_KEYS_JSON` supports multi-version key rings during rotation, paired with `rotateCredentialMasterKeys` (`packages/db/src/rotate-keys.ts`) which re-encrypts older rows inside a transaction while preserving each row's AAD.
+- **Backup & Recovery Custody:** Database backups (`pg_dump` / `nexus_pgdata` snapshots) **cannot decrypt** `provider_credentials.encrypted_secret` without the corresponding `keyVersion` material from `NEXUS_MASTER_KEY` / `NEXUS_MASTER_KEYS_JSON`. Always back up the key ring separately in an encrypted password/secret vault before rotating or retiring old key versions.
+- **UI & API Handling:** Write-only in UI (`encrypted_secret` and plaintext never returned by read APIs; only masked `keyFingerprint` and `keyVersion` exposed). Omitted `secret` on `PATCH` retains the existing encrypted credential.
+- **Redaction:** Structured logger (`pino` in Fastify) configured with explicit `LOG_REDACT_PATHS` covering both top-level and nested `authorization`, `cookie`, `password`, `token`, `apiKey`, `secret`, `encryptedSecret`, and `masterKey`.
 
 ## 4. Input Validation & File/Network Guards
-- **Schema Validation:** All request params, query strings, bodies, and webhook payloads validated with strict Zod schemas (`zod@^4.6.7`).
-- **Path Traversal Guard (`packages/security`):** Normalize and resolve all file paths against an explicit workspace/project root with realpath verification (`path.resolve` + prefix check + symlink escape denial).
+- **Schema Validation:** All request params, query strings, bodies, and webhook payloads validated with strict Zod schemas (`zod@4.6.7`).
+- **Path Traversal Guard (`packages/security`):** Normalize and resolve all file paths against an explicit root with `resolveContainedPath`. `LocalDiskAttachmentStorage` rejects configuring `NEXUS_STORAGE_DIR` inside `apps/web/public`, validates `5 MB` max size + magic headers (`PNG`/`JPEG`/`WebP`) + strict UTF-8/JSON, and writes atomically via temp file + rename.
 - **Safe ZIP Extraction (Phase 4/6):** Enforce max uncompressed size, max file count, max compression ratio (zip-bomb defense), and reject `..` or absolute entry paths before writing to disk.
-- **SSRF Protection (Phase 2/6/9):** Block outbound user-triggered HTTP/webhook/research fetches to private/loopback/link-local IP ranges (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `::1`, `fc00::/7`) after DNS resolution unless explicitly allowlisted for local companion/Ollama/Hermes adapters.
+- **SSRF Protection (`packages/security/src/ssrf.ts`):** `validateExternalEndpointUrl` + `safeExternalFetch` require `https:`, reject URL credentials, resolve all A/AAAA DNS records, unwrap IPv4-mapped IPv6 (`::ffff:*`), block private/loopback/link-local/metadata/CGNAT/ULA/multicast/reserved IPs, pin the validated IP into an `undici.Agent` connector (preventing DNS rebinding while preserving TLS cert & SNI validation), reject `3xx` redirects (`redirect: "manual"`), and enforce connect/headers/body/total timeouts.
+- **Isolated Ollama Exception:** Local Ollama access uses `validateIsolatedOllamaUrl` strictly behind `NEXUS_ENABLE_LOCAL_OLLAMA=true` and `OLLAMA_BASE_URL` (with `OLLAMA_ALLOW_DOCKER_HOST` restricted solely to Ollama, never generic `openai_compat` endpoints).
 - **Preview Origin Isolation (Phase 3+):** Render user-built project previews on a separate origin/subdomain or sandboxed iframe (`sandbox` attributes without `allow-same-origin` on shared host) to prevent preview JS from reading NEXUS session cookies.
 
 ## 5. Provider Data Governance & Privacy Warnings

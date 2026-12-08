@@ -53,6 +53,18 @@ All entries record verification date, evidence, alternatives considered, and app
 
 ---
 
+### D-013 through D-018: Phase 2 Stage 1 Approved Security & Storage Decisions
+- **Date:** 2026-12-09
+- **Status:** Approved & Implemented in Stage 1
+- **D-013 (RBAC):** Only `owner`/`admin` manage credentials & routing policies; `member`+ use enabled providers & manage private conversations; `viewer` remains blocked (`403`) until sharing ACLs exist.
+- **D-014 (Ollama):** Adapter & isolated URL rules built/tested; live local inference deferred until Ollama is deliberately installed.
+- **D-015 (HTTP/SSE Stack):** Node 24 native `fetch` / `undici@8.14.1` (MIT) + Zod v4 + lightweight SSE parser (installed in Stage 2).
+- **D-016 (Master Key Custody):** `NEXUS_MASTER_KEY` generated in `.env` without modifying `BETTER_AUTH_SECRET`; supports `NEXUS_MASTER_KEYS_JSON` key ring & `rotateCredentialMasterKeys`.
+- **D-017 (Attachment Storage):** `AttachmentStorage` abstraction backed by `LocalDiskAttachmentStorage` at `NEXUS_STORAGE_DIR=./data/attachments` (gitignored, blocked from `apps/web/public`).
+- **D-018 (Global Model Catalog):** Read-only `global_model_catalog` seeded via curated `seed-models.ts`; `nexus_app` restricted to `SELECT` only.
+
+---
+
 ### D-003: Zod v4 Alignment Across API, ORM, and MCP
 - **Date:** 2026-12-09
 - **Status:** Verified & Adopted

@@ -77,7 +77,11 @@ nexus/
 - **Multi-Tenant Isolation:**
   - Every tenant-owned table includes `workspace_id` (and `created_by_user_id` where relevant) with foreign keys and composite indexes.
   - Authorization middleware resolves the authenticated Better Auth session and verifies workspace membership + role before passing a scoped `TenantContext` to data access helpers.
-  - Cross-tenant isolation is enforced at the database query layer and verified via automated integration tests.
+  - Cross-tenant isolation is enforced at the database query layer (`withWorkspaceScope` using parameterized `set_config('app.current_workspace_id', ..., true)` and `set_config('app.current_user_id', ..., true)`) plus PostgreSQL `FORCE ROW LEVEL SECURITY` under the `nexus_app` (`NOSUPERUSER NOBYPASSRLS`) role.
+  - **Phase 2 Stage 1 Database Additions (`0002_intelligence_core.sql`):**
+    - `global_model_catalog` (read-only `SELECT` to `nexus_app`), `provider_credentials`, `workspace_models`, `workspace_model_capability_evidence`, `provider_cooldowns`, `model_routes`, `model_route_fallbacks`, `workspace_ai_limits`, `active_stream_slots`, `conversations` (private by default, deferred circular `active_leaf_message_id` FK), `messages` (3-column self-FK `ON DELETE SET NULL (parent_message_id)`), `chat_idempotency_records`, `message_attachments`, and `usage_events`.
+    - Two-level deterministic advisory locks (`pg_advisory_xact_lock` workspace → user) protect `active_stream_slots` concurrency limits.
+    - Attachment bytes are abstracted behind `AttachmentStorage` (`LocalDiskAttachmentStorage` at `NEXUS_STORAGE_DIR=./data/attachments`, excluded from Git and `apps/web/public`).
 
 ## 4. Phase 1 Minimal Architecture Scope
 

@@ -1,6 +1,10 @@
 import path from "node:path";
 import type { WorkspaceRole } from "@nexus/shared-types";
 
+export * from "./crypto.js";
+export * from "./ssrf.js";
+export * from "./storage.js";
+
 export const LOG_REDACT_PATHS: string[] = [
   "req.headers.authorization",
   "req.headers.cookie",
@@ -9,16 +13,21 @@ export const LOG_REDACT_PATHS: string[] = [
   "token",
   "apiKey",
   "secret",
+  "encryptedSecret",
   "betterAuthSecret",
+  "masterKey",
   "*.password",
   "*.token",
   "*.apiKey",
   "*.secret",
+  "*.encryptedSecret",
   "*.betterAuthSecret",
+  "*.masterKey",
   "*.*.password",
   "*.*.token",
   "*.*.apiKey",
   "*.*.secret",
+  "*.*.encryptedSecret",
 ];
 
 const SENSITIVE_KEY_RE = /(password|secret|token|apikey|api_key|authorization|cookie)/i;
