@@ -323,6 +323,75 @@ importers:
         specifier: 6.0.3
         version: 6.0.3
 
+  integrations/gemini:
+    dependencies:
+      '@nexus/provider-adapters':
+        specifier: workspace:*
+        version: link:../../packages/provider-adapters
+      '@nexus/security':
+        specifier: workspace:*
+        version: link:../../packages/security
+      '@nexus/shared-types':
+        specifier: workspace:*
+        version: link:../../packages/shared-types
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.1
+        version: 24.10.1
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@types/node@24.10.1)(vite@8.4.1(@types/node@24.10.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  integrations/nvidia:
+    dependencies:
+      '@nexus/provider-adapters':
+        specifier: workspace:*
+        version: link:../../packages/provider-adapters
+      '@nexus/shared-types':
+        specifier: workspace:*
+        version: link:../../packages/shared-types
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.1
+        version: 24.10.1
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@types/node@24.10.1)(vite@8.4.1(@types/node@24.10.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  integrations/ollama:
+    dependencies:
+      '@nexus/provider-adapters':
+        specifier: workspace:*
+        version: link:../../packages/provider-adapters
+      '@nexus/security':
+        specifier: workspace:*
+        version: link:../../packages/security
+      '@nexus/shared-types':
+        specifier: workspace:*
+        version: link:../../packages/shared-types
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.1
+        version: 24.10.1
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@types/node@24.10.1)(vite@8.4.1(@types/node@24.10.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
   packages/db:
     dependencies:
       '@nexus/security':
@@ -356,6 +425,62 @@ importers:
 
   packages/design-tokens:
     devDependencies:
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@types/node@24.10.1)(vite@8.4.1(@types/node@24.10.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/model-registry:
+    dependencies:
+      '@nexus/db':
+        specifier: workspace:*
+        version: link:../db
+      '@nexus/provider-adapters':
+        specifier: workspace:*
+        version: link:../provider-adapters
+      '@nexus/shared-types':
+        specifier: workspace:*
+        version: link:../shared-types
+      drizzle-orm:
+        specifier: 0.45.4
+        version: 0.45.4(@types/pg@8.23.1)(kysely@0.29.9)(pg@8.23.1)
+    devDependencies:
+      '@nexus/security':
+        specifier: workspace:*
+        version: link:../security
+      '@types/node':
+        specifier: 24.10.1
+        version: 24.10.1
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@types/node@24.10.1)(vite@8.4.1(@types/node@24.10.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
+  packages/provider-adapters:
+    dependencies:
+      '@nexus/security':
+        specifier: workspace:*
+        version: link:../security
+      '@nexus/shared-types':
+        specifier: workspace:*
+        version: link:../shared-types
+      eventsource-parser:
+        specifier: 4.1.3
+        version: 4.1.3
+      undici:
+        specifier: 8.14.1
+        version: 8.14.1
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.1
+        version: 24.10.1
       typescript:
         specifier: 6.0.3
         version: 6.0.3
@@ -2076,6 +2201,10 @@ packages:
   esutils@2.0.3:
     resolution: {integrity: sha512-kVscqXk4OCp68SZ0dkgEKVi6/8ij300KBWTJq32P/dYeWTSwK41WyTxalN1eRmA5Z9UU/LX9D7FWSmV9SAYx6g==}
     engines: {node: '>=0.10.0'}
+
+  eventsource-parser@4.1.3:
+    resolution: {integrity: sha512-jZVIVilXZfAx6H20ZKKEj5dabbpD9ETmMj3uHsjMmgBzBHB6tsHrmdWB4mAiy3amtN6MOoVkfXRQu4wf1n88Rw==}
+    engines: {node: '>=22.12'}
 
   expect-type@1.4.0:
     resolution: {integrity: sha512-KfYbmpRm0VbLjEvVa9yGwCi9GI34xvi7A/HXYWQO65CSD2u3MczUJSuwXKFIxlGsgBQizV9q5J9NHj4VG0n+pA==}
@@ -4080,6 +4209,8 @@ snapshots:
       '@types/estree': 1.0.11
 
   esutils@2.0.3: {}
+
+  eventsource-parser@4.1.3: {}
 
   expect-type@1.4.0: {}
 

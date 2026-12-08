@@ -1,0 +1,31 @@
+{
+  "name": "@nexus/model-registry",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@nexus/db": "workspace:*",
+    "@nexus/provider-adapters": "workspace:*",
+    "@nexus/shared-types": "workspace:*",
+    "drizzle-orm": "0.45.4"
+  },
+  "devDependencies": {
+    "@nexus/security": "workspace:*",
+    "@types/node": "24.10.1",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2"
+  }
+}

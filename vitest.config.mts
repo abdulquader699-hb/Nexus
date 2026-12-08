@@ -33,6 +33,41 @@ export default defineConfig({
       },
       {
         test: {
+          name: "provider-adapters",
+          root: "./packages/provider-adapters",
+          include: ["src/**/*.test.ts"],
+        },
+      },
+      {
+        test: {
+          name: "integration-nvidia",
+          root: "./integrations/nvidia",
+          include: ["src/**/*.test.ts"],
+        },
+      },
+      {
+        test: {
+          name: "integration-gemini",
+          root: "./integrations/gemini",
+          include: ["src/**/*.test.ts"],
+        },
+      },
+      {
+        test: {
+          name: "integration-ollama",
+          root: "./integrations/ollama",
+          include: ["src/**/*.test.ts"],
+        },
+      },
+      {
+        test: {
+          name: "model-registry",
+          root: "./packages/model-registry",
+          include: ["src/**/*.test.ts"],
+        },
+      },
+      {
+        test: {
           name: "api",
           root: "./apps/api",
           include: ["src/**/*.test.ts"],

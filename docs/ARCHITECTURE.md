@@ -42,17 +42,18 @@ nexus/
     shared-types/        # Shared Zod schemas, API DTOs, error shapes
     security/            # AES-256-GCM crypto, redaction, path/SSRF guards
     db/                  # Drizzle ORM schema, migrations, tenant query helpers
-    provider-gateway/    # Normalized AI gateway, retry/cooldown/failover (Phase 2)
-    provider-adapters/   # NVIDIA, Gemini, Groq, OpenRouter, Ollama, etc. (Phase 2)
-    model-registry/      # Live/curated model discovery & capability probes (Phase 2)
+    provider-gateway/    # Normalized AI gateway, retry/cooldown/failover (Phase 2 Stage 3)
+    provider-adapters/   # Normalized contract, test adapter, OpenAI-compat, Groq, OpenRouter (Stage 2)
+    model-registry/      # Catalog vs workspace model registry & capability evidence (Stage 2)
     project-context/     # Shared project identity & bounded context retrieval (Phase 3+)
     agent-adapters/      # OpenCode & future coding runtime adapters (Phase 4)
     design-document/     # Structured NEXUS Design & Animation AST (Phase 7-8)
     workflow-core/       # NEXUS-owned node schemas & DAG runner (Phase 9)
     mcp-client/          # Official @modelcontextprotocol/sdk client + policy (Phase 10)
   integrations/
-    nvidia/              # Phase 2
-    ollama/              # Phase 2
+    nvidia/              # Phase 2 Stage 2 (NVIDIA NIM OpenAI-compatible adapter)
+    gemini/              # Phase 2 Stage 2 (Google Gemini native v1beta adapter)
+    ollama/              # Phase 2 Stage 2 (Isolated local Ollama adapter)
     github/              # Phase 4
     hermes/              # Phase 10 (ACP / MCP / Gateway bridge to local Hermes)
   docs/
