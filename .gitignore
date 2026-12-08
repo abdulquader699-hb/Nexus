@@ -1,0 +1,30 @@
+# Dependencies & build artifacts
+node_modules/
+.pnpm-store/
+dist/
+build/
+.next/
+out/
+.turbo/
+coverage/
+test-results/
+playwright-report/
+
+# Environment & secrets (NEVER commit real secrets)
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Logs & OS files
+*.log
+logs/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE / local tooling
+.vscode/
+.idea/
+*.tsbuildinfo

@@ -1,0 +1,125 @@
+# NEXUS Architecture & Technical Decisions Log
+
+All entries record verification date, evidence, alternatives considered, and approval status.
+
+---
+
+### D-001: TypeScript Compiler Version Pinning (Phase 1)
+- **Date:** 2026-12-09
+- **Status:** Proposed for User Approval
+- **Verified Evidence:**
+  - `npm view typescript dist-tags` shows `latest` is `7.0.2` (native Go compiler `tsgo`), `6.0.3` is latest 6.x, and `5.9.3` is latest 5.x.
+  - `typescript@7.0.2` removes the Node.js programmatic compiler API (migrated to Go binary).
+  - `npm view typescript-eslint peerDependencies` (`8.75.0`) requires `typescript: ">=4.8.4 <6.1.0"`.
+  - `next@16.5.1` supports TS 6/7, and `drizzle-orm@0.45.4` supports modern `moduleResolution: "bundler"` / `"nodenext"`.
+- **Decision:** Pin `typescript@6.0.3` across the monorepo in Phase 1 so `tsc`, `eslint`/`typescript-eslint`, `tsx`, `vitest`, and `drizzle-kit` share a single compatible toolchain without bridge hacks (`@typescript/typescript6`). Re-evaluate `typescript@7.x` once `typescript-eslint` publishes official TS 7 support.
+
+---
+
+### D-002: Local PostgreSQL + pgvector Provisioning on Windows 11 Home
+- **Date:** 2026-12-09
+- **Status:** Needs User Decision Before Phase 1 Coding
+- **Verified Evidence:**
+  - Currently, neither `psql` (PostgreSQL), `docker`, nor `wsl` is installed on the host machine (`Windows 11 Home Single Language`, 16 GB RAM).
+  - Running `pgvector` on Windows natively requires compiling `pgvector` with MSVC/Visual Studio C++ tools, whereas Docker + WSL2 provides pre-built `pgvector/pgvector:pg17` images with exact production parity.
+  - However, Docker Desktop + WSL2 consumes ~2–4 GB RAM continuously on a 16 GB laptop when running alongside Next.js, Fastify, and a browser.
+- **Options:**
+  - **Option A (Recommended for parity):** Enable WSL2 and install Docker Desktop (or lightweight Rancher/Podman/WSL2 PostgreSQL) using `infra/docker-compose.yml` (`pgvector/pgvector:pg17`), started on-demand via `pnpm db:up` / stopped when idle to protect the 16 GB RAM budget.
+  - **Option B (Lowest RAM footprint):** Install native Windows PostgreSQL 17 + prebuilt/compiled `pgvector` DLL (or use an external/managed PostgreSQL with `pgvector` such as Neon/Supabase dev DB for Phase 1 while keeping `docker-compose.yml` for CI/prod).
+- **Smallest Safe Recommendation:** Use Docker + WSL2 with `infra/docker-compose.yml` (on-demand start/stop) as primary, OR a free/dev remote PostgreSQL+pgvector instance ONLY if the user prefers not to enable WSL2 yet.
+- **Phase 1 Update (2026-12-09):** User approved **Option A** (`WSL2 + Docker Desktop`, `pgvector/pgvector:pg17`, `mem_limit: 512m`, persistent volume `nexus_pgdata`). `infra/docker-compose.yml` and `infra/scripts/db.mjs` (`db:up`, `db:down`, `db:health`) are implemented; executing `db:up` on this host requires the user to install/enable WSL2 + Docker Desktop.
+
+---
+
+### D-010: Self-Hosted Fonts (`geist` + `@fontsource/space-grotesk`)
+- **Date:** 2026-12-09
+- **Status:** Verified & Adopted
+- **Verified Evidence:** `next/font/google` failed `next build` when `fonts.googleapis.com` could not be reached during offline/sandboxed compilation.
+- **Decision:** Bundle `geist@1.9.2` (SIL OFL-1.1) and `@fontsource/space-grotesk@5.3.1` (SIL OFL-1.1) locally in `apps/web` so Next.js production builds remain deterministic and offline-safe while honoring the exact typography direction in `NEXUS_SPEC.md` §38.
+
+---
+
+### D-011: Same-Origin `/api/v1/*` Rewrite Proxy in `apps/web`
+- **Date:** 2026-12-09
+- **Status:** Verified & Adopted
+- **Decision:** Proxy `/api/v1/*` from Next.js (`apps/web/next.config.ts`) to `API_INTERNAL_URL` (`http://127.0.0.1:4000`) so Better Auth `SameSite=Lax` HttpOnly cookies operate on a single origin (`http://localhost:3000`) without weakening CORS or exposing PostgreSQL/secrets to the frontend.
+
+---
+
+### D-012: TypeScript 6.0 Explicit `"types": ["node"]` in Node Packages
+- **Date:** 2026-12-09
+- **Status:** Verified & Adopted
+- **Verified Evidence:** `typescript@6.0.3` defaults `compilerOptions.types` to `[]`, requiring explicit `"types": ["node"]` in Node packages (`@nexus/security`, `@nexus/db`, `@nexus/api`) for `node:*` imports.
+
+---
+
+### D-003: Zod v4 Alignment Across API, ORM, and MCP
+- **Date:** 2026-12-09
+- **Status:** Verified & Adopted
+- **Verified Evidence:**
+  - `zod@4.6.7` (`latest`) is installed/resolved cleanly by `fastify-type-provider-zod@7.0.0` (`>=4.1.5`), `drizzle-zod@0.8.3` (`^3.25.0 || ^4.0.0`), and `@modelcontextprotocol/sdk@1.32.2` (`^3.25 || ^4.0`).
+- **Decision:** Standardize on `zod@^4.6.7` across `packages/shared-types`, `apps/api`, and `apps/web`.
+
+---
+
+### D-004: Fastify + Better Auth Integration Pattern
+- **Date:** 2026-12-09
+- **Status:** Verified & Adopted
+- **Verified Evidence:**
+  - `better-auth@1.7.30` (MIT) supports `pg@^8.0.0`, `drizzle-orm@^0.45.2`, `next@^16.0.0`, and `react@^19.0.0`.
+  - Better Auth supports framework-agnostic Web Request/Response handlers, allowing `apps/api` (Fastify) to mount `/api/v1/auth/*` directly as the single authoritative auth server, while `apps/web` forwards cookies/session requests to `apps/api` (or via Next.js rewrite/proxy on same-site origin) so sessions work uniformly across REST, SSE, and WebSockets.
+- **Decision:** Mount Better Auth inside `apps/api` backed by PostgreSQL + Drizzle adapter (`packages/db`). `apps/web` never connects directly to PostgreSQL.
+
+---
+
+### D-005: OpenCode & Hermes Agent Integration Boundaries
+- **Date:** 2026-12-09
+- **Status:** Verified (Phase 0) — Implementation in Phase 4 (OpenCode) & Phase 10 (Hermes)
+- **Verified Evidence:**
+  - **OpenCode (`anomalyco/opencode`):** MIT License; native Windows support (`opencode-desktop-win-x64.exe`, signed Windows helper binaries `rg.exe`, `opencode-pty.exe`); headless server mode via `opencode serve --port 4096 --hostname 127.0.0.1` exposing OpenAPI 3.1 (`/doc`), health (`GET /global/health`), SSE event stream (`GET /global/event`), and session endpoints (`POST /session/:id/message`, `/prompt_async`, `/command`, `/shell`). Not currently installed locally.
+  - **Hermes Agent (`NousResearch/hermes-agent`):** MIT License; **already installed locally** at `C:\Users\abdulquader\AppData\Local\hermes\hermes-agent` (`v0.22.0+119.g0e427d7`, Python `3.14.7`). Verified three official programmatic surfaces in local codebase:
+    1. `acp_adapter/server.py` (Agent Client Protocol server over stdio/JSON-RPC: initialize, sessions, prompts, tool events, approvals, model switching).
+    2. `mcp_serve.py` (`hermes mcp serve` stdio MCP server exposing 9+ conversation/channel/approval tools).
+    3. `tui_gateway/server.py` (JSON-RPC gateway for sessions, checkpoints, config, slash commands).
+- **Decision:** Wrap OpenCode behind `packages/agent-adapters` using its HTTP/SSE `serve` contract (via Companion when local). Wrap Hermes via `integrations/hermes` using its ACP / MCP stdio adapters (via Companion when local), preserving Hermes's own state (`state.db`) and skills without rebuilding Hermes.
+
+---
+
+### D-006: AI Provider Terms, Trial Boundaries, and Model Discovery
+- **Date:** 2026-12-09
+- **Status:** Verified — Enforced in Phase 2 Design
+- **Verified Evidence:**
+  - **NVIDIA NIM (`integrate.api.nvidia.com/v1`):** OpenAI-compatible; supports `GET /v1/models` with Bearer token. **Critical Terms Constraint:** `build.nvidia.com` free access is governed by NVIDIA API Trial Terms — strictly for individual developer exploration, prototyping, testing, and evaluation; **commercial/production use is prohibited** without NVIDIA AI Enterprise / paid licensing, and trial inputs/outputs may be used for model/product improvement (not zero-data-retention).
+  - **Google Gemini (`generativelanguage.googleapis.com/v1beta/models`):** Supports live model discovery (`?key=` or `x-goog-api-key`). **Critical Terms Constraint:** Unpaid/Free Tier allows Google to use prompts, files, and outputs for product improvement and human review; Paid Tier (linked Cloud Billing) provides non-training data governance.
+  - **Groq (`api.groq.com/openai/v1/models`):** OpenAI-compatible model discovery; subject to GroqCloud ToS and rapid model deprecation.
+  - **OpenRouter (`openrouter.ai/api/v1/models`):** Exposes pricing, context length, modalities, and `zdr` (zero data retention) flags per model endpoint.
+  - **Ollama (`localhost:11434/api/tags` & `/v1/models`):** Local open-weight inference; no external data retention; subject to individual model weights licences (Apache-2.0, MIT, Llama Community License, etc.). Not currently installed locally.
+- **Decision:** Registry entries (`model_registry`) must store `tier_type` (`open_weight` | `free_api_trial` | `paid_api` | `local_self_hosted`), `commercial_use_allowed`, and `data_retention_policy`. UI must surface privacy/non-production warnings before sending sensitive project data to trial/free-tier endpoints.
+
+---
+
+### D-007: GSAP and n8n Hard Boundaries
+- **Date:** 2026-12-09
+- **Status:** Verified & Enforced
+- **Verified Evidence:**
+  - **GSAP (`gsap@3.15.1`):** Webflow's "Standard 'no charge' license" (`https://gsap.com/standard-license`) permits commercial websites/apps, **but strictly prohibits** using GSAP to power a competing visual no-code website builder, visual keyframe timeline editor, or no-code animation SaaS.
+  - **n8n (Sustainable Use License):** Permits internal business automation and agency service work, **but prohibits** embedding n8n as the workflow engine of a commercial multi-tenant SaaS or exposing n8n's builder/execution to external end-users without an n8n commercial/embed agreement.
+- **Decision:**
+  - Animation Studio (Phase 8) uses **Motion (`motion@15.0.2`, MIT)**, CSS, Web Animations API, and **Three.js / React Three Fiber (`MIT`)**. GSAP is strictly restricted (at most) to hand-written NEXUS landing-page code if explicitly desired in Phase 5, and is **never** installed inside Animation Studio.
+  - Automation Studio (Phase 9) uses **React Flow (`@xyflow/react@13.0.3`, MIT)** + NEXUS-owned node schemas + `pg-boss` runner. n8n is supported solely as an optional outbound/inbound authenticated webhook node targeting the user's own external n8n instance.
+
+---
+
+### D-008: Package Manager Selection
+- **Date:** 2026-12-09
+- **Status:** Proposed for User Approval
+- **Verified Evidence:** `corepack@0.34.6` is installed with Node `v24.15.0`; `pnpm@12.26.0` (MIT) is latest on npm. `pnpm` is not yet activated on PATH.
+- **Decision:** Use `pnpm` workspaces (`packageManager` field in root `package.json`, activated via `corepack enable` or `npx pnpm`) for strict dependency isolation and fast workspace linking in the monorepo.
+
+---
+
+### D-009: Windows Terminal PTY (`node-pty`) Risk Mitigation
+- **Date:** 2026-12-09
+- **Status:** Flagged for Phase 3
+- **Verified Evidence:** `@xterm/xterm@6.0.0` (MIT) provides the browser terminal UI. On Windows, `node-pty@1.1.0` (MIT) relies on native C++ ConPTY bindings (prebuilds or MSVC Build Tools when prebuilds don't match Node `v24.15.0` ABI).
+- **Decision:** Do not install `node-pty` in Phase 1. In Phase 3 (`apps/companion`), verify `node-pty` prebuilt binary availability for Node 24 on Windows x64 first, with fallback to `child_process` ConPTY wrapper or OpenCode's signed `opencode-pty` helper if native build tools are absent.

@@ -1,0 +1,36 @@
+@import "tailwindcss";
+@import "@nexus/design-tokens/styles.css";
+@source "../../../../packages/ui/src";
+
+@layer base {
+  html,
+  body {
+    background-color: var(--nexus-bg);
+    color: var(--nexus-text);
+    font-family: var(--font-geist-sans), 'Geist', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: 'Space Grotesk', system-ui, sans-serif;
+    letter-spacing: -0.02em;
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family: var(--font-geist-mono), 'Geist Mono', ui-monospace, monospace;
+  }
+}
+
+/* Subtle architectural grid for landing & workspace headers — never noisy behind code */
+.nexus-grid-bg {
+  background-image:
+    linear-gradient(to right, color-mix(in srgb, var(--nexus-border) 36%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in srgb, var(--nexus-border) 36%, transparent) 1px, transparent 1px);
+  background-size: 32px 32px;
+}

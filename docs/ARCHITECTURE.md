@@ -1,0 +1,111 @@
+# NEXUS Architecture Specification
+
+> **Status:** Phase 0 Baseline (Approved Pending User Review)  
+> **Verification Date:** 2026-12-09  
+> **Source of Truth:** `NEXUS_SPEC.md`
+
+## 1. Architectural Overview
+
+NEXUS is structured as a **TypeScript modular monolith** with dedicated background worker processes and an optional, least-privilege Windows Local Companion service. No premature microservices, no Redis, no Temporal, and no Qdrant are introduced in the initial baseline.
+
+### Core Processes
+1. **`apps/web` (Next.js 16 + React 19 + Tailwind CSS v4 + shadcn/ui)**
+   - Renders the landing experience, global shell, navigation across the three pillars (Intelligence, Development, Automation), and studios.
+   - **Strict Boundary:** Never calls AI model providers directly and never holds provider secrets. Communicates exclusively with `apps/api` (`/api/v1/*`) and Better Auth endpoints over HTTP/SSE/WebSockets.
+2. **`apps/api` (Fastify 5 + Zod + OpenAPI)**
+   - Owns all REST API routes (`/api/v1/*`), SSE streams (chat, council, research, agent events), WebSocket endpoints (terminal, companion relay, live runtime status), Better Auth session verification, tenant/workspace authorization, and input/output Zod validation (`fastify-type-provider-zod`).
+3. **`apps/worker` (Node.js + pg-boss)**
+   - Consumes PostgreSQL-backed `pg-boss` queues for asynchronous and durable jobs: document ingestion/embeddings, scheduled workflows, webhook executions, evaluation runs, and long-running background agent tasks.
+4. **`apps/companion` (Node.js/TypeScript Windows Service — Phase 3+)**
+   - Runs locally on the owner's Windows 11 machine (`127.0.0.1` by default) with explicit one-time pairing and outbound authenticated WebSocket/TLS connection to the API when active.
+   - Bridges controlled local filesystem access, Git operations, local dev servers, Ollama, OpenCode, and Hermes Agent without exposing local ports publicly.
+
+## 2. Monorepo Layout
+
+Managed via `pnpm` workspaces (`corepack enable` / `pnpm@12.26.0` verified):
+
+```text
+nexus/
+  NEXUS_SPEC.md
+  package.json
+  pnpm-workspace.yaml
+  tsconfig.base.json
+  apps/
+    web/                 # Next.js 16 (App Router, Tailwind v4, shadcn/ui)
+    api/                 # Fastify 5 API + Better Auth + OpenAPI + SSE/WS
+    worker/              # pg-boss background job workers (Phase 2+/6+/9+)
+    companion/           # Windows local companion service (Phase 3+)
+    desktop/             # Future desktop wrapper (Phase 12, deferred)
+  packages/
+    design-tokens/       # Starting colour/type/spacing/motion tokens + CSS vars
+    ui/                  # Shared accessible UI primitives + "The Thread" motif
+    shared-types/        # Shared Zod schemas, API DTOs, error shapes
+    security/            # AES-256-GCM crypto, redaction, path/SSRF guards
+    db/                  # Drizzle ORM schema, migrations, tenant query helpers
+    provider-gateway/    # Normalized AI gateway, retry/cooldown/failover (Phase 2)
+    provider-adapters/   # NVIDIA, Gemini, Groq, OpenRouter, Ollama, etc. (Phase 2)
+    model-registry/      # Live/curated model discovery & capability probes (Phase 2)
+    project-context/     # Shared project identity & bounded context retrieval (Phase 3+)
+    agent-adapters/      # OpenCode & future coding runtime adapters (Phase 4)
+    design-document/     # Structured NEXUS Design & Animation AST (Phase 7-8)
+    workflow-core/       # NEXUS-owned node schemas & DAG runner (Phase 9)
+    mcp-client/          # Official @modelcontextprotocol/sdk client + policy (Phase 10)
+  integrations/
+    nvidia/              # Phase 2
+    ollama/              # Phase 2
+    github/              # Phase 4
+    hermes/              # Phase 10 (ACP / MCP / Gateway bridge to local Hermes)
+  docs/
+    ARCHITECTURE.md
+    DECISIONS.md
+    OSS_REGISTRY.md
+    SECURITY.md
+    PROGRESS.md
+    TRACEABILITY.md
+    PHASE_1_CHECKLIST.md
+  infra/
+    docker-compose.yml   # PostgreSQL 17/18 + pgvector for local/prod parity
+    migrations/          # Drizzle SQL migrations
+    scripts/             # Verification, backup/restore, healthcheck scripts
+```
+
+## 3. Data & Persistence Architecture
+
+- **Primary Database:** PostgreSQL with `pgvector` extension.
+- **ORM & Migrations:** `drizzle-orm` + `drizzle-kit` + `drizzle-zod`. All schema changes must use versioned SQL migrations in `infra/migrations/` (or `packages/db/drizzle/`) with explicit rollback steps considered.
+- **Job Queue:** `pg-boss` using the same PostgreSQL database (`pgboss` schema).
+- **Multi-Tenant Isolation:**
+  - Every tenant-owned table includes `workspace_id` (and `created_by_user_id` where relevant) with foreign keys and composite indexes.
+  - Authorization middleware resolves the authenticated Better Auth session and verifies workspace membership + role before passing a scoped `TenantContext` to data access helpers.
+  - Cross-tenant isolation is enforced at the database query layer and verified via automated integration tests.
+
+## 4. Phase 1 Minimal Architecture Scope
+
+Phase 1 establishes the verified foundation without premature complexity:
+- **Included in Phase 1:**
+  - Monorepo workspace (`pnpm`, strict `tsconfig.base.json`, Vitest, Playwright).
+  - `packages/design-tokens` + `packages/ui` (WCAG AA checked dark/light tokens, Space Grotesk / Geist / Geist Mono font stack, base interactive components, reduced-motion support, and "The Thread" component ready to reflect real state).
+  - `packages/db` + PostgreSQL connection + Better Auth tables + core tenant tables (`users`, `sessions`, `accounts`, `verifications`, `workspaces`, `workspace_members`, `workspace_settings`, `projects`, `audit_events`).
+  - `apps/api` (Fastify 5 `/api/v1/health`, `/api/v1/auth/*` via Better Auth, `/api/v1/workspaces/*`, `/api/v1/projects/*`, `/api/v1/settings`, OpenAPI `/documentation`).
+  - `apps/web`: Minimal honest landing page shell (non-bloated, responsive, sign-in/register CTA, static fallback) + authenticated Global App Shell (collapsible sidebar, top bar with `Ctrl+K` command palette, workspace/project switcher, Settings screen for theme/tokens/density/motion, and Home Dashboard showing real workspace/project/settings data and honest "Not yet connected / Phase 2+" indicators where subsystems are pending).
+- **Explicitly Deferred from Phase 1:**
+  - Live LLM calls, provider credentials vault, chat streaming (Phase 2).
+  - Local companion, Monaco editor, xterm.js terminal, Playwright preview loop (Phase 3).
+  - Coding agents / OpenCode / Git (Phase 4).
+  - Full 3D cinematic landing polish (Phase 5).
+  - `apps/worker` `pg-boss` consumer loop (scaffolded in Phase 2/6 when async jobs exist; healthcheck/queue schema only if needed).
+
+## 5. Local Hardware & Environment Alignment
+
+Verified host environment (2026-12-09):
+- **OS:** Windows 11 Home Single Language (Build 26300, 64-bit)
+- **Hardware:** Lenovo 83DV (LOQ), 16 GB RAM (~15.8 GiB usable), NVIDIA GeForce RTX 3050 6 GB Laptop GPU (6144 MiB VRAM, driver 610.88), ~267 GiB free on `C:`.
+- **Installed:** Node.js `v24.15.0`, npm `11.12.1`, Corepack `0.34.6`, Git `2.54.0.windows.1`, Hermes Agent `v0.22.0+119.g0e427d7` (with bundled Python `3.14.7` & `uv`).
+- **Missing on Host (Action Required before Phase 1 runtime):**
+  - PostgreSQL + `pgvector` (either native Windows PostgreSQL + pgvector, or Docker Desktop + WSL2 — see `DECISIONS.md` D-002).
+  - `pnpm` activation via `corepack enable` (or `npm i -g pnpm`).
+  - Future phases: Ollama (Phase 2 local inference), OpenCode CLI (Phase 4), FFmpeg (Phase 8 media export).
+
+Resource constraints:
+- With 16 GB RAM and 6 GB VRAM, NEXUS must never auto-launch Docker containers, headless browsers, background workers, and local LLMs simultaneously unless triggered by user action.
+- Local agent concurrency defaults to `1`; heavy tasks route to authorized cloud providers with user visibility.

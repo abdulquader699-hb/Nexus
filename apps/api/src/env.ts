@@ -1,0 +1,38 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { z } from "zod";
+
+const ApiEnvSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  API_HOST: z.string().default("127.0.0.1"),
+  API_PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]).default("info"),
+  DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
+  BETTER_AUTH_SECRET: z.string().min(32, "BETTER_AUTH_SECRET must be at least 32 characters"),
+  BETTER_AUTH_URL: z.string().url().default("http://127.0.0.1:4000"),
+  WEB_ORIGIN: z.string().url().default("http://localhost:3000"),
+});
+
+export type ApiEnv = z.infer<typeof ApiEnvSchema>;
+
+export function loadRootEnvFile(): void {
+  const envPath = resolve(import.meta.dirname, "../../../.env");
+  if (!existsSync(envPath)) return;
+  const content = readFileSync(envPath, "utf8");
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim();
+    if (!(key in process.env)) {
+      process.env[key] = val;
+    }
+  }
+}
+
+export function parseApiEnv(overrides?: Partial<Record<string, string>>): ApiEnv {
+  const merged = { ...process.env, ...overrides };
+  return ApiEnvSchema.parse(merged);
+}
