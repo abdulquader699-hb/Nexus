@@ -114,3 +114,17 @@ Verified host environment (2026-12-09):
 Resource constraints:
 - With 16 GB RAM and 6 GB VRAM, NEXUS must never auto-launch Docker containers, headless browsers, background workers, and local LLMs simultaneously unless triggered by user action.
 - Local agent concurrency defaults to `1`; heavy tasks route to authorized cloud providers with user visibility.
+
+## 6. Phase 2 Stage 3: Provider Gateway & Routing (`packages/provider-gateway`)
+
+- **Public Interface (`ProviderGateway`):** Exposes `resolveRoute`, `complete`, and `stream` backed by `AdapterRegistry` (`nvidia`, `gemini`, `ollama`, `groq`, `openrouter`, `openai_compat`, `test_adapter`), without duplicating provider-specific HTTP code.
+- **Routing Modes (8):** `manual`, `auto`, `best_reasoning`, `coding`, `fast`, `vision`, `local_only`, and `cost_optimised`. Required capabilities (`streaming`, `vision`, `structured_output`, `reasoning_effort`) must have verified `state = "supported"` in `workspace_model_capability_evidence`; `"unknown"` is never treated as supported. Configurable `preferNemotron` boosts matching catalog/workspace candidates only when explicitly requested.
+- **Retry, Cooldown & Failover Semantics:**
+  - Permanent errors (`auth_error`, `invalid_model`, `retired_endpoint`, `quota_exhausted`, `ssrf_blocked`) are never retried on the same target.
+  - Transient errors (`provider_outage`, `timeout`, `network_error`, retryable pre-first-token empty streams) use bounded exponential backoff with jitter capped by remaining request deadline and `AbortSignal`.
+  - `429` / quota responses persist `provider_cooldowns` rows (`credential`, `model:<externalModelId>`, or `provider:<providerKey>`) honoring `Retry-After`.
+  - Pre-first-token failover applies to automatic modes only (`manual` never switches models silently); post-first-token failures NEVER retry or switch providers (`terminalStatus: "interrupted"`).
+- **Concurrency, Idempotency & Usage:**
+  - Integrates `reserveStreamSlot`, `renewStreamSlot`, and `releaseStreamSlot` (workspace-then-user advisory locks) with automatic slot release on completion, cancellation, error, or early iterator `.return()`.
+  - Atomic idempotency via `chat_idempotency_records` (`payloadHash` mismatch -> `409 IDEMPOTENCY_CONFLICT`; completed key reuse avoids duplicate provider execution).
+  - Usage and verified cost calculation (`usage_events`) preserves `provider_reported` / `not_reported` usage sources and sets `costStatus = "unknown"` (`reported_cost_usd = NULL`) whenever pricing metadata or token counts are absent.

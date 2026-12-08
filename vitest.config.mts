@@ -68,6 +68,13 @@ export default defineConfig({
       },
       {
         test: {
+          name: "provider-gateway",
+          root: "./packages/provider-gateway",
+          include: ["src/**/*.test.ts"],
+        },
+      },
+      {
+        test: {
           name: "api",
           root: "./apps/api",
           include: ["src/**/*.test.ts"],

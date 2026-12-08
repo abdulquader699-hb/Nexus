@@ -125,3 +125,8 @@
 | **Plane / Vikunja / OpenProject** | Respective repos | **AGPL-3.0** / **AGPL-3.0** / **GPL-3.0** | Copyleft network/distribution | Reference only (study UX) | **Do not embed** — build Tasks natively (Phase 11) |
 | **AppFlowy** | `AppFlowy-IO/AppFlowy` | MPL-2.0 (core) + Commercial | Core MPL-2.0 | Reference only | Build natively |
 | **Super Productivity / WeKan** | Respective repos | MIT / MIT | Free commercial | Reference only | Build natively |
+
+---
+
+## Stage 3 Verification Note (2026-12-09)
+- `packages/provider-gateway` introduced **zero new third-party dependencies**, reusing verified Stage 1/2 packages (`zod@4.6.7`, `drizzle-orm@0.45.4`, `undici@8.14.1`, `eventsource-parser@4.1.3`).

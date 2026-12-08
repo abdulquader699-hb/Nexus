@@ -135,3 +135,14 @@ All entries record verification date, evidence, alternatives considered, and app
 - **Status:** Flagged for Phase 3
 - **Verified Evidence:** `@xterm/xterm@6.0.0` (MIT) provides the browser terminal UI. On Windows, `node-pty@1.1.0` (MIT) relies on native C++ ConPTY bindings (prebuilds or MSVC Build Tools when prebuilds don't match Node `v24.15.0` ABI).
 - **Decision:** Do not install `node-pty` in Phase 1. In Phase 3 (`apps/companion`), verify `node-pty` prebuilt binary availability for Node 24 on Windows x64 first, with fallback to `child_process` ConPTY wrapper or OpenCode's signed `opencode-pty` helper if native build tools are absent.
+
+---
+
+### D-019: Provider Gateway Routing, Retry/Cooldown & Cost Policies (Phase 2 Stage 3)
+- **Date:** 2026-12-09
+- **Status:** Verified & Implemented (`packages/provider-gateway`)
+- **Decision & Invariants:**
+  - **Unknown Means Ineligible / Unknown Cost:** Missing capability evidence (`state = "unknown"`) never satisfies a required capability (`streaming`, `vision`, `structured_output`, `reasoning_effort`). Missing pricing metadata or missing provider token counts yield `costStatus = "unknown"` and `reported_cost_usd = NULL` rather than `$0`.
+  - **First-Token Failover Boundary:** Retries and automatic failover may occur strictly **before** any user-visible `token` or `tool_call_delta` has reached the caller; once a first token is emitted, failures terminate as `"interrupted"` without silently switching providers. Manual selections (`routerMode = "manual"`) never silently switch models.
+  - **Deadline vs Client Cancel:** Adapter aborts triggered while gateway `AbortSignal.timeout(remainingMs)` has fired and caller `abortSignal` has not are normalized as `errorClass = "timeout"` (`504`), distinct from client `"cancelled"`.
+  - **No New Dependencies:** Stage 3 reuses verified Stage 1/Stage 2 dependencies (`zod@4.6.7`, `drizzle-orm@0.45.4`, `undici@8.14.1`, `eventsource-parser@4.1.3`) with zero new npm packages.

@@ -488,6 +488,49 @@ importers:
         specifier: 5.1.2
         version: 5.1.2(@types/node@24.10.1)(vite@8.4.1(@types/node@24.10.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
 
+  packages/provider-gateway:
+    dependencies:
+      '@nexus/db':
+        specifier: workspace:*
+        version: link:../db
+      '@nexus/integration-gemini':
+        specifier: workspace:*
+        version: link:../../integrations/gemini
+      '@nexus/integration-nvidia':
+        specifier: workspace:*
+        version: link:../../integrations/nvidia
+      '@nexus/integration-ollama':
+        specifier: workspace:*
+        version: link:../../integrations/ollama
+      '@nexus/model-registry':
+        specifier: workspace:*
+        version: link:../model-registry
+      '@nexus/provider-adapters':
+        specifier: workspace:*
+        version: link:../provider-adapters
+      '@nexus/security':
+        specifier: workspace:*
+        version: link:../security
+      '@nexus/shared-types':
+        specifier: workspace:*
+        version: link:../shared-types
+      drizzle-orm:
+        specifier: 0.45.4
+        version: 0.45.4(@types/pg@8.23.1)(kysely@0.29.9)(pg@8.23.1)
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/node':
+        specifier: 24.10.1
+        version: 24.10.1
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: 5.1.2
+        version: 5.1.2(@types/node@24.10.1)(vite@8.4.1(@types/node@24.10.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
+
   packages/security:
     dependencies:
       '@nexus/shared-types':

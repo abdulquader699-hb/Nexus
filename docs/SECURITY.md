@@ -29,6 +29,10 @@
 - **Safe ZIP Extraction (Phase 4/6):** Enforce max uncompressed size, max file count, max compression ratio (zip-bomb defense), and reject `..` or absolute entry paths before writing to disk.
 - **SSRF Protection (`packages/security/src/ssrf.ts`):** `validateExternalEndpointUrl` + `safeExternalFetch` require `https:`, reject URL credentials, resolve all A/AAAA DNS records, unwrap IPv4-mapped IPv6 (`::ffff:*`), block private/loopback/link-local/metadata/CGNAT/ULA/multicast/reserved IPs, pin the validated IP into an `undici.Agent` connector (preventing DNS rebinding while preserving TLS cert & SNI validation), reject `3xx` redirects (`redirect: "manual"`), and enforce connect/headers/body/total timeouts.
 - **Isolated Ollama Exception:** Local Ollama access uses `validateIsolatedOllamaUrl` strictly behind `NEXUS_ENABLE_LOCAL_OLLAMA=true` and `OLLAMA_BASE_URL` (with `OLLAMA_ALLOW_DOCKER_HOST` restricted solely to Ollama, never generic `openai_compat` endpoints).
+- **Gateway Credential Custody & Sanitization (`packages/provider-gateway`, Stage 3):**
+  - `resolveDecryptedCredentialForCall` decrypts credentials inside a short-lived server scope immediately prior to adapter dispatch, bound to `${workspaceId}:${credentialId}:${providerKey}` AAD, and clears local references right after the call.
+  - `sanitizeGatewayErrorMessage` strips decrypted key fragments and auth header tokens (`Bearer`, `x-goog-api-key`, `api_key`) before persisting `provider_credentials.last_error_message` or emitting `GatewayError` / stream error events.
+  - `tool_call_delta` events remain inert data in Phase 2 (no autonomous tool execution).
 - **Preview Origin Isolation (Phase 3+):** Render user-built project previews on a separate origin/subdomain or sandboxed iframe (`sandbox` attributes without `allow-same-origin` on shared host) to prevent preview JS from reading NEXUS session cookies.
 
 ## 5. Provider Data Governance & Privacy Warnings
