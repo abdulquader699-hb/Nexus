@@ -33,6 +33,10 @@
   - `resolveDecryptedCredentialForCall` decrypts credentials inside a short-lived server scope immediately prior to adapter dispatch, bound to `${workspaceId}:${credentialId}:${providerKey}` AAD, and clears local references right after the call.
   - `sanitizeGatewayErrorMessage` strips decrypted key fragments and auth header tokens (`Bearer`, `x-goog-api-key`, `api_key`) before persisting `provider_credentials.last_error_message` or emitting `GatewayError` / stream error events.
   - `tool_call_delta` events remain inert data in Phase 2 (no autonomous tool execution).
+- **API Credential Sharing, Attachments & Rate Enforcement (`apps/api`, Stage 4):**
+  - Migration `0003_credential_sharing_scope.sql` enforces `sharing_scope IN ('personal', 'workspace')` inside PostgreSQL `FORCE ROW LEVEL SECURITY` so `personal` credentials remain private to `created_by_user_id` even from workspace admins/owners, while workspace sharing is restricted to `owner`/`admin`. Platform credentials never appear in user credential listings.
+  - Attachment routes enforce magic-byte/MIME validation (`validateAttachmentBytes`), private conversation ownership, UUID storage keys outside `apps/web/public`, `X-Content-Type-Options: nosniff` downloads, and immediate disk cleanup on failed inserts or deletions.
+  - Both `@fastify/rate-limit` and per-workspace/user indexed `usage_events` RPM checks (`workspace_ai_limits`) enforce `429` limits on completion and streaming routes.
 - **Preview Origin Isolation (Phase 3+):** Render user-built project previews on a separate origin/subdomain or sandboxed iframe (`sandbox` attributes without `allow-same-origin` on shared host) to prevent preview JS from reading NEXUS session cookies.
 
 ## 5. Provider Data Governance & Privacy Warnings

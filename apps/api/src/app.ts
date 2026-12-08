@@ -17,6 +17,7 @@ import {
   auditEvents,
   createWorkspaceWithDefaults,
   projects,
+  StreamConcurrencyLimitError,
   TenantAuthorizationError,
   withWorkspaceScope,
   workspaceMembers,
@@ -25,7 +26,24 @@ import {
   type NexusDatabase,
 } from "@nexus/db";
 import { isAccentAllowedForTheme } from "@nexus/design-tokens";
-import { LOG_REDACT_PATHS, redactSensitiveObject, slugifyIdentifier } from "@nexus/security";
+import type { TestAdapterFixture } from "@nexus/provider-adapters";
+import {
+  type AdapterRegistry,
+  type GatewayCandidateModel,
+  GatewayError,
+  GatewayIdempotencyConflictError,
+  GatewayIdempotencyFailedError,
+  GatewayIdempotencyInProgressError,
+} from "@nexus/provider-gateway";
+import {
+  type AttachmentStorage,
+  AttachmentValidationError,
+  type CredentialCipher,
+  LOG_REDACT_PATHS,
+  redactSensitiveObject,
+  slugifyIdentifier,
+  SsrfValidationError,
+} from "@nexus/security";
 import {
   ApiErrorSchema,
   CreateProjectSchema,
@@ -40,21 +58,21 @@ import {
 } from "@nexus/shared-types";
 import { createAuth } from "./auth.js";
 import { resolveAllowedWebOrigins, type ApiEnv } from "./env.js";
+import { registerAttachmentRoutes } from "./intelligence/attachments-routes.js";
+import { createIntelligenceContext, HttpError } from "./intelligence/context.js";
+import { registerConversationAndUsageRoutes } from "./intelligence/conversations-routes.js";
+import { registerCredentialRoutes } from "./intelligence/credentials-routes.js";
+import { registerModelsAndRoutingRoutes } from "./intelligence/models-routes.js";
 
 export interface BuildAppOptions {
   env: ApiEnv;
   db: NexusDatabase;
   pool: Pool;
-}
-
-class HttpError extends Error {
-  constructor(
-    public readonly statusCode: number,
-    public readonly code: string,
-    message: string
-  ) {
-    super(message);
-  }
+  cipher?: CredentialCipher | null;
+  attachmentStorage?: AttachmentStorage;
+  adapters?: AdapterRegistry;
+  testFixtureResolver?: (candidate: GatewayCandidateModel) => TestAdapterFixture | undefined;
+  testConnectionFixtureResolver?: (credentialId: string) => TestAdapterFixture | undefined;
 }
 
 function toWebHeaders(rawHeaders: FastifyRequest["headers"]): Headers {
@@ -70,7 +88,16 @@ function toWebHeaders(rawHeaders: FastifyRequest["headers"]): Headers {
   return headers;
 }
 
-export async function buildApp({ env, db, pool }: BuildAppOptions): Promise<FastifyInstance> {
+export async function buildApp({
+  env,
+  db,
+  pool,
+  cipher,
+  attachmentStorage,
+  adapters,
+  testFixtureResolver,
+  testConnectionFixtureResolver,
+}: BuildAppOptions): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
       level: env.LOG_LEVEL,
@@ -104,10 +131,135 @@ export async function buildApp({ env, db, pool }: BuildAppOptions): Promise<Fast
     openapi: {
       info: {
         title: "NEXUS Platform API",
-        version: "0.1.0",
-        description: "Multi-tenant API for NEXUS (Phase 1 Foundation)",
+        version: "0.2.0",
+        description:
+          "Multi-tenant API for NEXUS (Phase 1 Core + Phase 2 Stage 4 Intelligence Engine Routes)",
       },
       servers: [{ url: env.BETTER_AUTH_URL }],
+      tags: [
+        { name: "Intelligence - Credentials", description: "AES-256-GCM encrypted provider credentials (never returns secrets)" },
+        { name: "Intelligence - Providers & Models", description: "Global model catalog, workspace model sync, and explicit capability probing" },
+        { name: "Intelligence - Routing & Limits", description: "Routing modes, fallback chains, explainability, and AI rate/concurrency limits" },
+        { name: "Intelligence - Conversations", description: "Private conversations, branching, completions, and SSE streaming" },
+        { name: "Intelligence - Attachments", description: "Authenticated AttachmentStorage uploads and downloads" },
+        { name: "Intelligence - Usage & Accounting", description: "Tenant-isolated usage events and verified cost accounting" },
+      ],
+      components: {
+        examples: {
+          SuccessCompletion: {
+            summary: "Completed assistant turn",
+            value: {
+              requestId: "req-123",
+              idempotencyReused: false,
+              providerKey: "nvidia",
+              externalModelId: "nvidia/llama-3.1-nemotron-70b-instruct",
+              routeReason: "mode=auto; task=general; selected=nvidia:nvidia/llama-3.1-nemotron-70b-instruct",
+              content: "Hello from NEXUS.",
+              usage: {
+                promptTokens: 12,
+                completionTokens: 8,
+                totalTokens: 20,
+                usageSource: "provider_reported",
+                costStatus: "unknown",
+                estimatedCostUsd: null,
+                pricingEvidence: null,
+              },
+              latencyMs: 142,
+            },
+          },
+          ValidationError: {
+            summary: "Zod schema validation failure (400)",
+            value: {
+              error: {
+                code: "VALIDATION_ERROR",
+                message: "Request validation failed",
+                requestId: "req-124",
+              },
+            },
+          },
+          AuthenticationError: {
+            summary: "Unauthenticated request (401)",
+            value: {
+              error: {
+                code: "UNAUTHORIZED",
+                message: "Authentication required.",
+                requestId: "req-125",
+              },
+            },
+          },
+          AuthorizationError: {
+            summary: "Workspace role or private conversation denied (403)",
+            value: {
+              error: {
+                code: "INSUFFICIENT_ROLE",
+                message: "Only workspace owner/admin may manage or share workspace credentials.",
+                requestId: "req-126",
+              },
+            },
+          },
+          RateLimitError: {
+            summary: "Rate limit or active stream concurrency cap exceeded (429)",
+            value: {
+              error: {
+                code: "STREAM_CONCURRENCY_LIMIT",
+                message: "Workspace concurrent stream limit reached (5/5).",
+                requestId: "req-127",
+              },
+            },
+          },
+          ProviderFailureError: {
+            summary: "Normalized upstream provider outage / cooldown (429/502)",
+            value: {
+              error: {
+                code: "PROVIDER_RATE_LIMIT",
+                message: "Upstream provider returned 429 rate limit.",
+                requestId: "req-128",
+                details: {
+                  providerKey: "gemini",
+                  errorClass: "rate_limit",
+                  retryAfterSeconds: 30,
+                  rateLimitScope: "model",
+                },
+              },
+            },
+          },
+          IdempotencyConflict: {
+            summary: "Idempotency key reused with mismatched payload (409)",
+            value: {
+              error: {
+                code: "IDEMPOTENCY_CONFLICT",
+                message: "Duplicate clientRequestId supplied with a different request payload.",
+                requestId: "req-129",
+              },
+            },
+          },
+          IdempotencyInProgress: {
+            summary: "Identical idempotent request still processing (202)",
+            value: {
+              error: {
+                code: "IDEMPOTENCY_IN_PROGRESS",
+                message: "An identical request with this clientRequestId is currently processing; poll or retry once finalized.",
+                requestId: "req-130",
+              },
+              idempotency: {
+                status: "in_progress",
+                clientRequestId: "11111111-1111-4111-8111-111111111111",
+                recordId: "22222222-2222-4222-8222-222222222222",
+              },
+            },
+          },
+          StreamingEvents: {
+            summary: "Normalized SSE stream sequence",
+            value: [
+              "event: stream_start\ndata: {\"type\":\"stream_start\",\"providerKey\":\"nvidia\"}\n\n",
+              "event: text_delta\ndata: {\"type\":\"text_delta\",\"delta\":\"Hello\"}\n\n",
+              "event: usage\ndata: {\"type\":\"usage\",\"usage\":{\"costStatus\":\"unknown\"}}\n\n",
+              "event: provider_done\ndata: {\"type\":\"provider_done\",\"finishReason\":\"stop\"}\n\n",
+              "event: stream_end\ndata: {\"type\":\"stream_end\",\"terminalStatus\":\"completed\"}\n\n",
+            ],
+          },
+        },
+      },
     },
     transform: jsonSchemaTransform,
   });
@@ -119,7 +271,95 @@ export async function buildApp({ env, db, pool }: BuildAppOptions): Promise<Fast
   const auth = createAuth(db, env);
 
   app.setErrorHandler((err, request, reply) => {
-    if (err instanceof TenantAuthorizationError || err instanceof HttpError) {
+    if (err instanceof GatewayIdempotencyInProgressError) {
+      return reply.status(202).send({
+        error: {
+          code: err.code,
+          message: err.message,
+          requestId: request.id,
+        },
+        idempotency: {
+          status: "in_progress",
+          clientRequestId: err.clientRequestId,
+          recordId: err.recordId,
+        },
+      });
+    }
+
+    if (err instanceof GatewayIdempotencyConflictError) {
+      return reply.status(409).send({
+        error: {
+          code: err.code,
+          message: err.message,
+          requestId: request.id,
+        },
+      });
+    }
+
+    if (err instanceof GatewayIdempotencyFailedError) {
+      return reply.status(409).send({
+        error: {
+          code: err.code,
+          message: err.message,
+          requestId: request.id,
+          details: {
+            previousStatus: err.previousStatus,
+            recordId: err.recordId,
+            clientRequestId: err.clientRequestId,
+          },
+        },
+      });
+    }
+
+    if (err instanceof GatewayError) {
+      if (err.retryAfterSeconds !== null) {
+        reply.header("Retry-After", String(err.retryAfterSeconds));
+      }
+      const mappedStatus =
+        err.httpStatus ??
+        (err.errorClass === "rate_limit"
+          ? 429
+          : err.errorClass === "auth_error"
+            ? 401
+            : err.errorClass === "policy_denied"
+              ? 403
+              : err.errorClass === "validation_error" || err.errorClass === "no_eligible_model"
+                ? 400
+                : err.errorClass === "invalid_model"
+                  ? 404
+                  : err.errorClass === "timeout"
+                    ? 504
+                    : 502);
+      return reply.status(mappedStatus).send({
+        error: {
+          code: err.code,
+          message: err.message,
+          requestId: request.id,
+          details: {
+            providerKey: err.providerKey,
+            errorClass: err.errorClass,
+            retryAfterSeconds: err.retryAfterSeconds,
+            rateLimitScope: err.rateLimitScope,
+          },
+        },
+      });
+    }
+
+    if (err instanceof AttachmentValidationError || err instanceof SsrfValidationError) {
+      return reply.status(400).send({
+        error: {
+          code: err.code,
+          message: err.message,
+          requestId: request.id,
+        },
+      });
+    }
+
+    if (
+      err instanceof TenantAuthorizationError ||
+      err instanceof HttpError ||
+      err instanceof StreamConcurrencyLimitError
+    ) {
       return reply.status(err.statusCode).send({
         error: {
           code: err.code,
@@ -828,6 +1068,22 @@ export async function buildApp({ env, db, pool }: BuildAppOptions): Promise<Fast
       return { items };
     }
   );
+
+  const intelligenceCtx = createIntelligenceContext({
+    env,
+    db,
+    requireSession,
+    cipher,
+    attachmentStorage,
+    adapters,
+    testFixtureResolver,
+    testConnectionFixtureResolver,
+  });
+
+  registerCredentialRoutes(app, intelligenceCtx);
+  registerModelsAndRoutingRoutes(app, intelligenceCtx);
+  registerAttachmentRoutes(app, intelligenceCtx);
+  registerConversationAndUsageRoutes(app, intelligenceCtx);
 
   // Confirm pgvector availability check helper is reachable at startup in logs
   app.addHook("onReady", async () => {

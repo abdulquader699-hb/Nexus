@@ -230,6 +230,15 @@ importers:
       '@nexus/design-tokens':
         specifier: workspace:*
         version: link:../../packages/design-tokens
+      '@nexus/model-registry':
+        specifier: workspace:*
+        version: link:../../packages/model-registry
+      '@nexus/provider-adapters':
+        specifier: workspace:*
+        version: link:../../packages/provider-adapters
+      '@nexus/provider-gateway':
+        specifier: workspace:*
+        version: link:../../packages/provider-gateway
       '@nexus/security':
         specifier: workspace:*
         version: link:../../packages/security

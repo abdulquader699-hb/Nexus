@@ -55,6 +55,7 @@ export const providerCredentials = pgTable(
       .references(() => user.id, { onDelete: "restrict" }),
     providerKey: text("provider_key").notNull(),
     nickname: text("nickname").notNull(),
+    sharingScope: text("sharing_scope").notNull().default("workspace"),
     baseUrl: text("base_url"),
     encryptedSecret: text("encrypted_secret"),
     encryptionVersion: integer("encryption_version").notNull().default(1),

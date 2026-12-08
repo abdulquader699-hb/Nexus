@@ -332,6 +332,7 @@ export class ProviderGateway {
           },
           attempts: [],
           idempotencyReused: true,
+          persistedAssistantMessageId: idemp.assistantMessage?.id ?? null,
         };
       }
       idempotencyActive = true;
@@ -482,6 +483,23 @@ export class ProviderGateway {
               routeReason: effectiveSelection.routeReason,
             });
 
+            let persistedLinks: { userMessageId?: string; assistantMessageId?: string } = {};
+            if (req.onBeforeFinalizeCompleted) {
+              const hookRes = await req.onBeforeFinalizeCompleted({
+                requestId,
+                providerKey: candidate.providerKey,
+                externalModelId: candidate.externalModelId,
+                workspaceModelId: candidate.workspaceModelId,
+                content: response.content,
+                usage,
+                latencyMs,
+                routeSelection: effectiveSelection,
+              });
+              if (hookRes) {
+                persistedLinks = hookRes;
+              }
+            }
+
             if (idempotencyActive && req.conversationId && req.clientRequestId) {
               await finalizeIdempotentExecution(this.db, {
                 workspaceId: req.workspaceId,
@@ -489,6 +507,8 @@ export class ProviderGateway {
                 conversationId: req.conversationId,
                 clientRequestId: req.clientRequestId,
                 status: "completed",
+                userMessageId: persistedLinks.userMessageId,
+                assistantMessageId: persistedLinks.assistantMessageId,
               });
               idempotencyActive = false;
             }
@@ -505,6 +525,8 @@ export class ProviderGateway {
               latencyMs,
               routeSelection: effectiveSelection,
               attempts,
+              persistedUserMessageId: persistedLinks.userMessageId ?? null,
+              persistedAssistantMessageId: persistedLinks.assistantMessageId ?? null,
             };
           } catch (rawErr) {
             const secretFragments = [decryptedSecret];
@@ -856,6 +878,7 @@ export class ProviderGateway {
           let firstTokenEmitted = false;
           let streamStartEmitted = false;
           let providerDoneEmitted = false;
+          let accumulatedText = "";
           let lastUsage: AdapterTokenUsage | null = null;
           let rateLimitSnapshot: Record<string, string | number | null> = {};
           let decryptedSecret: string | undefined;
@@ -918,6 +941,7 @@ export class ProviderGateway {
                 const startEv = ensureStreamStart();
                 if (startEv) yield startEv;
                 firstTokenEmitted = true;
+                accumulatedText += ev.delta;
                 yield { type: "text_delta", requestId, delta: ev.delta };
               } else if (ev.type === "tool_call_delta") {
                 const startEv = ensureStreamStart();
@@ -1012,6 +1036,23 @@ export class ProviderGateway {
               routeReason: effectiveSelection.routeReason,
             });
 
+            let persistedLinks: { userMessageId?: string; assistantMessageId?: string } = {};
+            if (req.onBeforeFinalizeCompleted) {
+              const hookRes = await req.onBeforeFinalizeCompleted({
+                requestId,
+                providerKey: candidate.providerKey,
+                externalModelId: candidate.externalModelId,
+                workspaceModelId: candidate.workspaceModelId,
+                content: accumulatedText,
+                usage: finalUsage,
+                latencyMs: totalLatencyMs,
+                routeSelection: effectiveSelection,
+              });
+              if (hookRes) {
+                persistedLinks = hookRes;
+              }
+            }
+
             if (idempotencyActive && req.conversationId && req.clientRequestId) {
               await finalizeIdempotentExecution(this.db, {
                 workspaceId: req.workspaceId,
@@ -1019,6 +1060,8 @@ export class ProviderGateway {
                 conversationId: req.conversationId,
                 clientRequestId: req.clientRequestId,
                 status: "completed",
+                userMessageId: persistedLinks.userMessageId,
+                assistantMessageId: persistedLinks.assistantMessageId,
               });
               idempotencyActive = false;
             }

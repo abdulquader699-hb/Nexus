@@ -229,6 +229,22 @@ export interface GatewayNormalizedUsage extends AdapterTokenUsage {
   pricingEvidence: string | null;
 }
 
+export interface GatewayPersistOnCompleteInput {
+  requestId: string;
+  providerKey: ProviderKey;
+  externalModelId: string;
+  workspaceModelId: string;
+  content: string;
+  usage: GatewayNormalizedUsage;
+  latencyMs: number;
+  routeSelection: GatewayRouteSelection;
+}
+
+export interface GatewayPersistOnCompleteResult {
+  userMessageId?: string;
+  assistantMessageId?: string;
+}
+
 export interface GatewayExecutionRequest {
   requestId?: string;
   workspaceId: string;
@@ -253,6 +269,10 @@ export interface GatewayExecutionRequest {
   retryPolicy?: Partial<GatewayRetryPolicy>;
   idempotencyPolicy?: Partial<IdempotencyPolicy>;
   abortSignal?: AbortSignal;
+  /** Optional hook run after provider completion and BEFORE idempotency status transitions to 'completed'. */
+  onBeforeFinalizeCompleted?: (
+    input: GatewayPersistOnCompleteInput
+  ) => Promise<GatewayPersistOnCompleteResult | void>;
   /** Test-only fixture selector invoked for providerKey === "test_adapter". */
   testFixtureResolver?: (candidate: GatewayCandidateModel) => TestAdapterFixture | undefined;
 }
@@ -270,6 +290,8 @@ export interface GatewayCompletionResult {
   routeSelection: GatewayRouteSelection;
   attempts: GatewayAttemptSummary[];
   idempotencyReused?: boolean;
+  persistedUserMessageId?: string | null;
+  persistedAssistantMessageId?: string | null;
 }
 
 export type GatewayStreamEvent =

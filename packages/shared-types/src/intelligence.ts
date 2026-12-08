@@ -72,12 +72,17 @@ export const ModelAvailabilitySchema = z.enum([
 ]);
 export type ModelAvailability = z.infer<typeof ModelAvailabilitySchema>;
 
+export const CredentialSharingScopeSchema = z.enum(["personal", "workspace"]);
+export type CredentialSharingScope = z.infer<typeof CredentialSharingScopeSchema>;
+
 // Never exposes plaintext secret or encryptedSecret ciphertext
 export const ProviderCredentialSummarySchema = z.object({
   id: z.string().uuid(),
   workspaceId: z.string().uuid(),
+  createdByUserId: z.string().optional(),
   providerKey: ProviderKeySchema,
   nickname: z.string().min(1).max(80),
+  sharingScope: CredentialSharingScopeSchema.default("workspace"),
   baseUrl: z.string().nullable(),
   keyVersion: z.number().int().min(1),
   keyFingerprint: z.string(),
@@ -98,6 +103,7 @@ export type ProviderCredentialSummaryDto = z.infer<typeof ProviderCredentialSumm
 export const CreateProviderCredentialSchema = z.object({
   providerKey: ProviderKeySchema,
   nickname: z.string().trim().min(2).max(80),
+  sharingScope: CredentialSharingScopeSchema.default("workspace"),
   baseUrl: z.string().url().optional(),
   secret: z.string().min(1).max(4096).optional(),
   priority: z.number().int().min(1).max(1000).optional(),
@@ -109,6 +115,7 @@ export const CreateProviderCredentialSchema = z.object({
 
 export const UpdateProviderCredentialSchema = z.object({
   nickname: z.string().trim().min(2).max(80).optional(),
+  sharingScope: CredentialSharingScopeSchema.optional(),
   baseUrl: z.string().url().nullable().optional(),
   // Omitted secret retains existing encrypted credential
   secret: z.string().min(1).max(4096).optional(),

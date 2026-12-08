@@ -11,6 +11,10 @@ const ApiEnvSchema = z.object({
   BETTER_AUTH_SECRET: z.string().min(32, "BETTER_AUTH_SECRET must be at least 32 characters"),
   BETTER_AUTH_URL: z.string().url().default("http://127.0.0.1:4000"),
   WEB_ORIGIN: z.string().url().default("http://localhost:3000"),
+  NEXUS_STORAGE_DIR: z.string().default("./data/attachments"),
+  NEXUS_MASTER_KEY: z.string().optional(),
+  NEXUS_ACTIVE_KEY_VERSION: z.string().optional(),
+  NEXUS_MASTER_KEYS_JSON: z.string().optional(),
 });
 
 export type ApiEnv = z.infer<typeof ApiEnvSchema>;
