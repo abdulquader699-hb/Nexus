@@ -18,9 +18,13 @@ export default function SettingsPage() {
     );
   }
 
+  const canEditSettings =
+    activeWorkspace.role === "owner" || activeWorkspace.role === "admin";
+
   async function applyPatch(
     patch: Parameters<typeof updateSettings>[0]
   ) {
+    if (!canEditSettings) return;
     setErrorMsg(null);
     setSaveState("loading");
     try {
@@ -45,6 +49,16 @@ export default function SettingsPage() {
         {saveState === "success" ? <Badge tone="success">Saved</Badge> : null}
       </div>
 
+      {!canEditSettings ? (
+        <div
+          role="status"
+          className="rounded-[var(--nexus-radius-md)] border border-[var(--nexus-border)] bg-[var(--nexus-surface-2)] px-4 py-3 text-xs text-[var(--nexus-muted-text)]"
+        >
+          Workspace settings are read-only for your current role ({activeWorkspace.role}).
+          Owner or administrator permissions are required to update workspace appearance.
+        </div>
+      ) : null}
+
       {errorMsg ? (
         <div
           role="alert"
@@ -67,6 +81,7 @@ export default function SettingsPage() {
                 key={mode}
                 variant={settings.theme === mode ? "primary" : "secondary"}
                 size="sm"
+                disabled={!canEditSettings}
                 onClick={() => {
                   const matchingPreset = ACCENT_PRESETS.find(
                     (p) => p.dark === settings.accentColor || p.light === settings.accentColor
@@ -101,8 +116,9 @@ export default function SettingsPage() {
                 <button
                   key={preset.id}
                   type="button"
+                  disabled={!canEditSettings}
                   onClick={() => void applyPatch({ accentColor: color })}
-                  className={`flex items-center gap-2 rounded-[var(--nexus-radius-md)] border px-3 py-2 text-xs font-medium transition focus-visible:outline-2 focus-visible:outline-[var(--nexus-accent)] ${
+                  className={`flex items-center gap-2 rounded-[var(--nexus-radius-md)] border px-3 py-2 text-xs font-medium transition focus-visible:outline-2 focus-visible:outline-[var(--nexus-accent)] disabled:cursor-not-allowed disabled:opacity-50 ${
                     active
                       ? "border-[var(--nexus-accent)] bg-[var(--nexus-surface-2)] text-[var(--nexus-text)]"
                       : "border-[var(--nexus-border)] bg-[var(--nexus-surface-1)] text-[var(--nexus-muted-text)] hover:text-[var(--nexus-text)]"
@@ -130,6 +146,7 @@ export default function SettingsPage() {
                   key={density}
                   variant={settings.density === density ? "primary" : "secondary"}
                   size="sm"
+                  disabled={!canEditSettings}
                   onClick={() => void applyPatch({ density })}
                 >
                   {density === "comfortable" ? "Comfortable" : "Compact"}
@@ -144,6 +161,7 @@ export default function SettingsPage() {
               <Button
                 variant={!settings.sidebarCollapsed ? "primary" : "secondary"}
                 size="sm"
+                disabled={!canEditSettings}
                 onClick={() => void applyPatch({ sidebarCollapsed: false })}
               >
                 Expanded
@@ -151,6 +169,7 @@ export default function SettingsPage() {
               <Button
                 variant={settings.sidebarCollapsed ? "primary" : "secondary"}
                 size="sm"
+                disabled={!canEditSettings}
                 onClick={() => void applyPatch({ sidebarCollapsed: true })}
               >
                 Collapsed
@@ -169,6 +188,7 @@ export default function SettingsPage() {
                   key={intensity}
                   variant={settings.animationIntensity === intensity ? "primary" : "secondary"}
                   size="sm"
+                  disabled={!canEditSettings}
                   onClick={() => void applyPatch({ animationIntensity: intensity })}
                 >
                   {intensity}
@@ -186,6 +206,7 @@ export default function SettingsPage() {
               <Button
                 variant={settings.reducedMotion ? "primary" : "secondary"}
                 size="sm"
+                disabled={!canEditSettings}
                 onClick={() => void applyPatch({ reducedMotion: !settings.reducedMotion })}
               >
                 {settings.reducedMotion ? "Reduced motion: On" : "Reduced motion: Off"}

@@ -29,6 +29,8 @@ export default function DashboardPage() {
   const [wsState, setWsState] = React.useState<"idle" | "loading" | "error">("idle");
   const [wsError, setWsError] = React.useState<string | null>(null);
 
+  const isViewer = activeWorkspace?.role === "viewer";
+
   async function handleCreateProject(e: React.FormEvent) {
     e.preventDefault();
     if (!activeWorkspace) return;
@@ -148,49 +150,63 @@ export default function DashboardPage() {
       <div className="grid gap-6 lg:grid-cols-3">
         {/* Projects Column */}
         <div className="space-y-4 lg:col-span-2">
-          <Card className="p-5">
-            <h2 className="text-base font-semibold">Create Project</h2>
-            <p className="mt-1 text-xs text-[var(--nexus-muted-text)]">
-              Every project shares one ID across future Intelligence, Development, Design, and
-              Automation workspaces.
-            </p>
-            <form onSubmit={handleCreateProject} className="mt-4 grid gap-3 sm:grid-cols-2">
-              <div>
-                <label htmlFor="new-project-name" className="sr-only">
-                  Project name
-                </label>
-                <Input
-                  id="new-project-name"
-                  value={newProjectName}
-                  onChange={(e) => setNewProjectName(e.target.value)}
-                  placeholder="Project name (e.g. Portfolio Site)"
-                  required
-                />
+          {isViewer ? (
+            <Card className="p-5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-semibold">Read-Only Workspace Access</h2>
+                <Badge tone="neutral">Viewer</Badge>
               </div>
-              <div>
-                <label htmlFor="new-project-desc" className="sr-only">
-                  Description
-                </label>
-                <Input
-                  id="new-project-desc"
-                  value={newProjectDesc}
-                  onChange={(e) => setNewProjectDesc(e.target.value)}
-                  placeholder="Optional short description"
-                />
-              </div>
-              {projectError ? (
-                <div className="sm:col-span-2 text-xs text-[var(--nexus-error)]">
-                  {projectError}
+              <p className="mt-1 text-xs text-[var(--nexus-muted-text)]">
+                Your role in {activeWorkspace?.name} is read-only. You can inspect projects and
+                switch active context; member permissions are required to create or modify
+                projects.
+              </p>
+            </Card>
+          ) : (
+            <Card className="p-5">
+              <h2 className="text-base font-semibold">Create Project</h2>
+              <p className="mt-1 text-xs text-[var(--nexus-muted-text)]">
+                Every project shares one ID across future Intelligence, Development, Design, and
+                Automation workspaces.
+              </p>
+              <form onSubmit={handleCreateProject} className="mt-4 grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="new-project-name" className="sr-only">
+                    Project name
+                  </label>
+                  <Input
+                    id="new-project-name"
+                    value={newProjectName}
+                    onChange={(e) => setNewProjectName(e.target.value)}
+                    placeholder="Project name (e.g. Portfolio Site)"
+                    required
+                  />
                 </div>
-              ) : null}
-              <div className="sm:col-span-2">
-                <Button type="submit" state={projectState} size="sm">
-                  <Plus className="h-4 w-4" aria-hidden="true" />
-                  Create project
-                </Button>
-              </div>
-            </form>
-          </Card>
+                <div>
+                  <label htmlFor="new-project-desc" className="sr-only">
+                    Description
+                  </label>
+                  <Input
+                    id="new-project-desc"
+                    value={newProjectDesc}
+                    onChange={(e) => setNewProjectDesc(e.target.value)}
+                    placeholder="Optional short description"
+                  />
+                </div>
+                {projectError ? (
+                  <div className="sm:col-span-2 text-xs text-[var(--nexus-error)]">
+                    {projectError}
+                  </div>
+                ) : null}
+                <div className="sm:col-span-2">
+                  <Button type="submit" state={projectState} size="sm">
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                    Create project
+                  </Button>
+                </div>
+              </form>
+            </Card>
+          )}
 
           <Card className="p-5">
             <div className="flex items-center justify-between">
@@ -232,33 +248,39 @@ export default function DashboardPage() {
                     </div>
 
                     <div className="flex items-center gap-2">
-                      <label htmlFor={`status-${project.id}`} className="sr-only">
-                        Project status
-                      </label>
-                      <select
-                        id={`status-${project.id}`}
-                        value={project.status}
-                        onChange={(e) =>
-                          void handleStatusChange(
-                            project.id,
-                            e.target.value as "active" | "paused" | "archived"
-                          )
-                        }
-                        className="h-8 rounded-[var(--nexus-radius-sm)] border border-[var(--nexus-border)] bg-[var(--nexus-surface-2)] px-2 text-xs text-[var(--nexus-text)]"
-                      >
-                        <option value="active">active</option>
-                        <option value="paused">paused</option>
-                        <option value="archived">archived</option>
-                      </select>
+                      {isViewer ? (
+                        <Badge tone="neutral">{project.status}</Badge>
+                      ) : (
+                        <>
+                          <label htmlFor={`status-${project.id}`} className="sr-only">
+                            Project status
+                          </label>
+                          <select
+                            id={`status-${project.id}`}
+                            value={project.status}
+                            onChange={(e) =>
+                              void handleStatusChange(
+                                project.id,
+                                e.target.value as "active" | "paused" | "archived"
+                              )
+                            }
+                            className="h-8 rounded-[var(--nexus-radius-sm)] border border-[var(--nexus-border)] bg-[var(--nexus-surface-2)] px-2 text-xs text-[var(--nexus-text)]"
+                          >
+                            <option value="active">active</option>
+                            <option value="paused">paused</option>
+                            <option value="archived">archived</option>
+                          </select>
 
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        aria-label={`Delete ${project.name}`}
-                        onClick={() => void handleDeleteProject(project.id)}
-                      >
-                        <Trash2 className="h-4 w-4 text-[var(--nexus-error)]" />
-                      </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Delete ${project.name}`}
+                            onClick={() => void handleDeleteProject(project.id)}
+                          >
+                            <Trash2 className="h-4 w-4 text-[var(--nexus-error)]" />
+                          </Button>
+                        </>
+                      )}
                     </div>
                   </li>
                 ))}
@@ -306,7 +328,11 @@ export default function DashboardPage() {
               </Link>
             </div>
             {auditEvents.length === 0 ? (
-              <p className="mt-3 text-xs text-[var(--nexus-muted-text)]">No events recorded.</p>
+              <p className="mt-3 text-xs text-[var(--nexus-muted-text)]">
+                {isViewer
+                  ? "Audit history requires member permissions."
+                  : "No events recorded."}
+              </p>
             ) : (
               <ul className="mt-3 space-y-2">
                 {auditEvents.slice(0, 6).map((ev) => (

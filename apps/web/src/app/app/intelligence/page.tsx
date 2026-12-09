@@ -223,6 +223,12 @@ export default function IntelligenceStudioPage(): React.ReactElement {
     void loadWorkspaceIntelligence();
   }, [loadWorkspaceIntelligence]);
 
+  React.useEffect(() => {
+    if (!canUseMemberFeatures && activeTab === "usage") {
+      setActiveTab("workspace");
+    }
+  }, [canUseMemberFeatures, activeTab]);
+
   async function handleSelectConversation(convId: string) {
     if (!activeWorkspace) return;
     setActiveConversationId(convId);
@@ -370,24 +376,26 @@ export default function IntelligenceStudioPage(): React.ReactElement {
               <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Providers &amp; Models</span>
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "usage"}
-              onClick={() => {
-                setActiveTab("usage");
-                void loadUsageData(activeWorkspace.id);
-              }}
-              className={cn(
-                "inline-flex items-center gap-1.5 rounded-[var(--nexus-radius-sm)] px-2.5 py-1 text-xs font-medium transition",
-                activeTab === "usage"
-                  ? "bg-[var(--nexus-surface-1)] text-[var(--nexus-text)] shadow-sm"
-                  : "text-[var(--nexus-muted-text)] hover:text-[var(--nexus-text)]"
-              )}
-            >
-              <Activity className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Usage</span>
-            </button>
+            {canUseMemberFeatures ? (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "usage"}
+                onClick={() => {
+                  setActiveTab("usage");
+                  void loadUsageData(activeWorkspace.id);
+                }}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-[var(--nexus-radius-sm)] px-2.5 py-1 text-xs font-medium transition",
+                  activeTab === "usage"
+                    ? "bg-[var(--nexus-surface-1)] text-[var(--nexus-text)] shadow-sm"
+                    : "text-[var(--nexus-muted-text)] hover:text-[var(--nexus-text)]"
+                )}
+              >
+                <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Usage</span>
+              </button>
+            ) : null}
           </div>
         </div>
 

@@ -59,11 +59,21 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }): 
   const [auditEvents, setAuditEvents] = React.useState<AuditEventDto[]>([]);
   const [health, setHealth] = React.useState<HealthResponse | null>(null);
 
-  const loadWorkspaceDetails = React.useCallback(async (workspaceId: string) => {
+  const loadWorkspaceDetails = React.useCallback(async (workspaceId: string, role?: string) => {
+    const auditPromise =
+      role === "viewer"
+        ? Promise.resolve({ items: [] as AuditEventDto[] })
+        : nexusApi.listAuditEvents(workspaceId).catch((err: unknown) => {
+            if (err instanceof ApiClientError && err.status === 403) {
+              return { items: [] as AuditEventDto[] };
+            }
+            throw err;
+          });
+
     const [projRes, setRes, auditRes] = await Promise.all([
       nexusApi.listProjects(workspaceId),
       nexusApi.getSettings(workspaceId),
-      nexusApi.listAuditEvents(workspaceId),
+      auditPromise,
     ]);
     setProjects(projRes.items);
     setSettings(setRes.settings);
@@ -98,7 +108,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }): 
 
       if (targetWs) {
         setActiveWorkspaceId(targetWs.id);
-        await loadWorkspaceDetails(targetWs.id);
+        await loadWorkspaceDetails(targetWs.id, targetWs.role);
       }
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {
@@ -117,13 +127,23 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }): 
 
   const selectWorkspace = React.useCallback(
     async (workspaceId: string) => {
+      setError(null);
       setActiveWorkspaceId(workspaceId);
       if (typeof window !== "undefined") {
         window.localStorage.setItem(ACTIVE_WS_KEY, workspaceId);
       }
-      await loadWorkspaceDetails(workspaceId);
+      const matched = workspaces.find((w) => w.id === workspaceId);
+      try {
+        await loadWorkspaceDetails(workspaceId, matched?.role);
+      } catch (err) {
+        if (err instanceof ApiClientError && err.status === 401) {
+          router.replace("/login");
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Failed to load workspace.");
+      }
     },
-    [loadWorkspaceDetails]
+    [loadWorkspaceDetails, router, workspaces]
   );
 
   const selectProject = React.useCallback((projectId: string | null) => {
@@ -141,7 +161,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }): 
     const meRes = await nexusApi.me();
     setWorkspaces(meRes.workspaces);
     if (activeWorkspaceId) {
-      await loadWorkspaceDetails(activeWorkspaceId);
+      const matched = meRes.workspaces.find((w) => w.id === activeWorkspaceId);
+      await loadWorkspaceDetails(activeWorkspaceId, matched?.role);
     }
   }, [activeWorkspaceId, loadWorkspaceDetails]);
 
