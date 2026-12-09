@@ -6,6 +6,7 @@ import {
   FileDeletionLedger,
   LocalDiskAttachmentStorage,
   type AttachmentStorage,
+  type DeletionLedgerMode,
 } from "@nexus/security";
 import { createDbClient, createDbPool, type NexusDatabase } from "./client.js";
 import {
@@ -28,6 +29,7 @@ export interface GarbageCollectionOptions {
   maxBlobAttempts?: number;
   workspaceId?: string;
   deletionLedger?: FileDeletionLedger | null;
+  ledgerMode?: DeletionLedgerMode;
   now?: Date;
   signal?: AbortSignal;
 }
@@ -496,12 +498,22 @@ if (isCli) {
   const pool = createDbPool(dbUrl, { role: "nexus_app", max: 4 });
   const db = createDbClient(pool);
   const storage = new LocalDiskAttachmentStorage(env.NEXUS_STORAGE_DIR!);
+  const gcLedgerMode: DeletionLedgerMode =
+    env.NODE_ENV === "production" ? "production" : "development";
+  const ledgerHmac =
+    env.NEXUS_DELETION_LEDGER_HMAC_KEY ||
+    (gcLedgerMode === "development" ? (env.NEXUS_MASTER_KEY ?? env.BETTER_AUTH_SECRET) : undefined) ||
+    null;
   const ledger = new FileDeletionLedger({
     filePath: env.NEXUS_DELETION_LEDGER_PATH!,
-    hmacSecret: env.NEXUS_MASTER_KEY ?? env.BETTER_AUTH_SECRET ?? null,
+    hmacSecret: ledgerHmac,
+    mode: gcLedgerMode,
   });
 
-  runIntelligenceGarbageCollection(pool, db, storage, { deletionLedger: ledger })
+  runIntelligenceGarbageCollection(pool, db, storage, {
+    deletionLedger: ledger,
+    ledgerMode: gcLedgerMode,
+  })
     .then((summary) => {
       console.log("[nexus:gc] Sweep completed:", JSON.stringify(summary));
     })

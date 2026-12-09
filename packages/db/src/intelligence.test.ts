@@ -1027,7 +1027,9 @@ describe.skipIf(!dbUrl)("Phase 2 Stage 1 PostgreSQL 17 Schema, FKs, RLS, Rotatio
     const ledger = new FileDeletionLedger({
       filePath: path.join(tmpDir, "ledger", "tombstones.jsonl"),
       hmacSecret: "p1-lifecycle-test-hmac-secret-32b",
+      mode: "development",
     });
+    await ledger.initializeEmpty();
 
     try {
       const ownerId = `u-own-${randomUUID().slice(0, 8)}`;

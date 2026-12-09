@@ -112,11 +112,16 @@ export async function buildApp({
   enableBackgroundGc = false,
   gcIntervalMs = 5 * 60_000,
 }: BuildAppOptions): Promise<FastifyInstance> {
+  const ledgerMode = env.NODE_ENV === "production" ? "production" : "development";
   const deletionLedger =
     providedLedger ??
     new FileDeletionLedger({
       filePath: env.NEXUS_DELETION_LEDGER_PATH,
-      hmacSecret: env.NEXUS_MASTER_KEY ?? env.BETTER_AUTH_SECRET,
+      hmacSecret:
+        env.NEXUS_DELETION_LEDGER_HMAC_KEY ||
+        env.NEXUS_MASTER_KEY ||
+        (ledgerMode === "development" ? env.BETTER_AUTH_SECRET : undefined),
+      mode: ledgerMode,
     });
   const platformAdminAllowlist = parsePlatformAdminAllowlist(env.NEXUS_PLATFORM_ADMIN_USER_IDS);
   const allowedOriginSet = new Set(resolveAllowedWebOrigins(env));

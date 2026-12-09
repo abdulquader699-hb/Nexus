@@ -1,5 +1,9 @@
 import { and, eq, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
-import { hashDeletedEntityId, type FileDeletionLedger } from "@nexus/security";
+import {
+  hashDeletedEntityId,
+  type DeletionLedgerMode,
+  type FileDeletionLedger,
+} from "@nexus/security";
 import type { NexusDatabase } from "./client.js";
 import {
   attachmentPurgeQueue,
@@ -776,6 +780,7 @@ export async function reconcileDeletionTombstones(
   db: NexusDatabase,
   params: {
     deletionLedger: FileDeletionLedger;
+    ledgerMode?: DeletionLedgerMode;
     now?: Date;
   }
 ): Promise<{
@@ -785,7 +790,9 @@ export async function reconcileDeletionTombstones(
   blobsEnqueued: number;
 }> {
   const now = params.now ?? new Date();
-  const ledgerEntries = await params.deletionLedger.verifyAndReadAll();
+  const ledgerEntries = await params.deletionLedger.verifyAndReadAll({
+    mode: params.ledgerMode ?? params.deletionLedger.mode,
+  });
   const dbEntries = await db.select().from(deletionTombstones);
 
   const combinedWorkspaces = new Set<string>();

@@ -4,6 +4,16 @@ import path from "node:path";
 
 export type DeletionEntityType = "user" | "workspace";
 export type DeletionLedgerState = "purging" | "purged" | "deleted";
+export type DeletionLedgerMode = "development" | "production";
+
+export interface DeletionLedgerGenesisRecord {
+  version: 1;
+  kind: "ledger_genesis";
+  initializedAt: string;
+  prevHash: "GENESIS";
+  entryHash: string;
+  hmac: string;
+}
 
 export interface DeletionLedgerEntry {
   version: 1;
@@ -18,6 +28,22 @@ export interface DeletionLedgerEntry {
   prevHash: string;
   entryHash: string;
   hmac: string;
+}
+
+export interface FileDeletionLedgerOptions {
+  filePath: string;
+  /**
+   * Secret (>= 16 chars) used to derive the domain-separated ledger HMAC-SHA256 key.
+   * Required in "production" mode; SHA-256-only verification is never accepted as production verification.
+   */
+  hmacSecret?: string | null;
+  /**
+   * Explicit operational mode (required at call sites; defaults fail-closed to "production" if omitted at runtime):
+   * - "production": Fail-closed verification & append. Rejects missing HMAC secret, ENOENT missing file,
+   *   0-byte/truncated files, "unsigned" records, corrupted JSON, or broken chains/HMACs.
+   * - "development": Explicit development/test mode permitting local dev bootstrapping and optional test entries.
+   */
+  mode: DeletionLedgerMode;
 }
 
 export class DeletionLedgerError extends Error {
@@ -36,6 +62,11 @@ export function hashDeletedEntityId(entityType: DeletionEntityType, entityId: st
 
 function deriveLedgerHmacKey(secret: string): Buffer {
   return createHmac("sha256", secret).update("nexus:deletion-ledger:hmac:v1", "utf8").digest();
+}
+
+function computeGenesisPayloadHash(initializedAt: string): string {
+  const canonical = JSON.stringify([1, "ledger_genesis", initializedAt, "GENESIS"]);
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
 function computeCanonicalPayloadHash(params: {
@@ -65,6 +96,12 @@ function computeCanonicalPayloadHash(params: {
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
+function constantTimeHexEqual(aHex: string, bHex: string): boolean {
+  const a = Buffer.from(aHex, "utf8");
+  const b = Buffer.from(bHex, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 /**
  * Independently persisted, append-only, tamper-evident deletion manifest (`D-025`).
  * Stored outside PostgreSQL (and outside apps/web/public) so restoring an older database
@@ -76,9 +113,10 @@ export class FileDeletionLedger {
   private readonly ledgerFilePath: string;
   private readonly ledgerDirPath: string;
   private readonly hmacKey: Buffer | null;
+  private readonly configuredMode: DeletionLedgerMode;
   private static readonly processQueues = new Map<string, Promise<unknown>>();
 
-  constructor(options: { filePath: string; hmacSecret?: string | null }) {
+  constructor(options: FileDeletionLedgerOptions) {
     const resolved = path.resolve(options.filePath);
     const normalizedLower = resolved.replace(/\\/g, "/").toLowerCase();
     if (normalizedLower.includes("/apps/web/public")) {
@@ -89,6 +127,8 @@ export class FileDeletionLedger {
     }
     this.ledgerFilePath = resolved;
     this.ledgerDirPath = path.dirname(resolved);
+    // Fail closed to "production" if a JS caller omits or spoofs mode
+    this.configuredMode = options.mode === "development" ? "development" : "production";
     const trimmed = options.hmacSecret?.trim();
     this.hmacKey = trimmed && trimmed.length >= 16 ? deriveLedgerHmacKey(trimmed) : null;
   }
@@ -97,16 +137,50 @@ export class FileDeletionLedger {
     return this.ledgerFilePath;
   }
 
-  private async ensureSafeTarget(): Promise<void> {
-    await fs.mkdir(this.ledgerDirPath, { recursive: true, mode: 0o700 });
-    await fs.chmod(this.ledgerDirPath, 0o700).catch(() => undefined);
+  get mode(): DeletionLedgerMode {
+    return this.configuredMode;
+  }
 
-    const dirStat = await fs.lstat(this.ledgerDirPath);
-    if (dirStat.isSymbolicLink()) {
+  get hasHmacKey(): boolean {
+    return this.hmacKey !== null;
+  }
+
+  private resolveEffectiveMode(overrideMode?: DeletionLedgerMode): DeletionLedgerMode {
+    // Production mode can never be silently downgraded by a caller override
+    if (this.configuredMode === "production" || overrideMode === "production") {
+      return "production";
+    }
+    return "development";
+  }
+
+  private assertProductionKeyIfRequired(effectiveMode: DeletionLedgerMode): void {
+    if (effectiveMode === "production" && !this.hmacKey) {
       throw new DeletionLedgerError(
-        "Deletion ledger directory must not be a symlink.",
-        "LEDGER_SYMLINK_FORBIDDEN"
+        "HMAC integrity secret (>= 16 chars) is required in production deletion ledger mode.",
+        "LEDGER_HMAC_KEY_REQUIRED"
       );
+    }
+  }
+
+  private async ensureSafeTarget(createDirIfMissing: boolean): Promise<void> {
+    if (createDirIfMissing) {
+      await fs.mkdir(this.ledgerDirPath, { recursive: true, mode: 0o700 });
+      await fs.chmod(this.ledgerDirPath, 0o700).catch(() => undefined);
+    }
+
+    try {
+      const dirStat = await fs.lstat(this.ledgerDirPath);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new DeletionLedgerError(
+          "Deletion ledger directory must be a non-symlink directory.",
+          "LEDGER_SYMLINK_FORBIDDEN"
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT" && !createDirIfMissing) {
+        return;
+      }
+      throw err;
     }
 
     try {
@@ -129,12 +203,95 @@ export class FileDeletionLedger {
     return createHmac("sha256", this.hmacKey).update(entryHash, "utf8").digest("hex");
   }
 
-  private verifyEntryIntegrity(
-    entry: DeletionLedgerEntry,
-    expectedSeq: number,
-    expectedPrevHash: string
+  private verifyHmacValue(
+    entryHash: string,
+    actualHmac: unknown,
+    effectiveMode: DeletionLedgerMode,
+    label: string
   ): void {
-    if (entry.version !== 1 || entry.seq !== expectedSeq || entry.prevHash !== expectedPrevHash) {
+    if (typeof actualHmac !== "string" || actualHmac.length === 0) {
+      throw new DeletionLedgerError(
+        `Deletion ledger missing HMAC field at ${label}.`,
+        "LEDGER_HMAC_INVALID"
+      );
+    }
+    if (effectiveMode === "production") {
+      this.assertProductionKeyIfRequired("production");
+      if (actualHmac === "unsigned") {
+        throw new DeletionLedgerError(
+          `Unsigned deletion ledger record rejected in production mode at ${label}.`,
+          "LEDGER_HMAC_INVALID"
+        );
+      }
+    }
+    if (this.hmacKey) {
+      const expectedMac = this.signEntryHash(entryHash);
+      if (!constantTimeHexEqual(actualHmac, expectedMac)) {
+        throw new DeletionLedgerError(
+          `Deletion ledger HMAC verification failed at ${label}.`,
+          "LEDGER_HMAC_INVALID"
+        );
+      }
+    }
+  }
+
+  private verifyGenesisRecord(
+    record: Partial<DeletionLedgerGenesisRecord>,
+    effectiveMode: DeletionLedgerMode
+  ): void {
+    if (
+      record.version !== 1 ||
+      record.kind !== "ledger_genesis" ||
+      record.prevHash !== "GENESIS" ||
+      typeof record.initializedAt !== "string" ||
+      record.initializedAt.length === 0 ||
+      typeof record.entryHash !== "string"
+    ) {
+      throw new DeletionLedgerError(
+        "Deletion ledger genesis header is malformed or truncated.",
+        "LEDGER_INVALID_ENTRY"
+      );
+    }
+    const expectedEntryHash = computeGenesisPayloadHash(record.initializedAt);
+    if (!constantTimeHexEqual(record.entryHash, expectedEntryHash)) {
+      throw new DeletionLedgerError(
+        "Deletion ledger genesis header hash mismatch.",
+        "LEDGER_ENTRY_TAMPERED"
+      );
+    }
+    this.verifyHmacValue(record.entryHash, record.hmac, effectiveMode, "genesis");
+  }
+
+  private verifyEntryIntegrity(
+    entry: Partial<DeletionLedgerEntry>,
+    expectedSeq: number,
+    expectedPrevHash: string,
+    effectiveMode: DeletionLedgerMode
+  ): asserts entry is DeletionLedgerEntry {
+    if (
+      entry.version !== 1 ||
+      typeof entry.seq !== "number" ||
+      (entry.entityType !== "user" && entry.entityType !== "workspace") ||
+      typeof entry.entityId !== "string" ||
+      entry.entityId.length === 0 ||
+      typeof entry.entityIdHash !== "string" ||
+      entry.entityIdHash.length === 0 ||
+      (entry.state !== "purging" && entry.state !== "purged" && entry.state !== "deleted") ||
+      (entry.requestedAt !== null && typeof entry.requestedAt !== "string") ||
+      typeof entry.purgedAt !== "string" ||
+      entry.purgedAt.length === 0 ||
+      typeof entry.recordedAt !== "string" ||
+      entry.recordedAt.length === 0 ||
+      typeof entry.prevHash !== "string" ||
+      typeof entry.entryHash !== "string"
+    ) {
+      throw new DeletionLedgerError(
+        `Deletion ledger entry at seq=${expectedSeq} is missing required fields or malformed.`,
+        "LEDGER_INVALID_ENTRY"
+      );
+    }
+
+    if (entry.seq !== expectedSeq || entry.prevHash !== expectedPrevHash) {
       throw new DeletionLedgerError(
         `Deletion ledger chain continuity broken at seq=${expectedSeq}.`,
         "LEDGER_CHAIN_TAMPERED"
@@ -142,7 +299,7 @@ export class FileDeletionLedger {
     }
 
     const expectedEntityHash = hashDeletedEntityId(entry.entityType, entry.entityId);
-    if (entry.entityIdHash !== expectedEntityHash) {
+    if (!constantTimeHexEqual(entry.entityIdHash, expectedEntityHash)) {
       throw new DeletionLedgerError(
         `Deletion ledger entity hash mismatch at seq=${entry.seq}.`,
         "LEDGER_ENTITY_HASH_MISMATCH"
@@ -161,34 +318,72 @@ export class FileDeletionLedger {
       recordedAt: entry.recordedAt,
       prevHash: entry.prevHash,
     });
-    if (entry.entryHash !== expectedEntryHash) {
+    if (!constantTimeHexEqual(entry.entryHash, expectedEntryHash)) {
       throw new DeletionLedgerError(
         `Deletion ledger entry hash mismatch at seq=${entry.seq}.`,
         "LEDGER_ENTRY_TAMPERED"
       );
     }
 
-    if (this.hmacKey) {
-      const expectedMac = this.signEntryHash(entry.entryHash);
-      const a = Buffer.from(entry.hmac, "utf8");
-      const b = Buffer.from(expectedMac, "utf8");
-      if (a.length !== b.length || !timingSafeEqual(a, b)) {
-        throw new DeletionLedgerError(
-          `Deletion ledger HMAC verification failed at seq=${entry.seq}.`,
-          "LEDGER_HMAC_INVALID"
-        );
-      }
-    }
+    this.verifyHmacValue(entry.entryHash, entry.hmac, effectiveMode, `seq=${entry.seq}`);
   }
 
-  async verifyAndReadAll(): Promise<DeletionLedgerEntry[]> {
-    await this.ensureSafeTarget();
+  /**
+   * Explicitly initializes a brand-new deletion ledger with an HMAC-signed genesis record.
+   * Refuses to overwrite an existing ledger file; if the file already exists, verifies its integrity.
+   */
+  async initializeEmpty(): Promise<{ created: boolean; filePath: string }> {
+    this.assertProductionKeyIfRequired(this.configuredMode);
+    return this.withFileLock(async () => {
+      try {
+        await fs.lstat(this.ledgerFilePath);
+        await this.verifyAndReadAll({ mode: this.configuredMode });
+        return { created: false, filePath: this.ledgerFilePath };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw err;
+        }
+      }
+
+      const initializedAt = new Date().toISOString();
+      const entryHash = computeGenesisPayloadHash(initializedAt);
+      const genesis: DeletionLedgerGenesisRecord = {
+        version: 1,
+        kind: "ledger_genesis",
+        initializedAt,
+        prevHash: "GENESIS",
+        entryHash,
+        hmac: this.signEntryHash(entryHash),
+      };
+
+      const handle = await fs.open(this.ledgerFilePath, "wx", 0o600);
+      try {
+        await handle.writeFile(`${JSON.stringify(genesis)}\n`, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await fs.chmod(this.ledgerFilePath, 0o600).catch(() => undefined);
+      return { created: true, filePath: this.ledgerFilePath };
+    });
+  }
+
+  async verifyAndReadAll(options?: { mode?: DeletionLedgerMode }): Promise<DeletionLedgerEntry[]> {
+    const effectiveMode = this.resolveEffectiveMode(options?.mode);
+    this.assertProductionKeyIfRequired(effectiveMode);
+    await this.ensureSafeTarget(false);
 
     let raw: string;
     try {
       raw = await fs.readFile(this.ledgerFilePath, "utf8");
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (effectiveMode === "production") {
+          throw new DeletionLedgerError(
+            `Deletion ledger file not found at ${this.ledgerFilePath}; refusing to silently initialize an empty ledger in production mode.`,
+            "LEDGER_MISSING"
+          );
+        }
         return [];
       }
       throw err;
@@ -199,23 +394,51 @@ export class FileDeletionLedger {
       .map((l) => l.trim())
       .filter((l) => l.length > 0);
 
-    const entries: DeletionLedgerEntry[] = [];
-    let expectedPrevHash = "GENESIS";
+    if (lines.length === 0) {
+      if (effectiveMode === "production") {
+        throw new DeletionLedgerError(
+          "Deletion ledger file is empty or truncated; refusing to accept empty history without a signed genesis or entry chain.",
+          "LEDGER_EMPTY_OR_TRUNCATED"
+        );
+      }
+      return [];
+    }
 
+    const parsedRecords: Record<string, unknown>[] = [];
     for (let i = 0; i < lines.length; i++) {
-      let parsed: DeletionLedgerEntry;
+      let parsed: unknown;
       try {
-        parsed = JSON.parse(lines[i]!) as DeletionLedgerEntry;
+        parsed = JSON.parse(lines[i]!);
       } catch (err) {
         throw new DeletionLedgerError(
           `Deletion ledger corrupt JSON at line ${i + 1}: ${(err as Error).message}`,
           "LEDGER_CORRUPT_JSON"
         );
       }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new DeletionLedgerError(
+          `Deletion ledger invalid JSON object at line ${i + 1}.`,
+          "LEDGER_INVALID_ENTRY"
+        );
+      }
+      parsedRecords.push(parsed as Record<string, unknown>);
+    }
 
-      this.verifyEntryIntegrity(parsed, i + 1, expectedPrevHash);
-      expectedPrevHash = parsed.entryHash;
-      entries.push(parsed);
+    let startIdx = 0;
+    if (parsedRecords[0]?.kind === "ledger_genesis") {
+      this.verifyGenesisRecord(parsedRecords[0] as Partial<DeletionLedgerGenesisRecord>, effectiveMode);
+      startIdx = 1;
+    }
+
+    const entries: DeletionLedgerEntry[] = [];
+    let expectedPrevHash = "GENESIS";
+
+    for (let i = startIdx; i < parsedRecords.length; i++) {
+      const seq = entries.length + 1;
+      const candidate = parsedRecords[i] as Partial<DeletionLedgerEntry>;
+      this.verifyEntryIntegrity(candidate, seq, expectedPrevHash, effectiveMode);
+      expectedPrevHash = candidate.entryHash;
+      entries.push(candidate);
     }
 
     return entries;
@@ -231,7 +454,7 @@ export class FileDeletionLedger {
     await prev.catch(() => undefined);
 
     const lockPath = `${this.ledgerFilePath}.lock`;
-    await this.ensureSafeTarget();
+    await this.ensureSafeTarget(true);
 
     let lockAcquired = false;
     const deadline = Date.now() + 5_000;
@@ -268,8 +491,9 @@ export class FileDeletionLedger {
     requestedAt?: Date | string | null;
     purgedAt?: Date | string;
   }): Promise<DeletionLedgerEntry> {
+    this.assertProductionKeyIfRequired(this.configuredMode);
     return this.withFileLock(async () => {
-      const entries = await this.verifyAndReadAll();
+      const entries = await this.verifyAndReadAll({ mode: this.configuredMode });
       const state = input.state ?? "deleted";
 
       // Idempotent if identical entity + state already persisted

@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -13,7 +14,7 @@ import {
 } from "./backup-restore.js";
 import { createDbClient, createDbPool, type NexusDatabase } from "./client.js";
 import { conversations, messageAttachments, providerCredentials } from "./intelligence-schema.js";
-import { deleteUserAccount, purgeSingleWorkspace } from "./lifecycle.js";
+import { deleteUserAccount, purgeSingleWorkspace, reconcileDeletionTombstones } from "./lifecycle.js";
 import { runMigrations } from "./migrate.js";
 import { user, workspaces } from "./schema.js";
 import { createWorkspaceWithDefaults, withWorkspaceScope } from "./tenant.js";
@@ -37,7 +38,7 @@ function loadRootEnv(): void {
 loadRootEnv();
 const dbUrl = process.env.DATABASE_URL;
 
-describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Restore & Anti-Resurrection", () => {
+describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Restore & Fail-Closed Anti-Resurrection", () => {
   let adminPool: ReturnType<typeof createDbPool>;
   let adminDb: NexusDatabase;
   let appPool: ReturnType<typeof createDbPool>;
@@ -56,17 +57,27 @@ describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Resto
     await adminPool.end();
   });
 
-  it("creates custom backup, rejects tampered dump & unsafe overwrite, cleans interrupted staging DBs, and prevents resurrection of deleted users/workspaces on older backup restore", async () => {
+  it("enforces fail-closed production restore, backup/ledger HMAC integrity, dual-replacement detection, idempotent reconciliation, and explicit bootstrap", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-backup-test-"));
     const backupDir = path.join(tmpDir, "backups");
     const attDir = path.join(tmpDir, "att");
+    const ledgerPath = path.join(tmpDir, "ledger", "tombstones.jsonl");
+    const ledgerHmacSecret = "ledger-hmac-independent-secret-32b";
+    const backupHmacSecretV1 = "backup-hmac-v1-independent-32b!";
+    const backupHmacSecretV2 = "backup-hmac-v2-rotated-secret-32";
+
     const storage = new LocalDiskAttachmentStorage(attDir);
     const ledger = new FileDeletionLedger({
-      filePath: path.join(tmpDir, "ledger", "tombstones.jsonl"),
-      hmacSecret: "backup-restore-test-hmac-secret-32b",
+      filePath: ledgerPath,
+      hmacSecret: ledgerHmacSecret,
+      mode: "production",
     });
 
     try {
+      // Explicit bootstrap initializes signed genesis record cleanly for production ledger
+      const initBoot = await ledger.initializeEmpty();
+      expect(initBoot.created).toBe(true);
+
       // 1. Seed User U_anti + Workspace W_anti + User U_keep + Workspace W_keep BEFORE T0 backup
       const antiUserId = `u-anti-${randomUUID().slice(0, 8)}`;
       const keepUserId = `u-keep-${randomUUID().slice(0, 8)}`;
@@ -97,7 +108,7 @@ describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Resto
             providerKey: "test_adapter",
             nickname: "Anti Key",
             sharingScope: "personal",
-            encryptedSecret: "enc-anti",
+            encryptedSecret: "enc:v1:k1:iv:tag:cipher",
             keyVersion: 1,
             keyFingerprint: "fp-anti",
           });
@@ -118,14 +129,21 @@ describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Resto
         }
       );
 
-      // 2. Capture REAL T0 custom-format backup while U_anti and W_anti STILL exist in PostgreSQL
+      // 2. Capture REAL signed T0 custom-format backup with independent HMAC key v1 while U_anti & W_anti exist
       const backup = await createDatabaseBackup({
         databaseUrl: dbUrl!,
+        mode: "production",
+        backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
         backupDir,
         activeKeyVersion: "1",
       });
       expect(backup.metadata.byteSize).toBeGreaterThan(1000);
+      expect(backup.metadata.signatureVersion).toBe(1);
+      expect(backup.metadata.signatureKeyId).toBe("v1");
+      expect(backup.metadata.hmacSha256).toMatch(/^[0-9a-f]{64}$/);
       const metaContent = await fs.readFile(backup.metaPath, "utf8");
+      expect(metaContent).not.toContain(backupHmacSecretV1);
+      expect(metaContent).not.toContain(ledgerHmacSecret);
       if (process.env.NEXUS_MASTER_KEY) {
         expect(metaContent).not.toContain(process.env.NEXUS_MASTER_KEY);
       }
@@ -142,33 +160,195 @@ describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Resto
         userId: antiUserId,
         deletionLedger: ledger,
       });
-
-      // Verify both are gone from active DB
       expect(await adminDb.select().from(workspaces).where(eq(workspaces.id, wsAnti.id))).toHaveLength(0);
       expect(await adminDb.select().from(user).where(eq(user.id, antiUserId))).toHaveLength(0);
 
-      // 4. Reject overwriting live database without explicit allowOverwriteLive
+      // Save pristine backup & ledger bytes for fail-closed negative tests
+      const origDumpBytes = await fs.readFile(backup.filePath);
+      const origMetaBytes = await fs.readFile(backup.metaPath, "utf8");
+      const origLedgerBytes = await fs.readFile(ledgerPath, "utf8");
+
+      const assertLiveDbUntouched = async () => {
+        expect(await adminDb.select().from(user).where(eq(user.id, keepUserId))).toHaveLength(1);
+        expect(await adminDb.select().from(workspaces).where(eq(workspaces.id, wsKeep.id))).toHaveLength(1);
+        expect(await adminDb.select().from(user).where(eq(user.id, antiUserId))).toHaveLength(0);
+        expect(await adminDb.select().from(workspaces).where(eq(workspaces.id, wsAnti.id))).toHaveLength(0);
+      };
+
+      // TEST 2: Missing ledger -> restoration fails BEFORE DB exposure & leaves active DB untouched
+      const missingLedger = new FileDeletionLedger({
+        filePath: path.join(tmpDir, "missing", "absent.jsonl"),
+        hmacSecret: ledgerHmacSecret,
+        mode: "production",
+      });
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: missingLedger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
+        })
+      ).rejects.toMatchObject({ code: "LEDGER_MISSING" });
+      await assertLiveDbUntouched();
+
+      // TEST 3: Missing HMAC key (both ledger key AND backup key) -> production restoration fails
+      const noKeyLedger = new FileDeletionLedger({
+        filePath: ledgerPath,
+        hmacSecret: null,
+        mode: "production",
+      });
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: noKeyLedger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
+        })
+      ).rejects.toMatchObject({ code: "LEDGER_HMAC_KEY_REQUIRED" });
+
       await expect(
         restoreAndVerifyBackup({
           databaseUrl: dbUrl!,
           backupFilePath: backup.filePath,
           deletionLedger: ledger,
+          mode: "production",
+          backupHmacSecret: null,
+        })
+      ).rejects.toMatchObject({ code: "BACKUP_HMAC_KEY_REQUIRED" });
+      await assertLiveDbUntouched();
+
+      // TEST 4: Corrupted & zero-byte truncated ledger -> restoration fails
+      await fs.writeFile(ledgerPath, `${origLedgerBytes}{"corrupt_truncated":true`, "utf8");
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: ledger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
+        })
+      ).rejects.toMatchObject({ code: "LEDGER_CORRUPT_JSON" });
+
+      await fs.writeFile(ledgerPath, "", "utf8");
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: ledger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
+        })
+      ).rejects.toMatchObject({ code: "LEDGER_EMPTY_OR_TRUNCATED" });
+      await fs.writeFile(ledgerPath, origLedgerBytes, "utf8");
+      await assertLiveDbUntouched();
+
+      // TEST 5: Tampered ledger HMAC & wrong HMAC key -> restoration fails
+      const wrongKeyLedger = new FileDeletionLedger({
+        filePath: ledgerPath,
+        hmacSecret: "completely-different-ledger-key-32",
+        mode: "production",
+      });
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: wrongKeyLedger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
+        })
+      ).rejects.toMatchObject({ code: "LEDGER_HMAC_INVALID" });
+
+      const lines = origLedgerBytes.trimEnd().split("\n");
+      const lastObj = JSON.parse(lines[lines.length - 1]!) as { hmac: string };
+      lastObj.hmac = "0".repeat(64);
+      lines[lines.length - 1] = JSON.stringify(lastObj);
+      await fs.writeFile(ledgerPath, `${lines.join("\n")}\n`, "utf8");
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: ledger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
+        })
+      ).rejects.toMatchObject({ code: "LEDGER_HMAC_INVALID" });
+      await fs.writeFile(ledgerPath, origLedgerBytes, "utf8");
+
+      // TEST 6: Missing backup signature / missing .meta.json -> restoration fails
+      await fs.rm(backup.metaPath);
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: ledger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
+        })
+      ).rejects.toMatchObject({ code: "BACKUP_METADATA_MISSING" });
+
+      const unkeyedMeta = JSON.parse(origMetaBytes) as Record<string, unknown>;
+      delete unkeyedMeta.hmacSha256;
+      await fs.writeFile(backup.metaPath, JSON.stringify(unkeyedMeta, null, 2), "utf8");
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: ledger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
+        })
+      ).rejects.toMatchObject({ code: "BACKUP_SIGNATURE_MISSING" });
+
+      // TEST 7: Attacker replaces BOTH dump AND recomputes matching unkeyed SHA-256 + byteSize in .meta.json
+      const rogueDumpBytes = Buffer.concat([origDumpBytes, Buffer.from("-rogue-db-payload")]);
+      const rogueSha = createHash("sha256").update(rogueDumpBytes).digest("hex");
+      const rogueMeta = JSON.parse(origMetaBytes) as Record<string, unknown>;
+      rogueMeta.sha256 = rogueSha;
+      rogueMeta.byteSize = rogueDumpBytes.length;
+      await fs.writeFile(backup.filePath, rogueDumpBytes);
+      await fs.writeFile(backup.metaPath, JSON.stringify(rogueMeta, null, 2), "utf8");
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: ledger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
+        })
+      ).rejects.toMatchObject({ code: "BACKUP_SIGNATURE_INVALID" });
+
+      // Restore authentic dump & metadata before live staging verification
+      await fs.writeFile(backup.filePath, origDumpBytes);
+      await fs.writeFile(backup.metaPath, origMetaBytes, "utf8");
+      await assertLiveDbUntouched();
+
+      // Reject overwriting live database without allowOverwriteLive
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: ledger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
           targetDb: "nexus",
         })
       ).rejects.toMatchObject({ code: "LIVE_OVERWRITE_FORBIDDEN" });
 
-      // 5. Interrupted restore drops its temporary staging DB cleanly without leftovers
+      // Interrupted restore drops temporary staging DB cleanly
       const interruptDbName = `nexus_int_${randomUUID().slice(0, 6)}`;
       await expect(
         restoreAndVerifyBackup({
           databaseUrl: dbUrl!,
           backupFilePath: backup.filePath,
           deletionLedger: ledger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
           targetDb: interruptDbName,
           simulateInterruptAfterRestore: true,
         })
       ).rejects.toMatchObject({ code: "RESTORE_INTERRUPTED" });
-
       const ctlPool = createDbPool(replaceDatabaseNameInUrl(dbUrl!, "postgres"), { max: 1 });
       try {
         const leftover = await ctlPool.query("SELECT datname FROM pg_database WHERE datname = $1", [
@@ -179,16 +359,27 @@ describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Resto
         await ctlPool.end();
       }
 
-      // 6. Full staging restore from the OLDER T0 backup reconciles durable ledger BEFORE completion
+      // TEST 1 & TEST 8 (+ rotated key ring verifying v1 signature): Valid restore & repeated idempotent reconcile
       const stagingDbName = `nexus_stg_${randomUUID().slice(0, 6)}`;
+      let repeatReconcileResult: {
+        verifiedLedgerEntries: number;
+        workspacesRePurged: number;
+        usersRePurged: number;
+        blobsEnqueued: number;
+      } | null = null;
+
       const summary = await restoreAndVerifyBackup({
         databaseUrl: dbUrl!,
         backupFilePath: backup.filePath,
         deletionLedger: ledger,
+        mode: "production",
+        backupHmacKeys: {
+          activeKeyId: "v2",
+          keys: { v1: backupHmacSecretV1, v2: backupHmacSecretV2 },
+        },
         attachmentStorage: storage,
         targetDb: stagingDbName,
         onVerifiedBeforeCleanup: async ({ restoredPool }) => {
-          // Prove U_keep & W_keep survived restoration while U_anti & W_anti did NOT resurrect
           const uKeep = await restoredPool.query(`SELECT id FROM "user" WHERE id = $1`, [keepUserId]);
           const wKeep = await restoredPool.query(`SELECT id FROM "workspaces" WHERE id = $1::uuid`, [
             wsKeep.id,
@@ -201,6 +392,12 @@ describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Resto
           expect(wKeep.rowCount).toBe(1);
           expect(uAnti.rowCount).toBe(0);
           expect(wAnti.rowCount).toBe(0);
+
+          const stgDb = createDbClient(restoredPool);
+          repeatReconcileResult = await reconcileDeletionTombstones(stgDb, {
+            deletionLedger: ledger,
+            ledgerMode: "production",
+          });
         },
       });
 
@@ -208,6 +405,12 @@ describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Resto
       expect(summary.stagingDropped).toBe(true);
       expect(summary.reconciled.workspacesRePurged).toBeGreaterThanOrEqual(1);
       expect(summary.reconciled.usersRePurged).toBeGreaterThanOrEqual(1);
+      expect(repeatReconcileResult).toEqual({
+        verifiedLedgerEntries: 2,
+        workspacesRePurged: 0,
+        usersRePurged: 0,
+        blobsEnqueued: 0,
+      });
       expect(summary.verification.nexusAppRoleValid).toBe(true);
       expect(summary.verification.forceRlsTablesVerified).toBe(16);
       expect(summary.verification.readOnlyCatalogVerified).toBe(true);
@@ -216,15 +419,106 @@ describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Resto
       expect(summary.verification.resurrectedWorkspacesCount).toBe(0);
       await expect(fs.stat(path.join(attDir, antiAttKey))).rejects.toThrow();
 
-      // 7. Tampered backup file fails SHA-256 verification before touching any DB
-      await fs.appendFile(backup.filePath, Buffer.from("corrupt"));
+      // Retired v1 key removed -> verifying v1 backup fails closed
       await expect(
         restoreAndVerifyBackup({
           databaseUrl: dbUrl!,
           backupFilePath: backup.filePath,
           deletionLedger: ledger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v2", keys: { v2: backupHmacSecretV2 } },
         })
-      ).rejects.toMatchObject({ code: "BACKUP_CHECKSUM_MISMATCH" });
+      ).rejects.toMatchObject({ code: "BACKUP_SIGNATURE_KEY_UNKNOWN" });
+
+      // TEST 10: Fresh development initialization works explicitly via bootstrap path without weakening production mode
+      const devLedgerPath = path.join(tmpDir, "dev-fresh", "tombstones.jsonl");
+      const devLedger = new FileDeletionLedger({
+        filePath: devLedgerPath,
+        hmacSecret: null,
+        mode: "development",
+      });
+      const devInit = await devLedger.initializeEmpty();
+      expect(devInit.created).toBe(true);
+      expect(await devLedger.verifyAndReadAll()).toEqual([]);
+
+      // Explicit development-only unsigned restore fails if forced under production mode
+      await expect(
+        restoreAndVerifyBackup({
+          databaseUrl: dbUrl!,
+          backupFilePath: backup.filePath,
+          deletionLedger: devLedger,
+          mode: "production",
+          backupHmacKeys: { activeKeyId: "v1", keys: { v1: backupHmacSecretV1 } },
+        })
+      ).rejects.toMatchObject({ code: "LEDGER_HMAC_KEY_REQUIRED" });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }, 60_000);
+
+  it("enforces fail-closed CLI operational modes across ledger-init.mjs, backup.mjs, and restore.mjs", async () => {
+    const repoRoot = resolve(import.meta.dirname, "../../..");
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-cli-backup-"));
+    const dumpPath = path.join(tmpDir, "cli.dump");
+    const ledgerPath = path.join(tmpDir, "cli-ledger.jsonl");
+    const cliEnvBase = {
+      ...process.env,
+      NEXUS_DELETION_LEDGER_PATH: ledgerPath,
+      NEXUS_DELETION_LEDGER_HMAC_KEY: "cli-ledger-hmac-independent-32b!",
+      NEXUS_BACKUP_HMAC_KEY: "cli-backup-hmac-independent-32b!",
+    };
+
+    try {
+      // Production rejects --dev-mode flags on ledger-init, backup, and restore
+      expect(() =>
+        execFileSync(process.execPath, [path.join(repoRoot, "infra/scripts/restore.mjs"), "--file", dumpPath, "--dev-mode"], {
+          cwd: repoRoot,
+          env: { ...cliEnvBase, NODE_ENV: "production" },
+          stdio: "pipe",
+        })
+      ).toThrow();
+
+      // Missing NEXUS_BACKUP_HMAC_KEY fails production CLI backup cleanly
+      expect(() =>
+        execFileSync(process.execPath, [path.join(repoRoot, "infra/scripts/backup.mjs"), "--out", dumpPath], {
+          cwd: repoRoot,
+          env: { ...cliEnvBase, NODE_ENV: "production", NEXUS_BACKUP_HMAC_KEY: "", NEXUS_BACKUP_HMAC_KEYS_JSON: "" },
+          stdio: "pipe",
+        })
+      ).toThrow();
+
+      // Valid production CLI ledger-init -> backup -> restore staging flow
+      const initOut = execFileSync(process.execPath, [path.join(repoRoot, "infra/scripts/ledger-init.mjs")], {
+        cwd: repoRoot,
+        env: { ...cliEnvBase, NODE_ENV: "production" },
+        encoding: "utf8",
+      });
+      expect(initOut).toContain('"hmacProtected":true');
+
+      const backupOut = execFileSync(
+        process.execPath,
+        [path.join(repoRoot, "infra/scripts/backup.mjs"), "--out", dumpPath],
+        { cwd: repoRoot, env: { ...cliEnvBase, NODE_ENV: "production" }, encoding: "utf8" }
+      );
+      expect(backupOut).toContain('"signed":true');
+
+      const restoreOut = execFileSync(
+        process.execPath,
+        [path.join(repoRoot, "infra/scripts/restore.mjs"), "--file", dumpPath],
+        { cwd: repoRoot, env: { ...cliEnvBase, NODE_ENV: "production" }, encoding: "utf8" }
+      );
+      expect(restoreOut).toContain('"mode":"production"');
+      expect(restoreOut).toContain('"stagingDropped":true');
+
+      // Missing ledger fails production CLI restore before DB exposure
+      await fs.rm(ledgerPath);
+      expect(() =>
+        execFileSync(
+          process.execPath,
+          [path.join(repoRoot, "infra/scripts/restore.mjs"), "--file", dumpPath],
+          { cwd: repoRoot, env: { ...cliEnvBase, NODE_ENV: "production" }, stdio: "pipe" }
+        )
+      ).toThrow();
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }

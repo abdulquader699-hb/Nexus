@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Pool } from "pg";
-import type { AttachmentStorage, FileDeletionLedger } from "@nexus/security";
+import type { AttachmentStorage, DeletionLedgerMode, FileDeletionLedger } from "@nexus/security";
 import { createDbClient, createDbPool } from "./client.js";
 import { runIntelligenceGarbageCollection } from "./gc.js";
 import { reconcileDeletionTombstones } from "./lifecycle.js";
@@ -151,6 +151,13 @@ function runDockerProcess(
   });
 }
 
+export type BackupRestoreMode = "development" | "production";
+
+export interface BackupHmacKeyRing {
+  activeKeyId: string;
+  keys: Record<string, string>;
+}
+
 export interface BackupMetadata {
   format: "pg_custom";
   database: string;
@@ -159,15 +166,163 @@ export interface BackupMetadata {
   createdAt: string;
   activeKeyVersion: string;
   note: string;
+  signatureVersion?: 1;
+  signatureKeyId?: string;
+  hmacSha256?: string;
+}
+
+function deriveBackupArchiveHmacKey(secret: string): Buffer {
+  return createHmac("sha256", secret).update("nexus:backup-archive:hmac:v1", "utf8").digest();
+}
+
+function computeBackupSignaturePayload(meta: {
+  signatureVersion: 1;
+  signatureKeyId: string;
+  format: string;
+  database: string;
+  sha256: string;
+  byteSize: number;
+  createdAt: string;
+  activeKeyVersion: string;
+}): string {
+  return JSON.stringify([
+    meta.signatureVersion,
+    meta.signatureKeyId,
+    meta.format,
+    meta.database,
+    meta.sha256,
+    meta.byteSize,
+    meta.createdAt,
+    meta.activeKeyVersion,
+  ]);
+}
+
+function signBackupMetadata(meta: BackupMetadata, ring: BackupHmacKeyRing): BackupMetadata {
+  const keyId = ring.activeKeyId;
+  const secret = ring.keys[keyId];
+  if (!secret || secret.trim().length < 16) {
+    throw new BackupRestoreError(
+      `Backup HMAC key "${keyId}" must be at least 16 characters.`,
+      "BACKUP_HMAC_KEY_REQUIRED"
+    );
+  }
+  const canonical = computeBackupSignaturePayload({
+    signatureVersion: 1,
+    signatureKeyId: keyId,
+    format: meta.format,
+    database: meta.database,
+    sha256: meta.sha256,
+    byteSize: meta.byteSize,
+    createdAt: meta.createdAt,
+    activeKeyVersion: meta.activeKeyVersion,
+  });
+  const hmacKey = deriveBackupArchiveHmacKey(secret.trim());
+  const hmacSha256 = createHmac("sha256", hmacKey).update(canonical, "utf8").digest("hex");
+  return {
+    ...meta,
+    signatureVersion: 1,
+    signatureKeyId: keyId,
+    hmacSha256,
+  };
+}
+
+function resolveBackupHmacKeyRing(options: {
+  backupHmacSecret?: string | null;
+  backupHmacKeys?: BackupHmacKeyRing | null;
+}): BackupHmacKeyRing | null {
+  if (options.backupHmacKeys) {
+    const cleaned: Record<string, string> = {};
+    for (const [k, v] of Object.entries(options.backupHmacKeys.keys)) {
+      const trimmed = typeof v === "string" ? v.trim() : "";
+      if (trimmed.length >= 16) cleaned[k] = trimmed;
+    }
+    if (Object.keys(cleaned).length > 0 && cleaned[options.backupHmacKeys.activeKeyId]) {
+      return { activeKeyId: options.backupHmacKeys.activeKeyId, keys: cleaned };
+    }
+    return null;
+  }
+  const single = options.backupHmacSecret?.trim();
+  if (single && single.length >= 16) {
+    return { activeKeyId: "1", keys: { "1": single } };
+  }
+  return null;
+}
+
+export function loadBackupHmacKeyRingFromEnv(
+  env: Record<string, string | undefined> = process.env
+): BackupHmacKeyRing | null {
+  const activeKeyId = env.NEXUS_ACTIVE_BACKUP_KEY_ID?.trim() || "1";
+  const keys: Record<string, string> = {};
+
+  if (env.NEXUS_BACKUP_HMAC_KEYS_JSON) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(env.NEXUS_BACKUP_HMAC_KEYS_JSON);
+    } catch {
+      throw new BackupRestoreError(
+        "NEXUS_BACKUP_HMAC_KEYS_JSON must be valid JSON.",
+        "BACKUP_HMAC_KEY_INVALID"
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new BackupRestoreError(
+        "NEXUS_BACKUP_HMAC_KEYS_JSON must map key IDs to secrets.",
+        "BACKUP_HMAC_KEY_INVALID"
+      );
+    }
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim().length >= 16) {
+        keys[k] = v.trim();
+      } else {
+        throw new BackupRestoreError(
+          `Backup HMAC key "${k}" in NEXUS_BACKUP_HMAC_KEYS_JSON must be >= 16 characters.`,
+          "BACKUP_HMAC_KEY_INVALID"
+        );
+      }
+    }
+  }
+
+  const single = env.NEXUS_BACKUP_HMAC_KEY?.trim();
+  if (single) {
+    if (single.length < 16) {
+      throw new BackupRestoreError(
+        "NEXUS_BACKUP_HMAC_KEY must be at least 16 characters.",
+        "BACKUP_HMAC_KEY_INVALID"
+      );
+    }
+    keys[activeKeyId] ??= single;
+  }
+
+  if (Object.keys(keys).length === 0) return null;
+  if (!keys[activeKeyId]) {
+    throw new BackupRestoreError(
+      `Active backup HMAC key ID "${activeKeyId}" is not configured.`,
+      "BACKUP_HMAC_KEY_REQUIRED"
+    );
+  }
+  return { activeKeyId, keys };
 }
 
 export async function createDatabaseBackup(options: {
   databaseUrl: string;
+  mode: BackupRestoreMode;
+  backupHmacSecret?: string | null;
+  backupHmacKeys?: BackupHmacKeyRing | null;
+  allowUnsignedInDev?: boolean;
   backupDir?: string;
   outputPath?: string;
   containerName?: string;
   activeKeyVersion?: string;
 }): Promise<{ filePath: string; metaPath: string; metadata: BackupMetadata }> {
+  const effectiveMode: BackupRestoreMode = options.mode === "development" ? "development" : "production";
+  const ring = resolveBackupHmacKeyRing(options);
+  if (!ring && !(effectiveMode === "development" && options.allowUnsignedInDev === true)) {
+    throw new BackupRestoreError(
+      "Backup HMAC signing key (>= 16 chars) is required unless explicitly skipped with allowUnsignedInDev in development mode.",
+      "BACKUP_HMAC_KEY_REQUIRED"
+    );
+  }
+
   const target = parseDatabaseUrlTarget(options.databaseUrl);
   const containerName = options.containerName ?? "nexus-postgres";
   const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -234,15 +389,16 @@ export async function createDatabaseBackup(options: {
     await fs.chmod(finalPath, 0o600).catch(() => undefined);
 
     const sha256 = await computeFileSha256(finalPath);
-    const metadata: BackupMetadata = {
+    const unsignedMeta: BackupMetadata = {
       format: "pg_custom",
       database: target.database,
       sha256,
       byteSize: stat.size,
       createdAt: new Date().toISOString(),
       activeKeyVersion: options.activeKeyVersion ?? "1",
-      note: "Encrypted provider credentials require external NEXUS_MASTER_KEY / NEXUS_MASTER_KEYS_JSON custody.",
+      note: "Encrypted provider credentials remain ciphertext in PostgreSQL dumps; plaintext provider secrets and external NEXUS_MASTER_KEY / NEXUS_BACKUP_HMAC_KEY / ledger HMAC keys require separate custody.",
     };
+    const metadata = ring ? signBackupMetadata(unsignedMeta, ring) : unsignedMeta;
 
     const metaPath = `${finalPath}.meta.json`;
     await fs.writeFile(metaPath, JSON.stringify(metadata, null, 2), { mode: 0o600 });
@@ -295,6 +451,7 @@ export async function verifyRestoredDatabaseState(
   adminPool: Pool,
   options: {
     deletionLedger?: FileDeletionLedger | null;
+    ledgerMode?: DeletionLedgerMode;
     expectedMinMigrations?: number;
   } = {}
 ): Promise<RestoredDbVerificationReport> {
@@ -390,7 +547,9 @@ export async function verifyRestoredDatabaseState(
   let resurrectedUsersCount = 0;
   let resurrectedWorkspacesCount = 0;
   if (options.deletionLedger) {
-    const entries = await options.deletionLedger.verifyAndReadAll();
+    const entries = await options.deletionLedger.verifyAndReadAll({
+      mode: options.ledgerMode ?? "production",
+    });
     const deadUsers = entries.filter((e) => e.entityType === "user").map((e) => e.entityId);
     const deadWorkspaces = entries.filter((e) => e.entityType === "workspace").map((e) => e.entityId);
 
@@ -454,6 +613,10 @@ export async function restoreAndVerifyBackup(options: {
   databaseUrl: string;
   backupFilePath: string;
   deletionLedger: FileDeletionLedger;
+  mode: BackupRestoreMode;
+  backupHmacSecret?: string | null;
+  backupHmacKeys?: BackupHmacKeyRing | null;
+  allowUnsignedInDev?: boolean;
   attachmentStorage?: AttachmentStorage | null;
   targetDb?: string;
   allowOverwriteLive?: boolean;
@@ -464,6 +627,17 @@ export async function restoreAndVerifyBackup(options: {
   simulateInterruptAfterRestore?: boolean;
   onVerifiedBeforeCleanup?: (ctx: { restoredPool: Pool; targetDb: string }) => Promise<void>;
 }): Promise<RestoreVerificationSummary> {
+  const effectiveMode: BackupRestoreMode = options.mode === "development" ? "development" : "production";
+  const ring = resolveBackupHmacKeyRing(options);
+  const allowUnsigned = effectiveMode === "development" && options.allowUnsignedInDev === true;
+
+  if (!ring && !allowUnsigned) {
+    throw new BackupRestoreError(
+      "Backup HMAC verification key (>= 16 chars) is required in production restore mode.",
+      "BACKUP_HMAC_KEY_REQUIRED"
+    );
+  }
+
   const source = parseDatabaseUrlTarget(options.databaseUrl);
   const containerName = options.containerName ?? "nexus-postgres";
   const resolvedBackup = path.resolve(options.backupFilePath);
@@ -479,19 +653,83 @@ export async function restoreAndVerifyBackup(options: {
 
   const metaPath = `${resolvedBackup}.meta.json`;
   const metaRaw = await fs.readFile(metaPath, "utf8").catch(() => null);
+  if (!metaRaw && !allowUnsigned) {
+    throw new BackupRestoreError(
+      "Backup metadata sidecar (.meta.json) is missing; refusing restore.",
+      "BACKUP_METADATA_MISSING"
+    );
+  }
+
   if (metaRaw) {
-    const meta = JSON.parse(metaRaw) as Partial<BackupMetadata>;
-    const actualSha = await computeFileSha256(resolvedBackup);
-    if (meta.sha256 && meta.sha256 !== actualSha) {
+    let meta: Partial<BackupMetadata>;
+    try {
+      meta = JSON.parse(metaRaw) as Partial<BackupMetadata>;
+    } catch {
       throw new BackupRestoreError(
-        "Backup SHA-256 verification failed; refusing restore.",
+        "Backup metadata sidecar (.meta.json) contains invalid JSON.",
+        "BACKUP_METADATA_CORRUPT"
+      );
+    }
+
+    const actualSha = await computeFileSha256(resolvedBackup);
+    if (!meta.sha256 || meta.sha256 !== actualSha || meta.byteSize !== stat.size) {
+      throw new BackupRestoreError(
+        "Backup SHA-256 or byteSize verification failed; refusing restore.",
         "BACKUP_CHECKSUM_MISMATCH"
       );
     }
+
+    if (!allowUnsigned || meta.hmacSha256) {
+      if (!ring) {
+        throw new BackupRestoreError(
+          "Backup HMAC verification key is unavailable.",
+          "BACKUP_HMAC_KEY_REQUIRED"
+        );
+      }
+      if (
+        meta.signatureVersion !== 1 ||
+        typeof meta.signatureKeyId !== "string" ||
+        typeof meta.hmacSha256 !== "string" ||
+        meta.hmacSha256.length === 0
+      ) {
+        throw new BackupRestoreError(
+          "Backup HMAC signature missing in .meta.json; unkeyed metadata is rejected.",
+          "BACKUP_SIGNATURE_MISSING"
+        );
+      }
+      const verifySecret = ring.keys[meta.signatureKeyId];
+      if (!verifySecret) {
+        throw new BackupRestoreError(
+          `Backup signature key ID "${meta.signatureKeyId}" is missing from configured key ring.`,
+          "BACKUP_SIGNATURE_KEY_UNKNOWN"
+        );
+      }
+      const canonical = computeBackupSignaturePayload({
+        signatureVersion: 1,
+        signatureKeyId: meta.signatureKeyId,
+        format: String(meta.format ?? ""),
+        database: String(meta.database ?? ""),
+        sha256: meta.sha256,
+        byteSize: meta.byteSize,
+        createdAt: String(meta.createdAt ?? ""),
+        activeKeyVersion: String(meta.activeKeyVersion ?? ""),
+      });
+      const expectedHmac = createHmac("sha256", deriveBackupArchiveHmacKey(verifySecret))
+        .update(canonical, "utf8")
+        .digest("hex");
+      const a = Buffer.from(meta.hmacSha256, "utf8");
+      const b = Buffer.from(expectedHmac, "utf8");
+      if (a.length !== b.length || !timingSafeEqual(a, b)) {
+        throw new BackupRestoreError(
+          "Backup HMAC signature verification failed; dump and/or metadata may have been tampered.",
+          "BACKUP_SIGNATURE_INVALID"
+        );
+      }
+    }
   }
 
-  // Verify external durable deletion ledger integrity BEFORE starting any restore work
-  await options.deletionLedger.verifyAndReadAll();
+  // Verify external durable deletion ledger integrity strictly BEFORE touching PostgreSQL
+  await options.deletionLedger.verifyAndReadAll({ mode: effectiveMode });
 
   const defaultStaging = `nexus_restore_verify_${Date.now()}_${randomBytes(3).toString("hex")}`;
   const targetDb = options.targetDb ?? defaultStaging;
@@ -557,6 +795,7 @@ export async function restoreAndVerifyBackup(options: {
     // Reconcile durable deletion ledger tombstones BEFORE verification/exposure
     const reconciled = await reconcileDeletionTombstones(restoredDb, {
       deletionLedger: options.deletionLedger,
+      ledgerMode: effectiveMode,
     });
 
     let gcBlobsDeleted = 0;
@@ -565,13 +804,14 @@ export async function restoreAndVerifyBackup(options: {
         restoredPool,
         restoredDb,
         options.attachmentStorage,
-        { deletionLedger: options.deletionLedger }
+        { deletionLedger: options.deletionLedger, ledgerMode: effectiveMode }
       );
       gcBlobsDeleted = gcRes.blobsDeleted;
     }
 
     const verification = await verifyRestoredDatabaseState(restoredPool, {
       deletionLedger: options.deletionLedger,
+      ledgerMode: effectiveMode,
       expectedMinMigrations: options.expectedMinMigrations,
     });
 

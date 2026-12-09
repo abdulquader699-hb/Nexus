@@ -37,6 +37,10 @@ const ApiEnvSchema = z.object({
   NEXUS_MASTER_KEY: z.string().optional(),
   NEXUS_ACTIVE_KEY_VERSION: z.string().optional(),
   NEXUS_MASTER_KEYS_JSON: z.string().optional(),
+  NEXUS_DELETION_LEDGER_HMAC_KEY: z.string().optional(),
+  NEXUS_BACKUP_HMAC_KEY: z.string().optional(),
+  NEXUS_BACKUP_HMAC_KEYS_JSON: z.string().optional(),
+  NEXUS_ACTIVE_BACKUP_KEY_ID: z.string().optional(),
 });
 
 export type ApiEnv = z.infer<typeof ApiEnvSchema>;
