@@ -27,6 +27,10 @@ desktop.ini
 # Local attachment & runtime storage
 data/
 data/attachments/
+backups/
+*.dump
+*.dump.meta.json
+*.backup
 
 # IDE / local tooling
 .vscode/

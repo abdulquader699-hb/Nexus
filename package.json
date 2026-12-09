@@ -23,7 +23,9 @@
     "db:health": "node infra/scripts/db.mjs health",
     "db:generate": "pnpm --filter @nexus/db db:generate",
     "db:migrate": "pnpm --filter @nexus/db db:migrate",
-    "db:gc": "pnpm --filter @nexus/db db:gc"
+    "db:gc": "pnpm --filter @nexus/db db:gc",
+    "db:backup": "node infra/scripts/backup.mjs",
+    "db:restore": "node infra/scripts/restore.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
