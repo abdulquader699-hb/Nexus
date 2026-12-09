@@ -1538,7 +1538,8 @@ export function registerConversationAndUsageRoutes(
             items: z.array(
               z.object({
                 id: z.string().uuid(),
-                userId: z.string(),
+                userId: z.string().nullable(),
+                actorLabel: z.string().nullable().optional(),
                 providerKey: ProviderKeySchema,
                 externalModelId: z.string(),
                 status: z.string(),
@@ -1599,6 +1600,7 @@ export function registerConversationAndUsageRoutes(
             items: rows.map((r) => ({
               id: r.id,
               userId: r.userId,
+              actorLabel: r.actorLabel ?? (r.userId ? null : "[Deleted User]"),
               providerKey: r.providerKey as z.infer<typeof ProviderKeySchema>,
               externalModelId: r.externalModelId,
               status: r.status,

@@ -50,6 +50,13 @@
       "when": 1796804400000,
       "tag": "0006_p0_temp_chat_ttl",
       "breakpoints": false
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796808000000,
+      "tag": "0007_p1_hardening",
+      "breakpoints": false
     }
   ]
 }

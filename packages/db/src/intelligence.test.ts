@@ -815,4 +815,188 @@ describe.skipIf(!dbUrl)("Phase 2 Stage 1 PostgreSQL 17 Schema, FKs, RLS, Rotatio
       await fs.rm(storageDir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  it("P1-0007: enforces CHECK constraints, composite index plans via EXPLAIN, and D-025 hybrid user FKs under nexus_app", async () => {
+    const uid = `u-0007-${randomUUID().slice(0, 8)}`;
+    await adminDb.insert(user).values({
+      id: uid,
+      name: "P1 Hardening User",
+      email: `${uid}@example.com`,
+      emailVerified: true,
+    });
+    const ws = await createWorkspaceWithDefaults(appDb, {
+      name: `P1 0007 WS ${uid}`,
+      ownerUserId: uid,
+    });
+
+    async function expectCheckViolation(promise: Promise<unknown>, constraintName: string) {
+      let caught: unknown;
+      try {
+        await promise;
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeDefined();
+      const errObj = caught as { code?: string; constraint?: string; cause?: { code?: string; constraint?: string } };
+      const pgCode = errObj.cause?.code ?? errObj.code;
+      const pgConstraint = errObj.cause?.constraint ?? errObj.constraint;
+      expect(pgCode).toBe("23514");
+      expect(pgConstraint).toBe(constraintName);
+    }
+
+    // 1. CHECK constraints fail under nexus_app on invalid domain or bound values
+    await expectCheckViolation(
+      adminDb
+        .update(user)
+        .set({ platformRole: "super_root" as unknown as "user" })
+        .where(eq(user.id, uid)),
+      "user_platform_role_chk"
+    );
+
+    await expectCheckViolation(
+      withWorkspaceScope(
+        appDb,
+        { workspaceId: ws.id, userId: uid, minimumRole: "owner" },
+        async ({ tx }) => {
+          await tx.insert(workspaceAiLimits).values({
+            workspaceId: ws.id,
+            requestsPerUserPerMinute: 0,
+          });
+        }
+      ),
+      "workspace_ai_limits_bounds_chk"
+    );
+
+    await expectCheckViolation(
+      withWorkspaceScope(
+        appDb,
+        { workspaceId: ws.id, userId: uid, minimumRole: "member" },
+        async ({ tx }) => {
+          await tx.insert(usageEvents).values({
+            workspaceId: ws.id,
+            userId: uid,
+            providerKey: "test_adapter",
+            externalModelId: "test/model",
+            status: "completed",
+            latencyMs: -5,
+            routeReason: "manual",
+          });
+        }
+      ),
+      "usage_events_latency_chk"
+    );
+
+    // Table CHECK rejects ownerless personal credential (even for admin/migration roles) AND nexus_app RLS also blocks it (42501)
+    await expectCheckViolation(
+      adminDb.insert(providerCredentials).values({
+        workspaceId: ws.id,
+        createdByUserId: null,
+        providerKey: "test_adapter",
+        nickname: "Ownerless Personal",
+        sharingScope: "personal",
+        keyVersion: 1,
+        keyFingerprint: "fp-none",
+      }),
+      "provider_credentials_personal_owner_chk"
+    );
+
+    // 2. EXPLAIN verifies planner recognizes new composite indexes under nexus_app
+    const planSummary = await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: uid, minimumRole: "member" },
+      async ({ tx }) => {
+        await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+        const p1 = await tx.execute(
+          sql`EXPLAIN (FORMAT TEXT) SELECT id FROM usage_events WHERE workspace_id = ${ws.id}::uuid AND user_id = ${uid} ORDER BY created_at DESC LIMIT 5`
+        );
+        const p2 = await tx.execute(
+          sql`EXPLAIN (FORMAT TEXT) SELECT id FROM provider_cooldowns WHERE workspace_id = ${ws.id}::uuid AND cooldown_until > now() ORDER BY cooldown_until ASC LIMIT 5`
+        );
+        const p3 = await tx.execute(
+          sql`EXPLAIN (FORMAT TEXT) SELECT id FROM messages WHERE workspace_id = ${ws.id}::uuid AND conversation_id = ${randomUUID()}::uuid ORDER BY created_at ASC LIMIT 5`
+        );
+        return {
+          usagePlan: p1.rows.map((r) => Object.values(r)[0]).join("\n"),
+          cooldownPlan: p2.rows.map((r) => Object.values(r)[0]).join("\n"),
+          messagesPlan: p3.rows.map((r) => Object.values(r)[0]).join("\n"),
+        };
+      }
+    );
+    expect(planSummary.usagePlan).toMatch(/usage_events_ws_user_created_idx/);
+    expect(planSummary.cooldownPlan).toMatch(/provider_cooldowns_ws_until_idx/);
+    expect(planSummary.messagesPlan).toMatch(/messages_ws_conv_created_idx/);
+
+    // 3. Hybrid D-025 user FK behavior: shared project, workspace cred & usage survive with SET NULL; private conversation cascades
+    const projId = await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: uid, minimumRole: "member" },
+      async ({ tx }) => {
+        const [p] = await tx
+          .insert(projects)
+          .values({
+            workspaceId: ws.id,
+            name: "Surviving Project",
+            slug: `surv-${randomUUID().slice(0, 6)}`,
+            createdByUserId: uid,
+          })
+          .returning({ id: projects.id });
+        const [cred] = await tx
+          .insert(providerCredentials)
+          .values({
+            workspaceId: ws.id,
+            createdByUserId: uid,
+            providerKey: "test_adapter",
+            nickname: "Shared Key",
+            sharingScope: "workspace",
+            encryptedSecret: "enc",
+            keyVersion: 1,
+            keyFingerprint: "fp-ws",
+          })
+          .returning({ id: providerCredentials.id });
+        await tx.insert(conversations).values({
+          workspaceId: ws.id,
+          createdByUserId: uid,
+          title: "Private Cascade Thread",
+        });
+        await tx.insert(usageEvents).values({
+          workspaceId: ws.id,
+          userId: uid,
+          projectId: p!.id,
+          credentialId: cred!.id,
+          providerKey: "test_adapter",
+          externalModelId: "test/model",
+          status: "completed",
+          latencyMs: 12,
+          routeReason: "manual",
+        });
+        return { projectId: p!.id, credId: cred!.id };
+      }
+    );
+
+    await adminDb.delete(user).where(eq(user.id, uid));
+
+    const [survProj] = await adminDb
+      .select()
+      .from(projects)
+      .where(eq(projects.id, projId.projectId));
+    expect(survProj?.createdByUserId).toBeNull();
+
+    const [survCred] = await adminDb
+      .select()
+      .from(providerCredentials)
+      .where(eq(providerCredentials.id, projId.credId));
+    expect(survCred?.createdByUserId).toBeNull();
+
+    const [survUsage] = await adminDb
+      .select()
+      .from(usageEvents)
+      .where(eq(usageEvents.workspaceId, ws.id));
+    expect(survUsage?.userId).toBeNull();
+
+    const remainingConvs = await adminDb
+      .select()
+      .from(conversations)
+      .where(eq(conversations.workspaceId, ws.id));
+    expect(remainingConvs).toHaveLength(0);
+  });
 });

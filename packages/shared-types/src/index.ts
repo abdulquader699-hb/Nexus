@@ -51,7 +51,7 @@ export const ProjectSchema = z.object({
   slug: z.string(),
   description: z.string().nullable(),
   status: ProjectStatusSchema,
-  createdByUserId: z.string(),
+  createdByUserId: z.string().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });

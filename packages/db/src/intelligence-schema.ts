@@ -50,9 +50,9 @@ export const providerCredentials = pgTable(
     workspaceId: uuid("workspace_id")
       .notNull()
       .references(() => workspaces.id, { onDelete: "cascade" }),
-    createdByUserId: text("created_by_user_id")
-      .notNull()
-      .references(() => user.id, { onDelete: "restrict" }),
+    createdByUserId: text("created_by_user_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
     providerKey: text("provider_key").notNull(),
     nickname: text("nickname").notNull(),
     sharingScope: text("sharing_scope").notNull().default("workspace"),
@@ -108,6 +108,7 @@ export const workspaceModels = pgTable(
       table.credentialId,
       table.externalModelId
     ),
+    index("workspace_models_ws_provider_idx").on(table.workspaceId, table.providerKey),
   ]
 );
 
@@ -153,6 +154,7 @@ export const providerCooldowns = pgTable(
       table.credentialId,
       table.scopeKey
     ),
+    index("provider_cooldowns_ws_until_idx").on(table.workspaceId, table.cooldownUntil),
   ]
 );
 
@@ -220,10 +222,10 @@ export const conversations = pgTable(
     workspaceId: uuid("workspace_id")
       .notNull()
       .references(() => workspaces.id, { onDelete: "cascade" }),
-    projectId: uuid("project_id").references(() => projects.id),
+    projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
     createdByUserId: text("created_by_user_id")
       .notNull()
-      .references(() => user.id, { onDelete: "restrict" }),
+      .references(() => user.id, { onDelete: "cascade" }),
     visibility: text("visibility").notNull().default("private"),
     title: text("title").notNull().default("New conversation"),
     folderName: text("folder_name"),
@@ -282,6 +284,11 @@ export const messages = pgTable(
       table.conversationId,
       table.parentMessageId
     ),
+    index("messages_ws_conv_created_idx").on(
+      table.workspaceId,
+      table.conversationId,
+      table.createdAt
+    ),
   ]
 );
 
@@ -300,6 +307,12 @@ export const activeStreamSlots = pgTable(
   (table) => [
     index("active_stream_slots_ws_exp_idx").on(table.workspaceId, table.expiresAt),
     index("active_stream_slots_ws_user_idx").on(table.workspaceId, table.userId),
+    index("active_stream_slots_ws_user_conv_exp_idx").on(
+      table.workspaceId,
+      table.userId,
+      table.conversationId,
+      table.expiresAt
+    ),
   ]
 );
 
@@ -327,6 +340,7 @@ export const chatIdempotencyRecords = pgTable(
       table.conversationId,
       table.clientRequestId
     ),
+    index("chat_idempotency_terminal_updated_idx").on(table.status, table.updatedAt),
   ]
 );
 
@@ -337,9 +351,9 @@ export const messageAttachments = pgTable(
     workspaceId: uuid("workspace_id").notNull(),
     conversationId: uuid("conversation_id").notNull(),
     messageId: uuid("message_id"),
-    uploadedByUserId: text("uploaded_by_user_id")
-      .notNull()
-      .references(() => user.id, { onDelete: "restrict" }),
+    uploadedByUserId: text("uploaded_by_user_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
     filename: text("filename").notNull(),
     mimeType: text("mime_type").notNull(),
     byteSize: integer("byte_size").notNull(),
@@ -349,6 +363,7 @@ export const messageAttachments = pgTable(
   },
   (table) => [
     index("message_attachments_ws_conv_idx").on(table.workspaceId, table.conversationId),
+    index("message_attachments_ws_msg_idx").on(table.workspaceId, table.messageId),
   ]
 );
 
@@ -376,9 +391,8 @@ export const usageEvents = pgTable(
     workspaceId: uuid("workspace_id")
       .notNull()
       .references(() => workspaces.id, { onDelete: "cascade" }),
-    userId: text("user_id")
-      .notNull()
-      .references(() => user.id, { onDelete: "restrict" }),
+    userId: text("user_id").references(() => user.id, { onDelete: "set null" }),
+    actorLabel: text("actor_label"),
     projectId: uuid("project_id"),
     credentialId: uuid("credential_id"),
     workspaceModelId: uuid("workspace_model_id"),
@@ -395,5 +409,6 @@ export const usageEvents = pgTable(
   },
   (table) => [
     index("usage_events_ws_created_idx").on(table.workspaceId, table.createdAt),
+    index("usage_events_ws_user_created_idx").on(table.workspaceId, table.userId, table.createdAt),
   ]
 );

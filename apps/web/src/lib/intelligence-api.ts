@@ -118,7 +118,8 @@ export interface AttachmentMetadataDto {
 
 export interface UsageEventDto {
   id: string;
-  userId: string;
+  userId: string | null;
+  actorLabel?: string | null;
   providerKey: ProviderKey;
   externalModelId: string;
   status: string;

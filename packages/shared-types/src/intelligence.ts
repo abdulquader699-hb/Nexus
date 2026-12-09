@@ -79,7 +79,7 @@ export type CredentialSharingScope = z.infer<typeof CredentialSharingScopeSchema
 export const ProviderCredentialSummarySchema = z.object({
   id: z.string().uuid(),
   workspaceId: z.string().uuid(),
-  createdByUserId: z.string().optional(),
+  createdByUserId: z.string().nullable().optional(),
   providerKey: ProviderKeySchema,
   nickname: z.string().min(1).max(80),
   sharingScope: CredentialSharingScopeSchema.default("workspace"),

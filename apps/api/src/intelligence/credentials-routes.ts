@@ -32,7 +32,7 @@ function toCredentialSummary(
   return {
     id: row.id,
     workspaceId: row.workspaceId,
-    createdByUserId: row.createdByUserId,
+    createdByUserId: row.createdByUserId ?? null,
     providerKey: row.providerKey as ProviderKey,
     nickname: row.nickname,
     sharingScope: (row.sharingScope as "personal" | "workspace") ?? "workspace",
