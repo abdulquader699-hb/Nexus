@@ -412,6 +412,8 @@ export async function createDatabaseBackup(options: {
 
 export const REQUIRED_FORCE_RLS_TABLES = [
   "workspace_settings",
+  "workspace_invitations",
+  "workspace_platform_policies",
   "projects",
   "audit_events",
   "provider_credentials",
@@ -455,7 +457,7 @@ export async function verifyRestoredDatabaseState(
     expectedMinMigrations?: number;
   } = {}
 ): Promise<RestoredDbVerificationReport> {
-  const minMigrations = options.expectedMinMigrations ?? 8;
+  const minMigrations = options.expectedMinMigrations ?? 10;
 
   const roleRes = await adminPool.query<{
     rolsuper: boolean;

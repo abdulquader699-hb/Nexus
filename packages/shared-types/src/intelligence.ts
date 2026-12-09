@@ -220,6 +220,14 @@ export const MessageStatusSchema = z.enum([
 ]);
 export type MessageStatus = z.infer<typeof MessageStatusSchema>;
 
+export const ConversationParametersSchema = z.object({
+  temperature: z.number().min(0).max(2).optional(),
+  maxOutputTokens: z.number().int().min(1).max(131072).optional(),
+  reasoningEffort: z.enum(["low", "medium", "high"]).optional(),
+  platformCatalogModelId: z.string().uuid().optional(),
+});
+export type ConversationParameters = z.infer<typeof ConversationParametersSchema>;
+
 export const StreamMessageRequestSchema = z.object({
   clientRequestId: z.string().uuid(),
   mode: z.enum(["send", "edit", "regenerate"]).default("send"),
@@ -227,15 +235,10 @@ export const StreamMessageRequestSchema = z.object({
   content: z.string().trim().min(1).max(100_000).optional(),
   attachmentIds: z.array(z.string().uuid()).max(4).optional(),
   selectedModelId: z.string().uuid().optional(),
+  platformCatalogModelId: z.string().uuid().optional(),
   routerMode: RouterModeSchema.optional(),
   taskCategory: TaskCategorySchema.optional(),
-  parameters: z
-    .object({
-      temperature: z.number().min(0).max(2).optional(),
-      maxOutputTokens: z.number().int().min(1).max(131072).optional(),
-      reasoningEffort: z.enum(["low", "medium", "high"]).optional(),
-    })
-    .optional(),
+  parameters: ConversationParametersSchema.optional(),
 });
 
 export const ConversationDtoSchema = z.object({
@@ -252,8 +255,55 @@ export const ConversationDtoSchema = z.object({
   systemInstruction: z.string().nullable(),
   selectedModelId: z.string().uuid().nullable(),
   routerMode: RouterModeSchema,
+  defaultParameters: ConversationParametersSchema.nullable().optional(),
   activeLeafMessageId: z.string().uuid().nullable(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 export type ConversationDto = z.infer<typeof ConversationDtoSchema>;
+
+export const WorkspacePlatformPolicyDtoSchema = z.object({
+  workspaceId: z.string().uuid(),
+  allowPlatformCredentials: z.boolean(),
+  workspaceOptOut: z.boolean(),
+  isSuspended: z.boolean(),
+  suspensionReason: z.string().nullable(),
+  suspendedAt: z.string().nullable(),
+  allowedProviderKeys: z.array(ProviderKeySchema).nullable(),
+  allowedExternalModelIds: z.array(z.string()).nullable(),
+  dailyRequestLimit: z.number().int(),
+  monthlyRequestLimit: z.number().int(),
+  monthlyTokenLimit: z.number().int().nullable(),
+  monthlySpendCapUsd: z.number().nullable(),
+  perUserDailyRequestLimit: z.number().int(),
+  grantedByUserId: z.string().nullable(),
+  grantedAt: z.string().nullable(),
+  updatedAt: z.string(),
+  usageSummary: z
+    .object({
+      dailyRequestsUsed: z.number().int(),
+      monthlyRequestsUsed: z.number().int(),
+      monthlyTokensUsed: z.number().int(),
+      monthlySpendUsd: z.number(),
+      userDailyRequestsUsed: z.number().int(),
+    })
+    .optional(),
+});
+export type WorkspacePlatformPolicyDto = z.infer<typeof WorkspacePlatformPolicyDtoSchema>;
+
+export const AdminUpdateWorkspacePlatformPolicySchema = z.object({
+  allowPlatformCredentials: z.boolean(),
+  isSuspended: z.boolean().optional(),
+  suspensionReason: z.string().max(500).nullable().optional(),
+  allowedProviderKeys: z.array(ProviderKeySchema).nullable().optional(),
+  allowedExternalModelIds: z.array(z.string().min(1).max(200)).nullable().optional(),
+  dailyRequestLimit: z.number().int().min(1).max(100000).optional(),
+  monthlyRequestLimit: z.number().int().min(1).max(5000000).optional(),
+  monthlyTokenLimit: z.number().int().min(1).max(1000000000).nullable().optional(),
+  monthlySpendCapUsd: z.number().min(0).max(100000).nullable().optional(),
+  perUserDailyRequestLimit: z.number().int().min(1).max(50000).optional(),
+});
+
+export const WorkspacePlatformOptOutSchema = z.object({
+  workspaceOptOut: z.boolean(),
+});

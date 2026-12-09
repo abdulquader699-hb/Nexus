@@ -5,6 +5,7 @@ import type { NexusDatabase } from "./client.js";
 import {
   auditEvents,
   workspaceMembers,
+  workspacePlatformPolicies,
   workspaces,
   workspaceSettings,
 } from "./schema.js";
@@ -150,6 +151,11 @@ export async function createWorkspaceWithDefaults(
     );
 
     await tx.insert(workspaceSettings).values({
+      workspaceId: created.id,
+    });
+
+    // D-024: Every workspace defaults strictly to allow_platform_credentials = false
+    await tx.insert(workspacePlatformPolicies).values({
       workspaceId: created.id,
     });
 

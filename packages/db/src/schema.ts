@@ -1,7 +1,10 @@
 import {
+  bigint,
   boolean,
   index,
+  integer,
   jsonb,
+  numeric,
   pgTable,
   text,
   timestamp,
@@ -113,6 +116,7 @@ export const workspaceMembers = pgTable(
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
     role: text("role").$type<"owner" | "admin" | "member" | "viewer">().notNull().default("member"),
+    canUsePlatformCredentials: boolean("can_use_platform_credentials").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -208,3 +212,49 @@ export const securityAuditEvents = pgTable(
   },
   (table) => [index("security_audit_events_created_idx").on(table.createdAt)]
 );
+
+export const workspaceInvitations = pgTable(
+  "workspace_invitations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    role: text("role").$type<"admin" | "member" | "viewer">().notNull().default("member"),
+    tokenHash: text("token_hash").notNull(),
+    invitedByUserId: text("invited_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    acceptedAt: timestamp("accepted_at", { withTimezone: true }),
+    acceptedByUserId: text("accepted_by_user_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("workspace_invitations_token_hash_uq").on(table.tokenHash),
+    index("workspace_invitations_ws_email_idx").on(table.workspaceId, table.email),
+  ]
+);
+
+export const workspacePlatformPolicies = pgTable("workspace_platform_policies", {
+  workspaceId: uuid("workspace_id")
+    .primaryKey()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  allowPlatformCredentials: boolean("allow_platform_credentials").notNull().default(false),
+  workspaceOptOut: boolean("workspace_opt_out").notNull().default(false),
+  isSuspended: boolean("is_suspended").notNull().default(false),
+  suspensionReason: text("suspension_reason"),
+  suspendedAt: timestamp("suspended_at", { withTimezone: true }),
+  allowedProviderKeys: text("allowed_provider_keys").array(),
+  allowedExternalModelIds: text("allowed_external_model_ids").array(),
+  dailyRequestLimit: integer("daily_request_limit").notNull().default(50),
+  monthlyRequestLimit: integer("monthly_request_limit").notNull().default(1000),
+  monthlyTokenLimit: bigint("monthly_token_limit", { mode: "number" }),
+  monthlySpendCapUsd: numeric("monthly_spend_cap_usd", { precision: 12, scale: 6 }),
+  perUserDailyRequestLimit: integer("per_user_daily_request_limit").notNull().default(25),
+  grantedByUserId: text("granted_by_user_id").references(() => user.id, { onDelete: "set null" }),
+  grantedAt: timestamp("granted_at", { withTimezone: true }),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});

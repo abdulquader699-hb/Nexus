@@ -412,9 +412,9 @@ describe.skipIf(!dbUrl)("NEXUS Phase 2.5 P1 — Real PG 17 Backup, Staging Resto
         blobsEnqueued: 0,
       });
       expect(summary.verification.nexusAppRoleValid).toBe(true);
-      expect(summary.verification.forceRlsTablesVerified).toBe(16);
+      expect(summary.verification.forceRlsTablesVerified).toBe(18);
       expect(summary.verification.readOnlyCatalogVerified).toBe(true);
-      expect(summary.verification.migrationsCount).toBeGreaterThanOrEqual(9);
+      expect(summary.verification.migrationsCount).toBeGreaterThanOrEqual(10);
       expect(summary.verification.resurrectedUsersCount).toBe(0);
       expect(summary.verification.resurrectedWorkspacesCount).toBe(0);
       await expect(fs.stat(path.join(attDir, antiAttKey))).rejects.toThrow();

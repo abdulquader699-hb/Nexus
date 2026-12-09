@@ -30,6 +30,7 @@ import {
 import {
   cancelWorkspaceDeletion,
   deleteUserAccount,
+  removeWorkspaceMember,
   requestWorkspaceDeletion,
   transferWorkspaceOwnership,
 } from "./lifecycle.js";
@@ -42,7 +43,9 @@ import {
   securityAuditEvents,
   user,
   verification,
+  workspaceInvitations,
   workspaceMembers,
+  workspacePlatformPolicies,
   workspaces,
 } from "./schema.js";
 import { seedGlobalModelCatalog } from "./seed-models.js";
@@ -1349,4 +1352,152 @@ describe.skipIf(!dbUrl)("Phase 2 Stage 1 PostgreSQL 17 Schema, FKs, RLS, Rotatio
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
   }, 20_000);
+
+  it("P2-0009: enforces disabled platform credential default, trigger guard against workspace admins, invite FORCE RLS, and member removal personal cleanup under nexus_app", async () => {
+    const ownerId = `u-p2own-${randomUUID().slice(0, 8)}`;
+    const memberId = `u-p2mem-${randomUUID().slice(0, 8)}`;
+    const strangerEmail = `stranger-${randomUUID().slice(0, 8)}@example.com`;
+    const memberEmail = `${memberId}@example.com`;
+
+    await adminDb.insert(user).values([
+      { id: ownerId, name: "P2 Owner", email: `${ownerId}@example.com`, emailVerified: true },
+      { id: memberId, name: "P2 Member", email: memberEmail, emailVerified: true },
+    ]);
+
+    const ws = await createWorkspaceWithDefaults(appDb, {
+      name: `P2 0009 WS ${ownerId}`,
+      ownerUserId: ownerId,
+    });
+
+    // 1. workspace_platform_policies defaults strictly to allow_platform_credentials = false
+    const pol = await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: ownerId, minimumRole: "owner" },
+      async ({ tx }) => {
+        const [row] = await tx
+          .select()
+          .from(workspacePlatformPolicies)
+          .where(eq(workspacePlatformPolicies.workspaceId, ws.id));
+        return row;
+      }
+    );
+    expect(pol?.allowPlatformCredentials).toBe(false);
+    expect(pol?.workspaceOptOut).toBe(false);
+
+    // 2. Database trigger rejects workspace owner setting allowPlatformCredentials = true under nexus_app (42501)
+    let caughtTriggerErr: unknown;
+    try {
+      await withWorkspaceScope(
+        appDb,
+        { workspaceId: ws.id, userId: ownerId, minimumRole: "owner" },
+        async ({ tx }) => {
+          await tx
+            .update(workspacePlatformPolicies)
+            .set({ allowPlatformCredentials: true })
+            .where(eq(workspacePlatformPolicies.workspaceId, ws.id));
+        }
+      );
+    } catch (err) {
+      caughtTriggerErr = err;
+    }
+    expect(caughtTriggerErr).toBeDefined();
+    const errObj = caughtTriggerErr as { code?: string; cause?: { code?: string } };
+    expect(errObj.cause?.code ?? errObj.code).toBe("42501");
+
+    // Workspace owner MAY toggle workspaceOptOut cleanly
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: ownerId, minimumRole: "owner" },
+      async ({ tx }) => {
+        await tx
+          .update(workspacePlatformPolicies)
+          .set({ workspaceOptOut: true })
+          .where(eq(workspacePlatformPolicies.workspaceId, ws.id));
+      }
+    );
+
+    // 3. Invitation FORCE RLS isolates by workspace OR exact matching email + token_hash
+    const tokenHash = randomBytes(32).toString("hex");
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: ownerId, minimumRole: "admin" },
+      async ({ tx }) => {
+        await tx.insert(workspaceInvitations).values({
+          workspaceId: ws.id,
+          email: memberEmail,
+          role: "member",
+          tokenHash,
+          invitedByUserId: ownerId,
+          expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
+        });
+      }
+    );
+
+    const wrongLookup = await appDb.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT set_config('app.current_user_email', ${strangerEmail}, true), set_config('app.current_invite_token_hash', ${tokenHash}, true)`
+      );
+      return tx.select().from(workspaceInvitations);
+    });
+    expect(wrongLookup).toHaveLength(0);
+
+    const exactLookup = await appDb.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT set_config('app.current_user_email', ${memberEmail}, true), set_config('app.current_invite_token_hash', ${tokenHash}, true)`
+      );
+      return tx.select().from(workspaceInvitations);
+    });
+    expect(exactLookup).toHaveLength(1);
+
+    // 4. removeWorkspaceMember removes member personal creds/private threads cleanly while preserving shared project
+    await adminDb.insert(workspaceMembers).values({
+      workspaceId: ws.id,
+      userId: memberId,
+      role: "member",
+    });
+
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: memberId, minimumRole: "member" },
+      async ({ tx }) => {
+        await tx.insert(projects).values({
+          workspaceId: ws.id,
+          name: "Member Contributed Shared Project",
+          slug: `shared-${randomUUID().slice(0, 6)}`,
+          createdByUserId: memberId,
+        });
+        await tx.insert(providerCredentials).values({
+          workspaceId: ws.id,
+          createdByUserId: memberId,
+          providerKey: "test_adapter",
+          nickname: "Member Personal Key",
+          sharingScope: "personal",
+          encryptedSecret: "enc-mem",
+          keyVersion: 1,
+          keyFingerprint: "fp-mem",
+        });
+        await tx.insert(conversations).values({
+          workspaceId: ws.id,
+          createdByUserId: memberId,
+          title: "Member Private Thread",
+        });
+      }
+    );
+
+    const rmRes = await removeWorkspaceMember(appDb, {
+      workspaceId: ws.id,
+      actorUserId: ownerId,
+      targetUserId: memberId,
+    });
+    expect(rmRes.removed).toBe(true);
+    expect(rmRes.personalCredentialsRemoved).toBe(1);
+    expect(rmRes.privateConversationsRemoved).toBe(1);
+
+    const survivingProj = await adminDb.select().from(projects).where(eq(projects.workspaceId, ws.id));
+    expect(survivingProj).toHaveLength(1);
+    expect(await adminDb.select().from(conversations).where(eq(conversations.workspaceId, ws.id))).toHaveLength(0);
+    expect(
+      await adminDb.select().from(providerCredentials).where(eq(providerCredentials.workspaceId, ws.id))
+    ).toHaveLength(0);
+  });
 });

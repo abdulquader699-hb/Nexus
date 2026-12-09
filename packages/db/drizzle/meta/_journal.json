@@ -64,6 +64,13 @@
       "when": 1796811600000,
       "tag": "0008_p1_workspace_lifecycle",
       "breakpoints": false
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796846000000,
+      "tag": "0009_p2_invites_and_platform_policies",
+      "breakpoints": false
     }
   ]
 }

@@ -166,6 +166,229 @@ export async function transferWorkspaceOwnership(
   });
 }
 
+export async function removeWorkspaceMember(
+  db: NexusDatabase,
+  params: {
+    workspaceId: string;
+    actorUserId: string;
+    targetUserId: string;
+    now?: Date;
+  }
+): Promise<{
+  removed: boolean;
+  blobsEnqueued: number;
+  personalCredentialsRemoved: number;
+  privateConversationsRemoved: number;
+}> {
+  const now = params.now ?? new Date();
+  if (params.actorUserId === params.targetUserId) {
+    throw new LifecycleError(
+      "Use DELETE /api/v1/me to delete your own account rather than removing yourself as a member.",
+      409,
+      "CANNOT_REMOVE_SELF"
+    );
+  }
+
+  return db.transaction(async (tx) => {
+    const [ws] = await tx
+      .select({ lifecycleState: workspaces.lifecycleState })
+      .from(workspaces)
+      .where(eq(workspaces.id, params.workspaceId))
+      .limit(1);
+
+    if (!ws || ws.lifecycleState === "deleted" || ws.lifecycleState === "purging") {
+      throw new LifecycleError("Workspace not found.", 404, "WORKSPACE_NOT_FOUND");
+    }
+    if (ws.lifecycleState !== "active") {
+      throw new LifecycleError(
+        "Workspace is frozen pending deletion; cancel deletion before modifying members.",
+        409,
+        "WORKSPACE_DELETION_FROZEN"
+      );
+    }
+
+    const [actor] = await tx
+      .select({ role: workspaceMembers.role })
+      .from(workspaceMembers)
+      .where(
+        and(
+          eq(workspaceMembers.workspaceId, params.workspaceId),
+          eq(workspaceMembers.userId, params.actorUserId)
+        )
+      )
+      .limit(1);
+
+    if (!actor || (actor.role !== "owner" && actor.role !== "admin")) {
+      throw new LifecycleError(
+        "Only workspace owners or admins may remove members.",
+        403,
+        "INSUFFICIENT_ROLE"
+      );
+    }
+
+    const [target] = await tx
+      .select({ id: workspaceMembers.id, role: workspaceMembers.role })
+      .from(workspaceMembers)
+      .where(
+        and(
+          eq(workspaceMembers.workspaceId, params.workspaceId),
+          eq(workspaceMembers.userId, params.targetUserId)
+        )
+      )
+      .limit(1);
+
+    if (!target) {
+      throw new LifecycleError("Workspace member not found.", 404, "MEMBER_NOT_FOUND");
+    }
+    if (target.role === "owner") {
+      throw new LifecycleError(
+        "Workspace owners cannot be removed; transfer ownership first.",
+        409,
+        "OWNER_REMOVAL_FORBIDDEN"
+      );
+    }
+    if (target.role === "admin" && actor.role !== "owner") {
+      throw new LifecycleError(
+        "Only a workspace owner may remove an administrator.",
+        403,
+        "INSUFFICIENT_ROLE"
+      );
+    }
+
+    // Scope RLS to targetUserId inside this workspace to clean personal artifacts only
+    await tx.execute(
+      sql`SELECT set_config('app.current_workspace_id', ${params.workspaceId}, true), set_config('app.current_user_id', ${params.targetUserId}, true)`
+    );
+
+    const ownedConvs = await tx
+      .select({ id: conversations.id })
+      .from(conversations)
+      .where(
+        and(
+          eq(conversations.workspaceId, params.workspaceId),
+          eq(conversations.createdByUserId, params.targetUserId)
+        )
+      );
+
+    const seenAtt = new Set<string>();
+    let blobsEnqueued = 0;
+
+    if (ownedConvs.length > 0) {
+      const convAtts = await tx
+        .select({ id: messageAttachments.id, storageKey: messageAttachments.storageKey })
+        .from(messageAttachments)
+        .where(
+          and(
+            eq(messageAttachments.workspaceId, params.workspaceId),
+            inArray(
+              messageAttachments.conversationId,
+              ownedConvs.map((c) => c.id)
+            )
+          )
+        );
+      for (const att of convAtts) {
+        if (seenAtt.has(att.id)) continue;
+        seenAtt.add(att.id);
+        await tx.insert(attachmentPurgeQueue).values({
+          workspaceId: params.workspaceId,
+          attachmentId: att.id,
+          storageKey: att.storageKey,
+          reason: "user_deletion",
+          attempts: 0,
+          nextAttemptAt: now,
+        });
+        blobsEnqueued += 1;
+      }
+    }
+
+    const uploadedAtts = await tx
+      .select({ id: messageAttachments.id, storageKey: messageAttachments.storageKey })
+      .from(messageAttachments)
+      .where(
+        and(
+          eq(messageAttachments.workspaceId, params.workspaceId),
+          eq(messageAttachments.uploadedByUserId, params.targetUserId)
+        )
+      );
+    for (const att of uploadedAtts) {
+      if (seenAtt.has(att.id)) continue;
+      seenAtt.add(att.id);
+      await tx.insert(attachmentPurgeQueue).values({
+        workspaceId: params.workspaceId,
+        attachmentId: att.id,
+        storageKey: att.storageKey,
+        reason: "user_deletion",
+        attempts: 0,
+        nextAttemptAt: now,
+      });
+      blobsEnqueued += 1;
+    }
+
+    const deletedConvs = await tx
+      .delete(conversations)
+      .where(
+        and(
+          eq(conversations.workspaceId, params.workspaceId),
+          eq(conversations.createdByUserId, params.targetUserId)
+        )
+      )
+      .returning({ id: conversations.id });
+
+    const deletedPersonalCreds = await tx
+      .delete(providerCredentials)
+      .where(
+        and(
+          eq(providerCredentials.workspaceId, params.workspaceId),
+          eq(providerCredentials.sharingScope, "personal"),
+          eq(providerCredentials.createdByUserId, params.targetUserId)
+        )
+      )
+      .returning({ id: providerCredentials.id });
+
+    // Remove membership row and log audit under actorUserId scope
+    await tx.delete(workspaceMembers).where(eq(workspaceMembers.id, target.id));
+
+    await tx.execute(
+      sql`SELECT set_config('app.current_workspace_id', ${params.workspaceId}, true), set_config('app.current_user_id', ${params.actorUserId}, true)`
+    );
+
+    await tx.insert(auditEvents).values({
+      workspaceId: params.workspaceId,
+      userId: params.actorUserId,
+      action: "member.removed",
+      resourceType: "workspace_member",
+      resourceId: params.targetUserId,
+      metadata: {
+        previousRole: target.role,
+        personalCredentialsRemoved: deletedPersonalCreds.length,
+        privateConversationsRemoved: deletedConvs.length,
+        blobsEnqueued,
+      },
+    });
+
+    await tx.insert(securityAuditEvents).values({
+      workspaceId: params.workspaceId,
+      actorUserId: params.actorUserId,
+      actorUserIdHash: hashDeletedEntityId("user", params.actorUserId),
+      action: "member.removed",
+      resourceType: "workspace_member",
+      resourceId: hashDeletedEntityId("user", params.targetUserId),
+      metadata: {
+        previousRole: target.role,
+        personalCredentialsRemoved: deletedPersonalCreds.length,
+        privateConversationsRemoved: deletedConvs.length,
+      },
+    });
+
+    return {
+      removed: true,
+      blobsEnqueued,
+      personalCredentialsRemoved: deletedPersonalCreds.length,
+      privateConversationsRemoved: deletedConvs.length,
+    };
+  });
+}
+
 export async function requestWorkspaceDeletion(
   db: NexusDatabase,
   params: {

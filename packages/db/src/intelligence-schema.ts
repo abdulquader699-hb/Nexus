@@ -236,6 +236,7 @@ export const conversations = pgTable(
     systemInstruction: text("system_instruction"),
     selectedModelId: uuid("selected_model_id"),
     routerMode: text("router_mode").notNull().default("auto"),
+    defaultParameters: jsonb("default_parameters").$type<Record<string, unknown>>(),
     activeLeafMessageId: uuid("active_leaf_message_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -408,6 +409,10 @@ export const usageEvents = pgTable(
     workspaceModelId: uuid("workspace_model_id"),
     providerKey: text("provider_key").notNull(),
     externalModelId: text("external_model_id").notNull(),
+    credentialOwnership: text("credential_ownership")
+      .$type<"workspace" | "personal" | "platform">()
+      .notNull()
+      .default("workspace"),
     status: text("status").notNull(),
     httpStatus: integer("http_status"),
     latencyMs: integer("latency_ms").notNull(),
@@ -420,5 +425,10 @@ export const usageEvents = pgTable(
   (table) => [
     index("usage_events_ws_created_idx").on(table.workspaceId, table.createdAt),
     index("usage_events_ws_user_created_idx").on(table.workspaceId, table.userId, table.createdAt),
+    index("usage_events_ws_own_created_idx").on(
+      table.workspaceId,
+      table.credentialOwnership,
+      table.createdAt
+    ),
   ]
 );

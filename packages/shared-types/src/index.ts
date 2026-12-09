@@ -147,3 +147,50 @@ export const NEXUS_NAV_ITEMS: readonly NavItemDefinition[] = [
   { id: "help", label: "Help & Docs", href: "/app/help", group: "bottom", availableInPhase: 1, implemented: true },
   { id: "companion", label: "Companion", href: "/app/companion", group: "bottom", availableInPhase: 3, implemented: false },
 ];
+
+export const WorkspaceMemberSummarySchema = z.object({
+  id: z.string().uuid(),
+  workspaceId: z.string().uuid(),
+  userId: z.string(),
+  name: z.string(),
+  email: z.string().email(),
+  role: WorkspaceRoleSchema,
+  canUsePlatformCredentials: z.boolean(),
+  createdAt: z.string(),
+});
+export type WorkspaceMemberSummaryDto = z.infer<typeof WorkspaceMemberSummarySchema>;
+
+export const WorkspaceInvitationRoleSchema = z.enum(["admin", "member", "viewer"]);
+export type WorkspaceInvitationRole = z.infer<typeof WorkspaceInvitationRoleSchema>;
+
+export const CreateWorkspaceInvitationSchema = z.object({
+  email: z.string().trim().email().max(320),
+  role: WorkspaceInvitationRoleSchema.default("member"),
+});
+
+export const WorkspaceInvitationSummarySchema = z.object({
+  id: z.string().uuid(),
+  workspaceId: z.string().uuid(),
+  email: z.string(),
+  role: WorkspaceInvitationRoleSchema,
+  invitedByUserId: z.string().nullable(),
+  expiresAt: z.string(),
+  acceptedAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type WorkspaceInvitationSummaryDto = z.infer<typeof WorkspaceInvitationSummarySchema>;
+
+export const AcceptWorkspaceInvitationSchema = z.object({
+  token: z.string().trim().min(16).max(512),
+});
+
+export const UpdateWorkspaceMemberSchema = z
+  .object({
+    role: WorkspaceInvitationRoleSchema.optional(),
+    canUsePlatformCredentials: z.boolean().optional(),
+  })
+  .refine(
+    (d) => d.role !== undefined || d.canUsePlatformCredentials !== undefined,
+    "At least one field (role or canUsePlatformCredentials) must be provided."
+  );
