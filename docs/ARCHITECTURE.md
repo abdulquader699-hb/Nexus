@@ -152,7 +152,7 @@ Resource constraints:
 
 ## 9. Post-Phase-2 Architecture Review, Phase 2.5 Hardening & Expansion Blueprint
 
-Following verification of `fa69cc8`, an end-to-end codebase inspection identified concrete Phase 1–2 security, correctness, and operational lifecycle defects alongside the expanded multi-user platform blueprint. Phase 2.5 Priority 0 (`03c41ad`..`a761fd1`, migrations `0004`–`0006`) and Phase 2.5 Priority 1 + P0-05 Refinement (`3b4d8e7`..`8c3370d`, migrations `0007`–`0008`, `FileDeletionLedger`, `pnpm db:backup`/`restore`, and API edge security) are now implemented and verified, while Priority 2 remains pending authorization:
+Following verification of `fa69cc8`, an end-to-end codebase inspection identified concrete Phase 1–2 security, correctness, and operational lifecycle defects alongside the expanded multi-user platform blueprint. Phase 2.5 Priority 0 (`03c41ad`..`a761fd1`, migrations `0004`–`0006`), Priority 1 + P0-05 Refinement (`3b4d8e7`..`74c3984`, migrations `0007`–`0008`, `FileDeletionLedger`, `pnpm db:backup`/`restore`, and API edge security), and Priority 2 (`ac8f4a6`..`95ba348`, migration `0009` membership invitations, member removal cleanup, conversation Markdown/JSON export, `D-024` platform credential governance & auto-suspension, OpenRouter pricing normalization, fallback chain selector & UI polish) are now implemented and verified cleanly before Phase 3 authorization:
 
 - **Expanded Master Specification:** [NEXUS_EXPANDED_MASTER_SPEC.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/NEXUS_EXPANDED_MASTER_SPEC.md)
 - **Native Agent Platform (`@nexus/agent-core`):** [NATIVE_AGENT_ARCHITECTURE.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/NATIVE_AGENT_ARCHITECTURE.md)

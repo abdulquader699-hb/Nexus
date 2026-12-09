@@ -9,7 +9,7 @@ import { ApiClientError, nexusApi, type AuditEventDto, type HealthResponse } fro
 interface WorkspaceContextValue {
   loading: boolean;
   error: string | null;
-  user: { id: string; name: string; email: string } | null;
+  user: { id: string; name: string; email: string; isPlatformAdmin?: boolean } | null;
   workspaces: WorkspaceDto[];
   activeWorkspace: WorkspaceDto | null;
   projects: ProjectDto[];

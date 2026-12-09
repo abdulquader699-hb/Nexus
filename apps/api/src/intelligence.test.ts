@@ -1183,29 +1183,31 @@ describe("Priority 2 API: Membership, Conversation Export, and D-024 Platform Po
       };
     };
     wrapCsrfInject(bootstrapApp);
-    let platAdminId = "";
     const platEmail = `p2_platadmin_${randomUUID().slice(0, 8)}@example.test`;
     const platPassword = "P2!PlatAdminPassword9";
-    try {
-      const su = await bootstrapApp.inject({
-        method: "POST",
-        url: "/api/v1/auth/sign-up/email",
-        payload: { name: "P2 PlatAdmin", email: platEmail, password: platPassword },
-      });
-      expect(su.statusCode).toBe(200);
-      const cookie = formatCookieHeader(su.headers["set-cookie"]);
-      const me = await bootstrapApp.inject({
-        method: "GET",
-        url: "/api/v1/me",
-        headers: { cookie },
-      });
-      platAdminId = me.json().user.id as string;
-      await adminPool.query(`UPDATE "user" SET platform_role = 'platform_admin' WHERE id = $1`, [
-        platAdminId,
-      ]);
-    } finally {
-      await bootstrapApp.close();
-    }
+    const platAdminId = await (async () => {
+      try {
+        const su = await bootstrapApp.inject({
+          method: "POST",
+          url: "/api/v1/auth/sign-up/email",
+          payload: { name: "P2 PlatAdmin", email: platEmail, password: platPassword },
+        });
+        expect(su.statusCode).toBe(200);
+        const cookie = formatCookieHeader(su.headers["set-cookie"]);
+        const me = await bootstrapApp.inject({
+          method: "GET",
+          url: "/api/v1/me",
+          headers: { cookie },
+        });
+        const userId = me.json().user.id as string;
+        await adminPool.query(`UPDATE "user" SET platform_role = 'platform_admin' WHERE id = $1`, [
+          userId,
+        ]);
+        return userId;
+      } finally {
+        await bootstrapApp.close();
+      }
+    })();
 
     const adapters = createDefaultAdapterRegistry();
     const nvidiaStub: ProviderAdapter = {

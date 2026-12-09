@@ -1,9 +1,10 @@
 # NEXUS Phase 2.5 — Foundation Hardening & Multi-User Remediation Blueprint
 
-> **Status:** **Priority 0 & Priority 1 Complete & Verified** · Priority 2 Pending Authorization (`D-023`–`D-026`, `P25-Q1`–`P25-Q3`)  
-> **Code Baseline Preserved:** `1ffaa0e` / `fa69cc8` / Docs Baseline `e0b254d`  
+> **Status:** **Priority 0, Priority 1 & Priority 2 Complete & Verified** (`D-023`–`D-027`, `P25-Q1`–`P25-Q3`)  
+> **Code Baseline Preserved:** `1ffaa0e` / `fa69cc8` / Docs Baseline `e0b254d` / P1 Final `74c3984`  
 > **P0 Delivery Commits:** `03c41ad`, `98ac45f`, `bac1ab1`, `0410288`, `ace5352`, `dc3dcc9`, `a761fd1`  
-> **P1 + P0-05 Delivery Commits:** `3b4d8e7`, `ed9fee4`, `09c6627`, `85a3525`, `31d981c`, `4bb7f5f`, `edfb25e`, `8c3370d` (plus docs updates)
+> **P1 + P0-05 Delivery Commits:** `3b4d8e7`, `ed9fee4`, `09c6627`, `85a3525`, `31d981c`, `4bb7f5f`, `edfb25e`, `8c3370d`, `74c3984`  
+> **P2 Delivery Commits:** `7ee13df`, `ac8f4a6`, `1d4ef39`, `58b2ddc`, `95ba348` (plus final E2E & docs commit)
 
 ---
 
@@ -138,13 +139,13 @@ flowchart TB
 
 ---
 
-## 6. Priority 2 — Platform Completeness
+## 6. Priority 2 — Platform Completeness (Implemented)
 
-Only begins cleanly after Priority 0 is verified (and P1 schema foundations align):
-1. **Workspace Membership Lifecycle:** `GET /members`, `POST /invitations` (hashed single-use token, TTL, role assignment), `POST /invitations/:token/accept`, `PATCH /members/:userId` (role updates, `owner` transfer guard), `DELETE /members/:userId` (triggering private credential & private thread cleanup inside that workspace).
-2. **Conversation Export:** `GET /workspaces/:wsId/conversations/:convId/export?format=markdown|json` respecting private ownership (`createdByUserId === userId`) and active branch traversal, plus `"Export Markdown"` & `"Export JSON"` UI actions.
-3. **Platform-Managed Credential Execution (`D-024`):** Wire `NEXUS_PLATFORM_*` key resolution inside `ProviderGateway` gated strictly by `workspace_platform_policies.allow_platform_credentials` + budgets + auto-suspension + admin policy UI (platform-admin route/drawer).
-4. **Provider Pricing & Route UI Completeness:** Fix OpenRouter pricing key mapping (`prompt`/`completion` -> verified tariff rates in `model-registry`), add fallback-chain selector UI in `ProvidersAndModelsPanel` (fixing the `fallbackModelIds: []` overwrite bug), add delete confirmation dialogs, persist `sidebarCollapsed` + per-thread parameters cleanly, and clean stale "Phase 2 pending" dashboard/settings copy.
+Implemented in dependency-ordered commits (`ac8f4a6`, `1d4ef39`, `58b2ddc`, `95ba348`):
+1. **Workspace Membership Lifecycle:** `GET /members`, `GET/POST/DELETE /invitations` (SHA-256 hashed single-use token returned once, 7-day TTL, owner-only `admin` invites, `FORCE RLS` email+tokenHash scoping), `POST /api/v1/invitations/accept` (active-workspace check + replay protection), `PATCH /members/:userId` (`owner` immutability guard, `canUsePlatformCredentials` toggle), and `DELETE /members/:userId` (`removeWorkspaceMember` purging member personal credentials & private conversations inside that workspace).
+2. **Conversation Export & Per-Thread Parameters:** `GET /workspaces/:wsId/conversations/:convId/export?format=markdown|json` enforcing `createdByUserId === userId` private isolation, active-branch traversal, and sanitized `Content-Disposition`, plus `conversations.default_parameters` persistence and `"MD"` / `"JSON"` UI exports.
+3. **Platform-Managed Credential Execution (`D-024`):** `workspace_platform_policies` DB trigger (`enforce_workspace_platform_policy_guard` blocking `42501` unless `app.platform_admin_write` or `app.platform_quota_suspend`), fail-closed `assertPlatformAdminAndAudit` (`GET /api/v1/platform/admin/workspaces`, `PUT .../platform-policy`, `POST .../unsuspend`), workspace admin `PATCH .../platform-policy` (`workspaceOptOut` only), server-side gateway quota & allowlist enforcement with advisory-locked auto-suspension (`429 PLATFORM_QUOTA_EXCEEDED`), zero key exposure, and `usage_events.credential_ownership = 'platform'` attribution.
+4. **OpenRouter Pricing & UI Completeness:** `normalizeOpenRouterPricing` (`prompt`/`completion` USD/token → verified per-1M rates or `verifiedFree`, `null` on missing/negative), ordered fallback-chain editor in `ProvidersAndModelsPanel`, delete confirmations on credentials & conversations, persisted `sidebarCollapsed`, and stale Phase 2 copy cleanup across Home, `AppShell`, and Settings.
 
 ---
 
@@ -152,9 +153,9 @@ Only begins cleanly after Priority 0 is verified (and P1 schema foundations alig
 
 | Priority Group | Independent Acceptance Gate |
 | :--- | :--- |
-| **P0 Security & Correctness** | 12/12 new P0 regression tests fail prior to patch and pass after under `nexus_app` + `FORCE RLS`; `git grep`/Playwright confirm zero `viewer` errors, zero DNS pre-auth lookups, zero `undici.Agent` handle leaks, zero `NaN` comparator outcomes. |
-| **P1 Data Lifecycle & Ops** | Live `pnpm db:backup` / `pnpm db:restore` dry-run verified on staging PG 17 (`16` FORCE RLS tables, `9` migrations, anti-resurrection zero resurrected users/workspaces); durable `FileDeletionLedger` + `0007`/`0008` forward+rollback verified; retention sweeper, sole-owner guard, `D-025` deletion, `/documentation` gate, `TRUST_PROXY`, account auth rate limits, and `X-NEXUS-CSRF`/Origin checks passing (`19 files / 82 tests` Vitest, `10/10` Playwright E2E). |
-| **P2 Completeness** | Two-user Playwright/API workflow verifies invitation → member role → private vs shared isolation → `allow_platform_credentials = false` denial → platform-admin opt-in enablement + quota auto-suspension → conversation Markdown/JSON export. |
+| **P0 Security & Correctness** | 12/12 P0 regression tests pass under `nexus_app` + `FORCE RLS`; Playwright confirms zero `viewer` errors, zero DNS pre-auth lookups, zero `undici.Agent` handle leaks, zero `NaN` comparator outcomes. |
+| **P1 Data Lifecycle & Ops** | Live `pnpm db:backup` / `pnpm db:restore` verified on PG 17 (`FORCE RLS`, anti-resurrection zero resurrected users/workspaces); durable `FileDeletionLedger` + `0007`/`0008` forward+rollback verified; retention sweeper, sole-owner guard, `D-025` deletion, `/documentation` gate, `TRUST_PROXY`, account auth rate limits, and `X-NEXUS-CSRF`/Origin checks passing. |
+| **P2 Completeness** | PG 17 API/DB/Gateway suites (`89/89` Vitest) and two-user Playwright E2E (`priority2.spec.ts` desktop + mobile) verify invitation -> email-match RLS -> role update -> member personal purge -> conversation Markdown/JSON export -> `allow_platform_credentials = false` default -> platform-admin enablement + quota auto-suspension + `workspaceOptOut` with zero secret leakage. |
 
 ---
 

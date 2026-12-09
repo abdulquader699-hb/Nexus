@@ -65,22 +65,26 @@ export default function SettingsPage() {
       // Keep UI functional even if a secondary card fetch fails
     }
 
-    try {
-      const adminStatus = await nexusApi.platformAdminStatus();
-      if (adminStatus.authorized) {
-        setIsPlatformAdmin(true);
-        const wsList = await intelligenceApi.adminListWorkspaces();
-        setAdminWorkspaces(wsList.items);
-        const drafts: Record<string, string> = {};
-        for (const item of wsList.items) {
-          drafts[item.workspaceId] = String(item.policy.dailyRequestLimit);
+    if (user?.isPlatformAdmin) {
+      try {
+        const adminStatus = await nexusApi.platformAdminStatus();
+        if (adminStatus.authorized) {
+          setIsPlatformAdmin(true);
+          const wsList = await intelligenceApi.adminListWorkspaces();
+          setAdminWorkspaces(wsList.items);
+          const drafts: Record<string, string> = {};
+          for (const item of wsList.items) {
+            drafts[item.workspaceId] = String(item.policy.dailyRequestLimit);
+          }
+          setAdminDailyLimitDraft(drafts);
         }
-        setAdminDailyLimitDraft(drafts);
+      } catch {
+        setIsPlatformAdmin(false);
       }
-    } catch {
+    } else {
       setIsPlatformAdmin(false);
     }
-  }, [activeWorkspace]);
+  }, [activeWorkspace, user?.isPlatformAdmin]);
 
   React.useEffect(() => {
     void loadGovernance();

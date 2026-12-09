@@ -22,6 +22,7 @@ import {
   runIntelligenceGarbageCollection,
   StreamConcurrencyLimitError,
   TenantAuthorizationError,
+  user,
   withWorkspaceScope,
   workspaceMembers,
   workspaces,
@@ -70,7 +71,11 @@ import { registerCredentialRoutes } from "./intelligence/credentials-routes.js";
 import { registerModelsAndRoutingRoutes } from "./intelligence/models-routes.js";
 import { registerLifecycleRoutes } from "./lifecycle-routes.js";
 import { registerMembershipRoutes } from "./membership-routes.js";
-import { assertPlatformAdminAndAudit, parsePlatformAdminAllowlist } from "./platform-admin.js";
+import {
+  assertPlatformAdminAndAudit,
+  isPlatformAdminAuthorized,
+  parsePlatformAdminAllowlist,
+} from "./platform-admin.js";
 import { registerPlatformPolicyRoutes } from "./platform-policy-routes.js";
 
 export interface BuildAppOptions {
@@ -689,6 +694,7 @@ export async function buildApp({
               id: z.string(),
               name: z.string(),
               email: z.string(),
+              isPlatformAdmin: z.boolean().optional(),
             }),
             workspaces: z.array(WorkspaceSchema),
           }),
@@ -719,11 +725,23 @@ export async function buildApp({
         (r) => r.lifecycleState !== "purging" && r.lifecycleState !== "deleted"
       );
 
+      const [uRow] = await db
+        .select({ platformRole: user.platformRole })
+        .from(user)
+        .where(eq(user.id, sess.user.id))
+        .limit(1);
+      const isPlatformAdmin = isPlatformAdminAuthorized({
+        userId: sess.user.id,
+        dbPlatformRole: uRow?.platformRole,
+        allowlist: platformAdminAllowlist,
+      });
+
       return {
         user: {
           id: sess.user.id,
           name: sess.user.name,
           email: sess.user.email,
+          isPlatformAdmin,
         },
         workspaces: visibleWorkspaces.map((r) => ({
           id: r.id,

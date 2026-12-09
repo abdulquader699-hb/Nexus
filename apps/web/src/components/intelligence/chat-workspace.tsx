@@ -687,9 +687,7 @@ export function ChatWorkspace({
                 className="h-8 px-2 text-xs"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="hidden sm:inline">
-                  {exportingFormat === "markdown" ? "Exporting..." : "Export MD"}
-                </span>
+                <span>{exportingFormat === "markdown" ? "..." : "MD"}</span>
               </Button>
               <Button
                 type="button"
@@ -700,9 +698,7 @@ export function ChatWorkspace({
                 aria-label="Export conversation as JSON"
                 className="h-8 px-2 text-xs"
               >
-                <span className="hidden sm:inline">
-                  {exportingFormat === "json" ? "..." : "JSON"}
-                </span>
+                <span>{exportingFormat === "json" ? "..." : "JSON"}</span>
               </Button>
             </>
           ) : null}

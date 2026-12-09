@@ -2,7 +2,6 @@ import { and, eq, sql } from "drizzle-orm";
 import {
   auditEvents,
   securityAuditEvents,
-  usageEvents,
   withWorkspaceScope,
   workspaceMembers,
   workspacePlatformPolicies,

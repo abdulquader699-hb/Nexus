@@ -63,6 +63,7 @@ export interface MeResponse {
     id: string;
     name: string;
     email: string;
+    isPlatformAdmin?: boolean;
   };
   workspaces: WorkspaceDto[];
 }
