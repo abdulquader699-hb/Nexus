@@ -3,10 +3,12 @@ import { safeExternalFetch } from "@nexus/security";
 import type { CapabilityEvidenceDto, CapabilityName, ProviderKey } from "@nexus/shared-types";
 import {
   classifyHttpError,
+  DEFAULT_MAX_ERROR_BODY_BYTES,
   extractRateLimitSnapshot,
   normalizeFetchFailure,
   parseSseDataEvents,
   performSafeExternalJson,
+  readBoundedResponseText,
 } from "./http.js";
 import {
   ProviderAdapterError,
@@ -320,65 +322,75 @@ export class OpenAiCompatibleAdapter implements ProviderAdapter {
         auth
       );
       if (!response.ok) {
-        const text = await response.text().catch(() => "");
+        const text = await readBoundedResponseText(
+          this.providerKey,
+          response,
+          DEFAULT_MAX_ERROR_BODY_BYTES,
+          req.abortSignal
+        ).catch(() => "");
         throw classifyHttpError(this.providerKey, response.status, response.headers, text);
       }
     } catch (err) {
+      await response?.body?.cancel().catch(() => undefined);
       throw normalizeFetchFailure(this.providerKey, err, req.abortSignal);
     }
 
     let lastFinishReason: string | null = null;
     const rateLimitSnapshot = extractRateLimitSnapshot(response.headers);
 
-    for await (const rawData of parseSseDataEvents(
-      this.providerKey,
-      response.body as unknown as ReadableStream<Uint8Array> | null,
-      req.abortSignal
-    )) {
-      let json: unknown;
-      try {
-        json = JSON.parse(rawData);
-      } catch (err) {
-        throw new ProviderAdapterError({
-          providerKey: this.providerKey,
-          errorClass: "invalid_response",
-          message: `${this.providerKey} emitted malformed SSE JSON frame.`,
-          retryablePreFirstToken: false,
-          cause: err,
-        });
-      }
+    try {
+      for await (const rawData of parseSseDataEvents(
+        this.providerKey,
+        response.body as unknown as ReadableStream<Uint8Array> | null,
+        req.abortSignal
+      )) {
+        let json: unknown;
+        try {
+          json = JSON.parse(rawData);
+        } catch (err) {
+          throw new ProviderAdapterError({
+            providerKey: this.providerKey,
+            errorClass: "invalid_response",
+            message: `${this.providerKey} emitted malformed SSE JSON frame.`,
+            retryablePreFirstToken: false,
+            cause: err,
+          });
+        }
 
-      const chunk = OpenAiStreamChunkSchema.safeParse(json);
-      if (!chunk.success) continue;
+        const chunk = OpenAiStreamChunkSchema.safeParse(json);
+        if (!chunk.success) continue;
 
-      const choice = chunk.data.choices?.[0];
-      if (choice?.delta?.content) {
-        yield { type: "token", delta: choice.delta.content };
-      }
-      if (choice?.delta?.tool_calls) {
-        for (const tc of choice.delta.tool_calls) {
+        const choice = chunk.data.choices?.[0];
+        if (choice?.delta?.content) {
+          yield { type: "token", delta: choice.delta.content };
+        }
+        if (choice?.delta?.tool_calls) {
+          for (const tc of choice.delta.tool_calls) {
+            yield {
+              type: "tool_call_delta",
+              index: tc.index ?? 0,
+              id: tc.id,
+              name: tc.function?.name,
+              argumentsDelta: tc.function?.arguments,
+            };
+          }
+        }
+        if (choice?.finish_reason) {
+          lastFinishReason = choice.finish_reason;
+        }
+        if (chunk.data.usage) {
           yield {
-            type: "tool_call_delta",
-            index: tc.index ?? 0,
-            id: tc.id,
-            name: tc.function?.name,
-            argumentsDelta: tc.function?.arguments,
+            type: "usage",
+            usage: {
+              promptTokens: chunk.data.usage.prompt_tokens ?? null,
+              completionTokens: chunk.data.usage.completion_tokens ?? null,
+              totalTokens: chunk.data.usage.total_tokens ?? null,
+            },
           };
         }
       }
-      if (choice?.finish_reason) {
-        lastFinishReason = choice.finish_reason;
-      }
-      if (chunk.data.usage) {
-        yield {
-          type: "usage",
-          usage: {
-            promptTokens: chunk.data.usage.prompt_tokens ?? null,
-            completionTokens: chunk.data.usage.completion_tokens ?? null,
-            totalTokens: chunk.data.usage.total_tokens ?? null,
-          },
-        };
-      }
+    } finally {
+      await response.body?.cancel().catch(() => undefined);
     }
 
     yield {

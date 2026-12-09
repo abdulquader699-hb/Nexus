@@ -1,11 +1,13 @@
 import { z } from "zod";
 import {
   classifyHttpError,
+  DEFAULT_MAX_ERROR_BODY_BYTES,
   extractRateLimitSnapshot,
   normalizeFetchFailure,
   parseSseDataEvents,
   performSafeExternalJson,
   ProviderAdapterError,
+  readBoundedResponseText,
   type AdapterAuthContext,
   type AdapterCompletionRequest,
   type AdapterCompletionResponse,
@@ -313,10 +315,16 @@ export class GeminiNativeAdapter implements ProviderAdapter {
         auth
       );
       if (!response.ok) {
-        const text = await response.text().catch(() => "");
+        const text = await readBoundedResponseText(
+          "gemini",
+          response,
+          DEFAULT_MAX_ERROR_BODY_BYTES,
+          req.abortSignal
+        ).catch(() => "");
         throw classifyHttpError("gemini", response.status, response.headers, text);
       }
     } catch (err) {
+      await response?.body?.cancel().catch(() => undefined);
       throw normalizeFetchFailure("gemini", err, req.abortSignal);
     }
 
@@ -324,56 +332,60 @@ export class GeminiNativeAdapter implements ProviderAdapter {
     let lastFinishReason: string | null = null;
     let toolIndex = 0;
 
-    for await (const rawData of parseSseDataEvents(
-      "gemini",
-      response.body as unknown as ReadableStream<Uint8Array> | null,
-      req.abortSignal
-    )) {
-      let json: unknown;
-      try {
-        json = JSON.parse(rawData);
-      } catch (err) {
-        throw new ProviderAdapterError({
-          providerKey: "gemini",
-          errorClass: "invalid_response",
-          message: "Gemini emitted malformed SSE JSON frame.",
-          retryablePreFirstToken: false,
-          cause: err,
-        });
-      }
+    try {
+      for await (const rawData of parseSseDataEvents(
+        "gemini",
+        response.body as unknown as ReadableStream<Uint8Array> | null,
+        req.abortSignal
+      )) {
+        let json: unknown;
+        try {
+          json = JSON.parse(rawData);
+        } catch (err) {
+          throw new ProviderAdapterError({
+            providerKey: "gemini",
+            errorClass: "invalid_response",
+            message: "Gemini emitted malformed SSE JSON frame.",
+            retryablePreFirstToken: false,
+            cause: err,
+          });
+        }
 
-      const chunk = GeminiGenerateResponseSchema.safeParse(json);
-      if (!chunk.success) continue;
+        const chunk = GeminiGenerateResponseSchema.safeParse(json);
+        if (!chunk.success) continue;
 
-      const candidate = chunk.data.candidates?.[0];
-      if (candidate?.content?.parts) {
-        for (const part of candidate.content.parts) {
-          if (part.text) {
-            yield { type: "token", delta: part.text };
-          }
-          if (part.functionCall) {
-            yield {
-              type: "tool_call_delta",
-              index: toolIndex++,
-              name: part.functionCall.name,
-              argumentsDelta: JSON.stringify(part.functionCall.args ?? {}),
-            };
+        const candidate = chunk.data.candidates?.[0];
+        if (candidate?.content?.parts) {
+          for (const part of candidate.content.parts) {
+            if (part.text) {
+              yield { type: "token", delta: part.text };
+            }
+            if (part.functionCall) {
+              yield {
+                type: "tool_call_delta",
+                index: toolIndex++,
+                name: part.functionCall.name,
+                argumentsDelta: JSON.stringify(part.functionCall.args ?? {}),
+              };
+            }
           }
         }
+        if (candidate?.finishReason) {
+          lastFinishReason = candidate.finishReason;
+        }
+        if (chunk.data.usageMetadata) {
+          yield {
+            type: "usage",
+            usage: {
+              promptTokens: chunk.data.usageMetadata.promptTokenCount ?? null,
+              completionTokens: chunk.data.usageMetadata.candidatesTokenCount ?? null,
+              totalTokens: chunk.data.usageMetadata.totalTokenCount ?? null,
+            },
+          };
+        }
       }
-      if (candidate?.finishReason) {
-        lastFinishReason = candidate.finishReason;
-      }
-      if (chunk.data.usageMetadata) {
-        yield {
-          type: "usage",
-          usage: {
-            promptTokens: chunk.data.usageMetadata.promptTokenCount ?? null,
-            completionTokens: chunk.data.usageMetadata.candidatesTokenCount ?? null,
-            totalTokens: chunk.data.usageMetadata.totalTokenCount ?? null,
-          },
-        };
-      }
+    } finally {
+      await response.body?.cancel().catch(() => undefined);
     }
 
     yield {

@@ -1,6 +1,13 @@
 import dns from "node:dns";
 import net from "node:net";
-import { Agent, buildConnector, fetch as undiciFetch, type RequestInit, type Response } from "undici";
+import {
+  Agent,
+  buildConnector,
+  fetch as undiciFetch,
+  Response as UndiciResponse,
+  type RequestInit,
+  type Response,
+} from "undici";
 
 export class SsrfValidationError extends Error {
   readonly code: string;
@@ -43,9 +50,12 @@ function isBlockedIpv4Bytes([a, b, c]: [number, number, number, number]): string
   if (a === 169 && b === 254) return "link-local/metadata 169.254.0.0/16";
   if (a === 172 && b >= 16 && b <= 31) return "private RFC1918 172.16.0.0/12";
   if (a === 192 && b === 0 && c === 0) return "IETF protocol 192.0.0.0/24";
+  if (a === 192 && b === 0 && c === 2) return "documentation TEST-NET-1 192.0.2.0/24";
   if (a === 192 && b === 88 && c === 99) return "6to4 relay 192.88.99.0/24";
   if (a === 192 && b === 168) return "private RFC1918 192.168.0.0/16";
   if (a === 198 && (b === 18 || b === 19)) return "benchmarking 198.18.0.0/15";
+  if (a === 198 && b === 51 && c === 100) return "documentation TEST-NET-2 198.51.100.0/24";
+  if (a === 203 && b === 0 && c === 113) return "documentation TEST-NET-3 203.0.113.0/24";
   if (a >= 224 && a <= 239) return "multicast 224.0.0.0/4";
   if (a >= 240) return "reserved/broadcast 240.0.0.0/4";
   return null;
@@ -154,9 +164,29 @@ export function isBlockedIpAddress(rawIp: string): { blocked: boolean; reason?: 
   if ((first & 0xff00) === 0xff00) {
     return { blocked: true, reason: "IPv6 multicast ff00::/8" };
   }
+  // Discard-only prefix 0100::/64 (RFC 6666)
+  if (first === 0x0100 && hextets[1] === 0 && hextets[2] === 0 && hextets[3] === 0) {
+    return { blocked: true, reason: "IPv6 discard-only 0100::/64" };
+  }
   // NAT64 64:ff9b::/96 and 64:ff9b:1::/48
   if (first === 0x0064 && hextets[1] === 0xff9b) {
     return { blocked: true, reason: "IPv6 NAT64 64:ff9b::/32" };
+  }
+  // Teredo tunneling 2001::/32 (RFC 4380)
+  if (first === 0x2001 && hextets[1] === 0x0000) {
+    return { blocked: true, reason: "IPv6 Teredo 2001::/32" };
+  }
+  // IPv6 benchmarking 2001:2::/48 (RFC 5180)
+  if (first === 0x2001 && hextets[1] === 0x0002 && hextets[2] === 0x0000) {
+    return { blocked: true, reason: "IPv6 benchmarking 2001:2::/48" };
+  }
+  // IPv6 documentation 2001:db8::/32 (RFC 3849)
+  if (first === 0x2001 && hextets[1] === 0x0db8) {
+    return { blocked: true, reason: "IPv6 documentation 2001:db8::/32" };
+  }
+  // 6to4 tunneling 2002::/16 (RFC 3056 / deprecated RFC 7526)
+  if (first === 0x2002) {
+    return { blocked: true, reason: "IPv6 6to4 2002::/16" };
   }
 
   return { blocked: false };
@@ -299,12 +329,24 @@ export function validateIsolatedOllamaUrl(
   return candidate;
 }
 
+export interface DispatcherLike {
+  close(): Promise<void>;
+}
+
 export interface SafeFetchOptions {
   connectTimeoutMs?: number;
   headersTimeoutMs?: number;
   bodyTimeoutMs?: number;
   totalTimeoutMs?: number;
   dnsLookup?: DnsLookupFn;
+  createDispatcher?: (params: {
+    pinnedIp: string;
+    expectedHostname: string;
+    connectTimeoutMs: number;
+    headersTimeoutMs: number;
+    bodyTimeoutMs: number;
+  }) => DispatcherLike;
+  fetchImpl?: typeof undiciFetch;
 }
 
 export function createPinnedSsrfDispatcher(params: {
@@ -357,6 +399,109 @@ export function assertNoRedirectStatus(status: number): void {
   }
 }
 
+function wrapResponseWithDispatcherCleanup(
+  response: Response,
+  closeDispatcher: () => Promise<void>
+): Response {
+  const originalBody = response.body;
+  if (!originalBody) {
+    void closeDispatcher();
+    return response;
+  }
+
+  const reader = originalBody.getReader();
+  const wrappedStream = new globalThis.ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          await closeDispatcher();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        controller.error(err);
+        await closeDispatcher();
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason);
+      } finally {
+        await closeDispatcher();
+      }
+    },
+  });
+
+  return new UndiciResponse(
+    wrappedStream as unknown as ConstructorParameters<typeof UndiciResponse>[0],
+    {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    }
+  );
+}
+
+/**
+ * Executes an external request using SSRF DNS pinning and guarantees the Undici dispatcher
+ * is closed when the handler completes, errors, or cancels.
+ */
+export async function withSafeExternalFetch<T>(
+  rawUrl: string,
+  init: Omit<RequestInit, "dispatcher" | "redirect">,
+  options: SafeFetchOptions,
+  handler: (response: Response) => Promise<T>
+): Promise<T> {
+  const connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
+  const headersTimeoutMs = options.headersTimeoutMs ?? 15_000;
+  const bodyTimeoutMs = options.bodyTimeoutMs ?? 30_000;
+  const totalTimeoutMs = options.totalTimeoutMs ?? 120_000;
+
+  const validated = await validateExternalEndpointUrl(rawUrl, options.dnsLookup);
+  const dispatcherFactory = options.createDispatcher ?? createPinnedSsrfDispatcher;
+  const fetchFn = options.fetchImpl ?? undiciFetch;
+
+  const dispatcher = dispatcherFactory({
+    pinnedIp: validated.pinnedIp,
+    expectedHostname: validated.hostname,
+    connectTimeoutMs,
+    headersTimeoutMs,
+    bodyTimeoutMs,
+  });
+
+  let closed = false;
+  const closeDispatcher = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    await dispatcher.close().catch(() => undefined);
+  };
+
+  const timeoutSignal = AbortSignal.timeout(totalTimeoutMs);
+  const combinedSignal = init.signal
+    ? AbortSignal.any([init.signal as globalThis.AbortSignal, timeoutSignal])
+    : timeoutSignal;
+
+  try {
+    const response = await fetchFn(validated.url, {
+      ...init,
+      redirect: "manual",
+      dispatcher: dispatcher as Agent,
+      signal: combinedSignal,
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined);
+      assertNoRedirectStatus(response.status);
+    }
+
+    return await handler(response);
+  } finally {
+    await closeDispatcher();
+  }
+}
+
 export async function safeExternalFetch(
   rawUrl: string,
   init: Omit<RequestInit, "dispatcher" | "redirect"> = {},
@@ -368,7 +513,10 @@ export async function safeExternalFetch(
   const totalTimeoutMs = options.totalTimeoutMs ?? 120_000;
 
   const validated = await validateExternalEndpointUrl(rawUrl, options.dnsLookup);
-  const dispatcher = createPinnedSsrfDispatcher({
+  const dispatcherFactory = options.createDispatcher ?? createPinnedSsrfDispatcher;
+  const fetchFn = options.fetchImpl ?? undiciFetch;
+
+  const dispatcher = dispatcherFactory({
     pinnedIp: validated.pinnedIp,
     expectedHostname: validated.hostname,
     connectTimeoutMs,
@@ -376,16 +524,23 @@ export async function safeExternalFetch(
     bodyTimeoutMs,
   });
 
+  let closed = false;
+  const closeDispatcher = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    await dispatcher.close().catch(() => undefined);
+  };
+
   const timeoutSignal = AbortSignal.timeout(totalTimeoutMs);
   const combinedSignal = init.signal
     ? AbortSignal.any([init.signal as globalThis.AbortSignal, timeoutSignal])
     : timeoutSignal;
 
   try {
-    const response = await undiciFetch(validated.url, {
+    const response = await fetchFn(validated.url, {
       ...init,
       redirect: "manual",
-      dispatcher,
+      dispatcher: dispatcher as Agent,
       signal: combinedSignal,
     });
 
@@ -394,9 +549,9 @@ export async function safeExternalFetch(
       assertNoRedirectStatus(response.status);
     }
 
-    return response;
+    return wrapResponseWithDispatcherCleanup(response, closeDispatcher);
   } catch (err) {
-    await dispatcher.close().catch(() => undefined);
+    await closeDispatcher();
     throw err;
   }
 }

@@ -7,6 +7,7 @@ import {
   OpenRouterAdapter,
   parseRetryAfterSeconds,
   ProviderAdapterError,
+  readBoundedResponseText,
 } from "./index.js";
 
 describe("DeterministicTestAdapter & error normalization", () => {
@@ -130,5 +131,44 @@ describe("DeterministicTestAdapter & error normalization", () => {
     await expect(
       openrouter.discoverModels({ apiKey: "or_test", baseUrl: "https://[::ffff:127.0.0.1]/v1" })
     ).rejects.toMatchObject({ errorClass: "ssrf_blocked" });
+  });
+
+  it("P0-05: aborts oversized provider JSON responses via Content-Length and streaming byte cap", async () => {
+    let cancelledHeader = false;
+    const headerRes = {
+      status: 200,
+      headers: new Headers({ "content-length": "5000" }),
+      body: new ReadableStream<Uint8Array>({
+        cancel() {
+          cancelledHeader = true;
+        },
+      }),
+    };
+    await expect(readBoundedResponseText("openai_compat", headerRes, 1024)).rejects.toMatchObject({
+      errorClass: "invalid_response",
+    });
+    expect(cancelledHeader).toBe(true);
+
+    let cancelledStream = false;
+    let pullCount = 0;
+    const chunkStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pullCount += 1;
+        controller.enqueue(new Uint8Array(600));
+        if (pullCount > 10) controller.close();
+      },
+      cancel() {
+        cancelledStream = true;
+      },
+    });
+    await expect(
+      readBoundedResponseText(
+        "gemini",
+        { status: 200, headers: new Headers(), body: chunkStream },
+        1024
+      )
+    ).rejects.toMatchObject({ errorClass: "invalid_response" });
+    expect(cancelledStream).toBe(true);
+    expect(pullCount).toBeLessThan(4);
   });
 });

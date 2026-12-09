@@ -1,7 +1,10 @@
 import { EventSourceParserStream } from "eventsource-parser/stream";
-import { SsrfValidationError, safeExternalFetch } from "@nexus/security";
+import { SsrfValidationError, withSafeExternalFetch } from "@nexus/security";
 import type { ProviderKey } from "@nexus/shared-types";
 import { ProviderAdapterError, type AdapterAuthContext } from "./types.js";
+
+export const DEFAULT_MAX_PROVIDER_JSON_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_MAX_ERROR_BODY_BYTES = 64 * 1024;
 
 function parseDurationToken(raw: string): number | null {
   const trimmed = raw.trim();
@@ -212,6 +215,73 @@ export function normalizeFetchFailure(
   });
 }
 
+export async function readBoundedResponseText(
+  providerKey: ProviderKey,
+  res: {
+    status: number;
+    headers: Headers;
+    body: ReadableStream<Uint8Array> | unknown | null;
+  },
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<string> {
+  const declaredLen = res.headers.get("content-length");
+  if (declaredLen !== null && /^\d+$/.test(declaredLen.trim())) {
+    const parsedLen = Number.parseInt(declaredLen.trim(), 10);
+    if (parsedLen > maxBytes) {
+      await (res.body as ReadableStream<Uint8Array> | null)?.cancel().catch(() => undefined);
+      throw new ProviderAdapterError({
+        providerKey,
+        errorClass: "invalid_response",
+        httpStatus: res.status,
+        message: `${providerKey} response Content-Length (${parsedLen} bytes) exceeded max ${maxBytes} bytes.`,
+        retryablePreFirstToken: false,
+      });
+    }
+  }
+
+  const stream = res.body as ReadableStream<Uint8Array> | null;
+  if (!stream) return "";
+
+  const reader = stream.getReader();
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => undefined);
+        throw new ProviderAdapterError({
+          providerKey,
+          errorClass: "cancelled",
+          httpStatus: res.status,
+          message: `Reading response from ${providerKey} was cancelled.`,
+          retryablePreFirstToken: false,
+        });
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ProviderAdapterError({
+          providerKey,
+          errorClass: "invalid_response",
+          httpStatus: res.status,
+          message: `${providerKey} response body exceeded max ${maxBytes} bytes.`,
+          retryablePreFirstToken: false,
+        });
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    return Buffer.concat(chunks, totalBytes).toString("utf8");
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export async function performSafeExternalJson<T>(
   providerKey: ProviderKey,
   url: string,
@@ -223,8 +293,9 @@ export async function performSafeExternalJson<T>(
   },
   auth: AdapterAuthContext
 ): Promise<{ data: T; headers: Headers }> {
+  const maxBytes = auth.maxResponseBytes ?? DEFAULT_MAX_PROVIDER_JSON_BYTES;
   try {
-    const res = await safeExternalFetch(
+    return await withSafeExternalFetch(
       url,
       {
         method: init.method,
@@ -237,26 +308,32 @@ export async function performSafeExternalJson<T>(
         headersTimeoutMs: auth.headersTimeoutMs,
         bodyTimeoutMs: auth.bodyTimeoutMs,
         totalTimeoutMs: auth.totalTimeoutMs,
+      },
+      async (res) => {
+        const text = await readBoundedResponseText(
+          providerKey,
+          res,
+          res.ok ? maxBytes : Math.min(maxBytes, DEFAULT_MAX_ERROR_BODY_BYTES),
+          init.signal
+        );
+        if (!res.ok) {
+          throw classifyHttpError(providerKey, res.status, res.headers, text);
+        }
+
+        try {
+          return { data: JSON.parse(text) as T, headers: res.headers };
+        } catch (parseErr) {
+          throw new ProviderAdapterError({
+            providerKey,
+            errorClass: "invalid_response",
+            httpStatus: res.status,
+            message: `${providerKey} returned non-JSON response.`,
+            retryablePreFirstToken: false,
+            cause: parseErr,
+          });
+        }
       }
     );
-
-    const text = await res.text();
-    if (!res.ok) {
-      throw classifyHttpError(providerKey, res.status, res.headers, text);
-    }
-
-    try {
-      return { data: JSON.parse(text) as T, headers: res.headers };
-    } catch (parseErr) {
-      throw new ProviderAdapterError({
-        providerKey,
-        errorClass: "invalid_response",
-        httpStatus: res.status,
-        message: `${providerKey} returned non-JSON response.`,
-        retryablePreFirstToken: false,
-        cause: parseErr,
-      });
-    }
   } catch (err) {
     throw normalizeFetchFailure(providerKey, err, init.signal);
   }

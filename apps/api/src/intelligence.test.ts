@@ -307,6 +307,21 @@ describe("Stage 4 Fastify Intelligence API Routes, Security, SSE, Attachments & 
     });
     expect(ssrfCred.statusCode).toBe(400);
 
+    // P0-05: Role authorization MUST reject member BEFORE triggering outbound DNS lookup on baseUrl
+    const memberPreAuthDns = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/credentials`,
+      headers: { cookie: memberCookie },
+      payload: {
+        providerKey: "openai_compat",
+        nickname: "Unauthorized DNS Probe",
+        sharingScope: "workspace",
+        baseUrl: "https://unresolvable-preauth-p005-check.invalid/v1",
+        secret: "sk-denied",
+      },
+    });
+    expect(memberPreAuthDns.statusCode).toBe(403);
+
     // Platform env credential never leaks raw secrets (only boolean platformManagedAvailable)
     const prevPlat = process.env.NEXUS_PLATFORM_NVIDIA_API_KEY;
     process.env.NEXUS_PLATFORM_NVIDIA_API_KEY = "nvapi-platform-top-secret-do-not-expose";

@@ -153,6 +153,13 @@ export function registerCredentialRoutes(
       const sharingScope = request.body.sharingScope;
       const minimumRole = sharingScope === "workspace" ? "admin" : "member";
 
+      // Verify workspace membership and role BEFORE resolving/probing external URL DNS
+      await withWorkspaceScope(
+        ctx.db,
+        { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole },
+        async () => undefined
+      );
+
       await validateCredentialBaseUrl(request.body.providerKey, request.body.baseUrl);
       const credentialId = randomUUID();
       const encrypted =
