@@ -1,7 +1,7 @@
 # NEXUS Architecture Specification
 
-> **Status:** Phase 0 Baseline (Approved Pending User Review)  
-> **Verification Date:** 2026-12-09  
+> **Status:** Phase 2.5 Priority 1 Verified (`edfb25e`) · Priority 2 & Phase 3+ Pending Authorization  
+> **Verification Date:** 2026-12-10  
 > **Source of Truth:** `NEXUS_SPEC.md`
 
 ## 1. Architectural Overview
@@ -150,9 +150,9 @@ Resource constraints:
   - `ProvidersAndModelsPanel` (`providers-models-panel.tsx`): Platform/personal/workspace tier overview, write-only secret add/edit forms, opt-in `test_adapter` toggle (off by default), connection testing, explicit model sync & capability probing, workspace routing policy & AI limit controls, and read-only global curated reference catalog.
   - `UsagePanel` (`usage-panel.tsx`): Displays provider-reported token totals, verified cost totals only when tariff data exists (`Unknown` otherwise), and per-event breakdown without fabricated `$0` or simulated metrics.
 
-## 9. Post-Phase-2 Architecture Review & Expansion Blueprint (`Proposed`)
+## 9. Post-Phase-2 Architecture Review, Phase 2.5 Hardening & Expansion Blueprint
 
-Following verification of `fa69cc8`, an end-to-end codebase inspection identified concrete Phase 1–2 defects (viewer lockout on `GET /audit-events`, non-admin `member` sync/probe gap on `personal` keys, unwired `NEXUS_PLATFORM_*` execution, `undici.Agent` leak on successful SSRF fetches, `NEXUS_STORAGE_DIR` cwd sensitivity, gateway `NaN` comparator & post-completion hook error misclassification) alongside the expanded multi-user platform blueprint:
+Following verification of `fa69cc8`, an end-to-end codebase inspection identified concrete Phase 1–2 security, correctness, and operational lifecycle defects alongside the expanded multi-user platform blueprint. Phase 2.5 Priority 0 (`03c41ad`..`a761fd1`, migrations `0004`–`0006`) and Phase 2.5 Priority 1 + P0-05 Refinement (`3b4d8e7`..`edfb25e`, migrations `0007`–`0008`, `FileDeletionLedger`, `pnpm db:backup`/`restore`, and API edge security) are now implemented and verified, while Priority 2 remains pending authorization:
 
 - **Expanded Master Specification:** [NEXUS_EXPANDED_MASTER_SPEC.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/NEXUS_EXPANDED_MASTER_SPEC.md)
 - **Native Agent Platform (`@nexus/agent-core`):** [NATIVE_AGENT_ARCHITECTURE.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/NATIVE_AGENT_ARCHITECTURE.md)

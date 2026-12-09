@@ -1,8 +1,9 @@
 # NEXUS Phase 2.5 — Foundation Hardening & Multi-User Remediation Blueprint
 
-> **Status:** **Priority 0 Complete & Verified** · Priority 1 & Priority 2 Pending Authorization (`D-023`–`D-026`, `P25-Q1`–`P25-Q3`)  
-> **Code Baseline Preserved:** `fa69cc8` / Docs Baseline `e0b254d`  
-> **P0 Delivery Commits:** `03c41ad`, `98ac45f`, `bac1ab1`, `0410288`, `ace5352`, `dc3dcc9`, `a761fd1`
+> **Status:** **Priority 0 & Priority 1 Complete & Verified** · Priority 2 Pending Authorization (`D-023`–`D-026`, `P25-Q1`–`P25-Q3`)  
+> **Code Baseline Preserved:** `1ffaa0e` / `fa69cc8` / Docs Baseline `e0b254d`  
+> **P0 Delivery Commits:** `03c41ad`, `98ac45f`, `bac1ab1`, `0410288`, `ace5352`, `dc3dcc9`, `a761fd1`  
+> **P1 + P0-05 Delivery Commits:** `3b4d8e7`, `ed9fee4`, `09c6627`, `85a3525`, `31d981c`, `4bb7f5f`, `edfb25e`
 
 ---
 
@@ -56,34 +57,34 @@ P0 schema fixes shipped independently with verified forward + rollback scripts u
 - `0005_p0_idempotency_slot_id.sql` (+ `rollback/0005_rollback.sql`): `chat_idempotency_records.stream_slot_id` (`ON DELETE SET NULL`).
 - `0006_p0_temp_chat_ttl.sql` (+ `rollback/0006_rollback.sql`): `conversations.temporary_expires_at`, `conversations.terminated_at`, partial indexes, and `attachment_purge_queue` (+ RLS) for bounded `runIntelligenceGarbageCollection` (`pnpm db:gc`).
 
-Remaining Priority 1 schema work (pending Priority 1 authorization) will extend into `0007+`:
-1. **`0007_p1_hardening.sql`** (Unify remaining indexes, `CHECK` constraints, and `D-025` user deletion FKs):
-   - Tighten `workspace_models`, `workspace_model_capability_evidence`, `provider_cooldowns`, `model_route_fallbacks` RLS policies cleanly using parent `provider_credentials` ownership (`sharing_scope = 'workspace' OR created_by_user_id = current_user_id`).
-   - Add missing composite indexes:
+Implemented Priority 1 schema work (`3b4d8e7`..`edfb25e`, migrations `0007`–`0008` + tested PG 17 rollbacks):
+1. **`0007_p1_hardening.sql`** (Unified Drizzle schema config `packages/db/drizzle.config.ts`, composite indexes, `CHECK` constraints, `platform_role`, and `D-025` hybrid user deletion FKs):
+   - Unified `drizzle.config.ts` across `src/schema.ts` and `src/intelligence-schema.ts` while keeping audited SQL migrations authoritative for custom RLS, `FORCE RLS`, partial indexes, and composite foreign keys.
+   - Added composite indexes:
      - `usage_events(workspace_id, user_id, created_at)`
      - `provider_cooldowns(workspace_id, cooldown_until)`
      - `messages(workspace_id, conversation_id, created_at)`
      - `workspace_models(workspace_id, provider_key)`
      - `active_stream_slots(workspace_id, user_id, conversation_id, expires_at)`
      - `message_attachments(workspace_id, message_id)`
-   - Add `SQL CHECK` constraints for enum-like domains (`role`, `status`, `availability_state`, `router_mode`, `visibility`) and non-negative numeric bounds (`byte_size > 0`, `latency_ms >= 0`, `requests_per_* > 0`).
-   - Add `conversations.temporary_expires_at` (`timestamptz`) and partial index for cleanup.
-   - Replace the 6 blocking `ON DELETE RESTRICT` user FKs carefully per **`D-025` Hybrid Ownership Model** (see Section 5 below).
-2. **`0008_p1_workspace_lifecycle.sql`**:
-   - Add workspace deletion state columns (`lifecycle_state`, `deletion_requested_at`, `grace_expires_at`, `deletion_requested_by_user_id`) + `deleted_user_tombstones` / pseudonymization support + `purged_blobs_outbox` (transactional outbox guaranteeing disk/object cleanup even across crashes).
-3. **Rollback Strategy (PostgreSQL 17):**
-   - Every forward migration includes an accompanying documented downgrade script (`packages/db/drizzle/rollback/0007_rollback.sql`, `0008_rollback.sql`) tested inside a disposable PG 17 database, plus mandatory **pre-migration `pg_dump --format=custom`** snapshot before running `db:migrate` on any persistent volume.
+   - Added `SQL CHECK` constraints across core & intelligence domains (`role`, `status`, `availability_state`, `router_mode`, `visibility`, non-negative byte/latency/limit bounds); `usage_events_status_chk` retains `'success'` alongside `'completed'` for backwards-compatible Phase 2 fixture rows.
+   - Added `users.platform_role` (`'user'` / `'platform_admin'`, paired with fail-closed `NEXUS_PLATFORM_ADMIN_USER_IDS` allowlist in `apps/api/src/platform-admin.ts`), replaced blocking `ON DELETE RESTRICT` FKs with `ON DELETE SET NULL` + `[Deleted User]` attribution / ownership preservation, and cascaded personal-only records per `D-025`.
+2. **`0008_p1_workspace_lifecycle.sql`** (Workspace deletion lifecycle, `security_audit_events`, and durable external tombstone integration):
+   - Added workspace lifecycle columns (`lifecycle_state`, `deletion_requested_at`, `grace_expires_at`, `deletion_requested_by_user_id`), write freeze enforcement during `deletion_requested` / `grace_period` / `purging`, `POST /api/v1/workspaces/:id/deletion-request` & `.../cancel`, ownership transfer endpoint (`POST .../transfer-ownership`), sole-owner guard + re-auth password account deletion (`DELETE /api/v1/account`), and member personal-data purge helpers (`packages/db/src/lifecycle.ts`).
+   - Added durable `security_audit_events` (non-PII redacted `actor_label` / `actor_user_id_hash`, retained across user and workspace deletion) and reused existing `attachment_purge_queue` (`P0-12`) rather than creating a duplicate `purged_blobs_outbox`.
+3. **Rollback & Pre-Migration Backup Strategy (PostgreSQL 17 Verified):**
+   - Captured pre-migration `pg_dump --format=custom` backup prior to applying `0007`/`0008`, validated forward apply → `0007_rollback.sql` / `0008_rollback.sql` → forward re-apply directly against PostgreSQL 17 (`nexus_app` + `FORCE RLS`).
 
-### 3.2 Backup & Restore Procedures (Tested Deliverable — Not Docs-Only)
-- Create `infra/scripts/backup.mjs` & `infra/scripts/restore.mjs` (or package scripts `db:backup`, `db:restore`, `db:verify-backup`):
-  - `db:backup`: Runs `docker exec nexus-postgres pg_dump -Fc` to `./backups/` (gitignored!) + captures key-ring version metadata reminder (**never dumping `.env` keys inside SQL dumps**).
-  - `db:restore`: Restores into a **verification staging database** (never overwriting live `nexus` DB by default unless `--force-target` specified), verifies `nexus_app` role grants, `FORCE ROW LEVEL SECURITY`, row counts, and verifies **deleted/purged workspace tombstones stay absent** (`D-025` anti-resurrection check).
-- **Backup Retention & Tombstone Rule (`D-025`):** Maintain a lightweight non-PII `deletion_tombstones (entity_type, entity_id_hash, deleted_at)` registry or automated backup-window policy (`backups expire <= 30 days`) + post-restore replay scrubber if an older backup is restored for disaster recovery so explicitly deleted accounts/workspaces do not silently reappear.
+### 3.2 Backup, Restore & Anti-Resurrection Procedures (Implemented & Live Verified)
+- Implemented `packages/db/src/backup-restore.ts` + CLI scripts `infra/scripts/backup.mjs` (`pnpm db:backup`) and `infra/scripts/restore.mjs` (`pnpm db:restore`) and gitignored backup artifacts (`backups/`, `*.dump`, `*.dump.meta.json`, `*.backup`):
+  - `pnpm db:backup`: Executes custom-format `pg_dump -Fc` to `./backups/` with SHA-256 checksum & `.meta.json` sidecar (never exporting `.env` encryption keys), restricted file permissions (`0o600` POSIX best-effort), and key-version metadata recording.
+  - `pnpm db:restore`: Restores into a disposable **staging verification database** (refusing to overwrite the active `nexus` DB unless `--force-target` is explicitly supplied), verifies `nexus_app` grants, `FORCE ROW LEVEL SECURITY` across all tenant tables, read-only `global_model_catalog` permissions, migration count, row counts, and reconciles the external **durable deletion ledger** (`FileDeletionLedger` at `NEXUS_DELETION_LEDGER_PATH`, default `./data/deletion-ledger/tombstones.jsonl`) **before** opening database access so older backups cannot resurrect purged accounts or workspaces.
+- **Durable Deletion Ledger (`packages/security/src/deletion-ledger.ts`):** Append-only, hash-chained SHA-256 + HMAC-SHA256 `.jsonl` manifest storing opaque HMAC user/workspace ID digests, non-PII `entityType`, `reason`, and timestamps outside PostgreSQL (excluded from `apps/web/public` and Git), with file-lock concurrency protection and fail-closed symlink/traversal containment.
 
-### 3.3 Other Priority 1 Deliverables
-- **Orphan & Expired Record Sweeper:** Lightweight scheduled sweep (on startup + manual/CLI trigger + future Phase 3 `apps/worker` `pg-boss` cron — **avoiding an extra daemon until Phase 3** unless `pg-boss` runs in-process/CLI cleanly!) purging: expired `is_temporary` conversations, unlinked `message_attachments` (`message_id IS NULL` & `age > 24h`) via `purged_blobs_outbox`, expired `provider_cooldowns`, expired `verification` tokens, and expired `chat_idempotency_records`.
-- **Audit Retention & Privacy Redaction:** Add configurable `audit_events` index/pruning policy and exclude PII fields (`email`, raw prompt text) from metadata.
-- **API Documentation & Edge Hardening:** Gate `/documentation` Swagger UI strictly behind `NODE_ENV !== "production"` OR platform-operator session auth; add `trustProxy` opt-in env config + account/email keying on `/auth/sign-in` rate limiters + `Origin`/CSRF custom-header check (`X-NEXUS-CSRF` / `Origin` strict match) on mutating `/api/v1/*` routes.
+### 3.3 P0-05 Refinement, Approved Retention Sweeps & API Edge Hardening (Implemented)
+- **P0-05 Split HTTP & Streaming Bounds (`3b4d8e7`):** Enforced streaming-byte bounds during reads: **2 MiB** JSON completions, **4 MiB** standard model discovery, **10 MiB** explicit OpenRouter catalogue discovery override, **64 KiB** error bodies, `OllamaLocalAdapter` bounded reads + malformed JSON → normalized `invalid_response`, `Accept-Encoding: identity` default on untrusted custom `openai_compat` endpoints (+ compressed gzip handling tests), SSE max line/event size bounds, and `ProviderGateway` assistant text/tool-argument byte caps with slot/stream cleanup.
+- **Approved Operational Retention (`packages/db/src/gc.ts` & `0008`):** Single-roundtrip advisory-locked PG 17 sweeper enforcing: **indefinite** workspace `audit_events` until explicit workspace purge; **durable** redacted `security_audit_events`; **7-day** retention for terminal `chat_idempotency_records` (executed per user under `FORCE RLS`, preserving active `in_progress` keys); **24-hour** max `verification` tokens; expired `provider_cooldowns`; **24-hour** unlinked orphan `message_attachments`; **24-hour** `is_temporary` conversations; **14-day** workspace deletion grace purge; and retryable `attachment_purge_queue` disk blob deletion.
+- **API & Operational Security (`31d981c` & `edfb25e`):** Gated `/documentation` and `/documentation/json` strictly behind `NODE_ENV !== "production"` or authenticated `platform_admin` (`P25-Q1` fail-closed `users.platform_role` + `NEXUS_PLATFORM_ADMIN_USER_IDS` allowlist), added explicit `TRUST_PROXY` handling, account/email-keyed rate limits on `/api/v1/auth/sign-in/*`, and `X-NEXUS-CSRF: 1` + strict `Origin`/`Referer` + matching CORS guards across mutating `/api/v1/*` routes (`apps/web` API clients and Playwright API helpers updated accordingly).
 
 ---
 
@@ -126,12 +127,12 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`user`, `session`, `account`, `verification`** | Individual | Delete sessions/accounts/verifications immediately; delete or anonymize `user` record | N/A | N/A | Zero orphaned credentials/tokens |
 | **Personal Credentials (`sharing_scope='personal'`)** | Individual | **Hard Delete immediately** (cascade encrypted blob + ciphertext) | **Hard Delete** member's personal creds inside that workspace | **Hard Delete** in `Purging` | Never transferred to other users |
-| **Private Conversations (`conversations`, `messages`)** | Individual | **Hard Delete** + enqueue attachments to `purged_blobs_outbox` | **Hard Delete** member's private threads in that workspace | **Hard Delete** + blob purge | Private data never leaked on departure |
-| **Personal Attachments (`message_attachments`)** | Individual | Queue `storageKey` into `purged_blobs_outbox` → remove DB & disk bytes | Queue workspace-scoped private attachments → purge | Purge all blobs asynchronously with retry | Verified zero orphan files remain |
+| **Private Conversations (`conversations`, `messages`)** | Individual | **Hard Delete** + enqueue attachments to `attachment_purge_queue` | **Hard Delete** member's private threads in that workspace | **Hard Delete** + blob purge | Private data never leaked on departure |
+| **Personal Attachments (`message_attachments`)** | Individual | Queue `storageKey` into `attachment_purge_queue` → remove DB & disk bytes | Queue workspace-scoped private attachments → purge | Purge all blobs asynchronously with retry | Verified zero orphan files remain |
 | **Workspace-Shared Credentials (`sharing_scope='workspace'`)** | Workspace | **Preserve** if shared (`created_by_user_id` set `NULL` or transferred to remaining `owner`/`admin`) | **Preserve** cleanly | **Hard Delete** in `Purging` | Secret governance survives creator exit |
 | **Shared Projects (`projects`) & Settings** | Workspace | **Transfer ownership** to co-owner/admin; if sole member, block delete until workspace deleted or transferred; if forced, pseudonymize creator (`created_by_user_id = NULL`, label `[Deleted User]`) | **Preserve** (`created_by_user_id` preserved or pseudonymized on full account delete) | **Hard Delete** in `Purging` | Prevents team data loss |
 | **Workspace Ownership (`workspaces`)** | Workspace | Require **explicit ownership transfer** OR explicit workspace deletion before sole owner deletes account | N/A (`owner` cannot be casually removed without transfer) | Follow 5-stage `Grace Period` → `Purging` lifecycle | Eliminates accidental orphaned teams |
-| **`usage_events` & `audit_events`** | Workspace / Accounting | `user_id ON DELETE SET NULL` + store non-PII `actor_label = '[Deleted User]'`; keep aggregate token/cost & security trail | Keep immutable workspace accounting/audit rows | Purge all PII payloads; expire workspace audit/usage with workspace purge (or retain redacted platform billing summary if platform creds used) | Preserves financial/security accountability without PII |
+| **`usage_events`, `audit_events` & `security_audit_events`** | Workspace / Accounting | `user_id ON DELETE SET NULL` + non-PII `actor_label = '[Deleted User]'`; preserve durable `security_audit_events` | Keep immutable workspace accounting/audit rows | Workspace `audit_events` retained until workspace purge; `security_audit_events` retained across workspace purge with PII redaction | Preserves financial/security accountability without PII |
 
 ---
 
@@ -150,7 +151,7 @@ Only begins cleanly after Priority 0 is verified (and P1 schema foundations alig
 | Priority Group | Independent Acceptance Gate |
 | :--- | :--- |
 | **P0 Security & Correctness** | 12/12 new P0 regression tests fail prior to patch and pass after under `nexus_app` + `FORCE RLS`; `git grep`/Playwright confirm zero `viewer` errors, zero DNS pre-auth lookups, zero `undici.Agent` handle leaks, zero `NaN` comparator outcomes. |
-| **P1 Data Lifecycle & Ops** | Live backup/restore dry-run passes against a staging PG 17 database including anti-resurrection tombstone check; temp-chat TTL + orphan blob purge leave zero disk residue; sole-owner transfer + member removal + hybrid deletion tests pass; `EXPLAIN` verifies indexed queries; `/documentation` blocked unauthenticated in prod config. |
+| **P1 Data Lifecycle & Ops** | Live `pnpm db:backup` / `pnpm db:restore` dry-run verified on staging PG 17 (`16` FORCE RLS tables, `9` migrations, anti-resurrection zero resurrected users/workspaces); durable `FileDeletionLedger` + `0007`/`0008` forward+rollback verified; retention sweeper, sole-owner guard, `D-025` deletion, `/documentation` gate, `TRUST_PROXY`, account auth rate limits, and `X-NEXUS-CSRF`/Origin checks passing (`19 files / 82 tests` Vitest, `10/10` Playwright E2E). |
 | **P2 Completeness** | Two-user Playwright/API workflow verifies invitation → member role → private vs shared isolation → `allow_platform_credentials = false` denial → platform-admin opt-in enablement + quota auto-suspension → conversation Markdown/JSON export. |
 
 ---
