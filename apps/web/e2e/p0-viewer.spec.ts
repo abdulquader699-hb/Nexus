@@ -100,7 +100,7 @@ test.describe("NEXUS Phase 2.5 P0-01 — Viewer Role Non-Lockout", () => {
 
     // 1. Register Workspace Owner via an isolated context and create a readable project
     const ownerCtx = await browser.newContext();
-    const ownerHeaders = { Origin: "http://127.0.0.1:3000" };
+    const ownerHeaders = { Origin: "http://127.0.0.1:3000", "X-NEXUS-CSRF": "1" };
     const ownerSignUp = await ownerCtx.request.post("/api/v1/auth/sign-up/email", {
       headers: ownerHeaders,
       data: { name: "Owner User", email: ownerEmail, password },
