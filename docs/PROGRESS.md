@@ -1,6 +1,6 @@
 # NEXUS Implementation Progress
 
-> **Current Phase:** Post-Phase-2 Architecture Review (`fa69cc8`) · Master Blueprint Ready · Awaiting User Approval for Phase 2.5 Hardening / Phase 3  
+> **Current Phase:** Phase 2.5 Priority 0 Complete & Verified (`a761fd1`) · Priority 1 & 2 Pending Authorization  
 > **Last Updated:** 2026-12-09
 
 ## Phase Status Summary
@@ -15,5 +15,6 @@
 | 2 (Stage 4) | Fastify Intelligence API Routes (`apps/api`, `0003_credential_sharing_scope.sql`) | **Stage 4 Verified** (`717bb27`) | **Passed (`67/67` Vitest)** | N/A (API stage) | Credential sharing RLS, models/sync/probe, routes/limits, private branching conversations, SSE, attachments, OpenAPI examples & RPM/concurrency enforcement. |
 | 2 (Stage 5) | Intelligence Experience (`apps/web` Studio, Vault, Routing & Usage UI) | **Stage 5 Verified** (`fa69cc8`) | **Passed (`67/67` Vitest)** | **Passed (`8/8` Playwright)** | Responsive Intelligence workspace (`1440x900` & `390x844`), write-only credentials, SSE chat, branching, XHR attachments, Markdown/KaTeX & honest cost accounting. |
 | **Review** | Post-Phase-2 Architecture Review & Expanded Blueprint | **Blueprint Complete & Decisions Approved (`D-023`–`D-026`)** | N/A (Docs only) | N/A (Docs only) | Incorporated `D-023`–`D-026` + context/priority updates; authored Master Spec, Agent, IDE, Integration Center, Orchestration, Threat Model, Roadmap & Phase 2.5 Blueprint. |
-| **2.5** | Foundation Hardening & Multi-User Remediation | **Design Ready for Review ([PHASE_2_5_BLUEPRINT.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/PHASE_2_5_BLUEPRINT.md))** | Pending implementation auth | — | **P0:** 12 security/correctness fixes; **P1:** `D-025` hybrid deletion + tested backups/restores + indexes/checks; **P2:** invites, export, `D-024` opt-in platform credentials. |
+| **2.5 (P0)** | Priority 0 — Security & Correctness (`P0-01`..`P0-12`, migrations `0004`–`0006`) | **P0 Complete & Verified** (`03c41ad`..`a761fd1`) | **Passed (`74/74` Vitest)** | **Passed (`10/10` Playwright)** | Isolated commits `03c41ad`, `98ac45f`, `bac1ab1`, `0410288`, `ace5352`, `dc3dcc9`, `a761fd1`; PG 17 `nexus_app` RLS + rollback tests + `pnpm db:gc` verified. |
+| **2.5 (P1–P2)** | Priority 1 (Data Lifecycle, Backups, Indexes) & Priority 2 (Invites, Export, `D-024`) | **Pending Priority 1 Authorization ([PHASE_2_5_BLUEPRINT.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/PHASE_2_5_BLUEPRINT.md))** | Pending | — | `P25-Q1`–`P25-Q3` approved; waiting for user approval after Priority 0 review. |
 | 3–11 | Expanded Platform Roadmap ([docs/ROADMAP.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/ROADMAP.md)) | **Planned / Approved Direction** | — | — | Pulls `@nexus/project-context` into Phase 3–4 alongside Companion/Agents; moves showcase landing polish cleanly behind core functionality. |

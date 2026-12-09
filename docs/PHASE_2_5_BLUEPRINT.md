@@ -1,8 +1,8 @@
 # NEXUS Phase 2.5 — Foundation Hardening & Multi-User Remediation Blueprint
 
-> **Status:** **Design & Planning Only** (Authorized by `D-023`, `D-024`, `D-025`, `D-026`)  
-> **Baseline Commit:** `fa69cc8`  
-> **Authorization State:** Awaiting explicit approval of this blueprint before creating migrations or modifying source code.
+> **Status:** **Priority 0 Complete & Verified** · Priority 1 & Priority 2 Pending Authorization (`D-023`–`D-026`, `P25-Q1`–`P25-Q3`)  
+> **Code Baseline Preserved:** `fa69cc8` / Docs Baseline `e0b254d`  
+> **P0 Delivery Commits:** `03c41ad`, `98ac45f`, `bac1ab1`, `0410288`, `ace5352`, `dc3dcc9`, `a761fd1`
 
 ---
 
@@ -42,17 +42,22 @@ flowchart LR
 | **P0-12** | **Attachment & temporary conversation cleanup security** | Currently `is_temporary` conversations and abandoned uploaded attachments remain indefinitely (`conversations-routes.ts`), creating privacy leaks for users expecting ephemeral threads and filling disk quotas. Enforce temporary thread retention guarantees cleanly: mark `temporary_expires_at` (`NOW() + 24h` by default) + immediate explicit `"End Temporary Session"` purge (`DELETE`), reject reading expired temp chats (`404`), and purge disk blobs via `AttachmentStorage`. | **Links P0 cleanup hook to P1 lifecycle** | API + FS test: create temporary conversation + upload attachment → expire TTL / end session → `GET` returns `404` and `AttachmentStorage.exists()` returns `false`. |
 
 ### P0 Independent Verification & Acceptance Criteria
-- Every P0 item has an isolated Vitest / PostgreSQL 17 / Playwright regression test **failing before the fix and passing after**.
-- **P0 Exit Gate:** All 12 P0 regression tests pass under actual `nexus_app` (`NOBYPASSRLS`) role; zero `viewer` errors; zero `undici.Agent` leaks; zero DNS triggers on unauthorized `/credentials`; zero `NaN` route comparisons.
+- Every P0 item (`P0-01`..`P0-12`) has dedicated Vitest / PostgreSQL 17 `nexus_app` / Playwright regression tests verified passing across `17` Vitest files (`74/74` tests), `10/10` Playwright E2E checks (`desktop-chromium` `1440x900` + `mobile-chromium` `390x844`), and forward/rollback runs on migrations `0004`–`0006`.
+- **P0 Exit Gate (VERIFIED):** Zero viewer lockout errors (`P0-01`); member personal-credential sync/probe + workspace-sharing RLS isolation enforced (`P0-02`/`P0-03`, `98ac45f`); IPv6 Teredo/6to4/discard/TEST-NET CIDR blocks, `undici.Agent` dispatcher close hooks, `10 MiB`/`64 KiB` bounded external reads, and zero pre-auth DNS lookups (`P0-04`..`P0-06`, `bac1ab1`); zero `NaN` comparator defects, isolated post-completion DB finalization errors, lease-renewal & stream-slot invariants, `stream_slot_id` crash recovery, and inert `toolCalls` persistence (`P0-07`..`P0-09`, `0410288`); tenant-scoped `nexus_app` key rotation (`P0-10`, `ace5352`); segment-by-segment `lstat`/`realpath` symlink escape blocking and `REPO_ROOT`-anchored storage (`P0-11`, `dc3dcc9`); 24h sliding temporary-chat TTL, immediate `POST /conversations/:id/end-session` revocation, retryable `attachment_purge_queue` + `pnpm db:gc` (`P0-12`, `a761fd1`).
 
 ---
 
 ## 3. Priority 1 — Data Lifecycle, Schema Integrity & Operational Reliability
 
-### 3.1 Migration Strategy & Rollback (`0004_p0_p1_hardening.sql` & `0005_workspace_lifecycle.sql`)
+### 3.1 Migration Strategy & Rollback (Shipped P0 `0004`–`0006` + Planned P1 `0007+`)
 
-To preserve clean forward recovery and avoid mega-migrations:
-1. **`0004_p0_p1_hardening.sql`** (Unify Drizzle schema first in `packages/db/src/schema.ts` + `intelligence-schema.ts` + `drizzle.config.ts` so schema files match SQL 1:1):
+P0 schema fixes shipped independently with verified forward + rollback scripts under `packages/db/drizzle/`:
+- `0004_p0_model_scope_rls.sql` (+ `rollback/0004_rollback.sql`): `workspace_models`, `workspace_model_capability_evidence`, `provider_cooldowns`, and `model_routes` / `model_route_fallbacks` `sharing_scope` RLS & `WITH CHECK` policies.
+- `0005_p0_idempotency_slot_id.sql` (+ `rollback/0005_rollback.sql`): `chat_idempotency_records.stream_slot_id` (`ON DELETE SET NULL`).
+- `0006_p0_temp_chat_ttl.sql` (+ `rollback/0006_rollback.sql`): `conversations.temporary_expires_at`, `conversations.terminated_at`, partial indexes, and `attachment_purge_queue` (+ RLS) for bounded `runIntelligenceGarbageCollection` (`pnpm db:gc`).
+
+Remaining Priority 1 schema work (pending Priority 1 authorization) will extend into `0007+`:
+1. **`0007_p1_hardening.sql`** (Unify remaining indexes, `CHECK` constraints, and `D-025` user deletion FKs):
    - Tighten `workspace_models`, `workspace_model_capability_evidence`, `provider_cooldowns`, `model_route_fallbacks` RLS policies cleanly using parent `provider_credentials` ownership (`sharing_scope = 'workspace' OR created_by_user_id = current_user_id`).
    - Add missing composite indexes:
      - `usage_events(workspace_id, user_id, created_at)`
@@ -64,10 +69,10 @@ To preserve clean forward recovery and avoid mega-migrations:
    - Add `SQL CHECK` constraints for enum-like domains (`role`, `status`, `availability_state`, `router_mode`, `visibility`) and non-negative numeric bounds (`byte_size > 0`, `latency_ms >= 0`, `requests_per_* > 0`).
    - Add `conversations.temporary_expires_at` (`timestamptz`) and partial index for cleanup.
    - Replace the 6 blocking `ON DELETE RESTRICT` user FKs carefully per **`D-025` Hybrid Ownership Model** (see Section 5 below).
-2. **`0005_workspace_lifecycle.sql`**:
+2. **`0008_p1_workspace_lifecycle.sql`**:
    - Add workspace deletion state columns (`lifecycle_state`, `deletion_requested_at`, `grace_expires_at`, `deletion_requested_by_user_id`) + `deleted_user_tombstones` / pseudonymization support + `purged_blobs_outbox` (transactional outbox guaranteeing disk/object cleanup even across crashes).
 3. **Rollback Strategy (PostgreSQL 17):**
-   - Every forward migration includes an accompanying documented downgrade checklist (`infra/migrations/rollback/0004_rollback.sql`, `0005_rollback.sql`) tested inside an isolated disposable test DB/schema snapshot, plus mandatory **pre-migration `pg_dump --format=custom`** snapshot before running `db:migrate` on any persistent volume.
+   - Every forward migration includes an accompanying documented downgrade script (`packages/db/drizzle/rollback/0007_rollback.sql`, `0008_rollback.sql`) tested inside a disposable PG 17 database, plus mandatory **pre-migration `pg_dump --format=custom`** snapshot before running `db:migrate` on any persistent volume.
 
 ### 3.2 Backup & Restore Procedures (Tested Deliverable — Not Docs-Only)
 - Create `infra/scripts/backup.mjs` & `infra/scripts/restore.mjs` (or package scripts `db:backup`, `db:restore`, `db:verify-backup`):
@@ -150,8 +155,8 @@ Only begins cleanly after Priority 0 is verified (and P1 schema foundations alig
 
 ---
 
-## 8. Unresolved Decisions Requiring Explicit User Approval Before Implementation
+## 8. Decision Status (Approved Conditions for Priority 1 & Priority 2)
 
-1. **P25-Q1 — Platform Administrator Designation (`D-024`):** Should platform-level administrators (authorized to manage `NEXUS_PLATFORM_*` policies and global catalog curation) be designated via (A) an explicit environment allowlist (`NEXUS_PLATFORM_ADMIN_EMAILS` / `USER_IDS`) paired with a `platform_role` column, OR (B) a CLI/migration bootstrap seeding an explicit `platform_role = 'platform_admin'` on your owner account? *(Recommendation: (A) explicit env allowlist verified server-side + DB `platform_role`, failing closed if unset.)*
-2. **P25-Q2 — Workspace Deletion Grace Period & Temp Chat TTL Defaults (`D-025` / `P0-12`):** Approve default **`14 days`** recovery grace period for `Deletion Requested → Purging` (with instant override for test/empty workspaces) and default **`24 hours`** inactivity expiration for `is_temporary = true` conversations (plus immediate `"End Session"` wipe button in UI)?
-3. **P25-Q3 — Async Purge Execution Timing in Phase 2.5 vs Phase 3 (`apps/worker`):** Since `apps/worker` (`pg-boss`) is scoped for Phase 3, in Phase 2.5 should `Purging` / orphan-blob GC run via an **in-process periodic fast cleanup task + CLI command (`pnpm db:gc`)** inside `@nexus/api` / `@nexus/db`, keeping total running OS processes unchanged (`<= 2` dev processes) until Phase 3 introduces `apps/worker`? *(Recommendation: Yes — keeps the 16 GB RAM envelope lean while cleanly preparing `purged_blobs_outbox` for `pg-boss` in Phase 3.)*
+1. **P25-Q1 — Platform Administrator Designation (`D-024`): APPROVED WITH CONDITIONS.** Combination of DB `platform_role` + server-side `NEXUS_PLATFORM_ADMIN_USER_IDS` allowlist (verified-email bootstrap only; fail closed when empty; never grantable via ordinary workspace APIs).
+2. **P25-Q2 — Workspace Deletion Grace Period & Temp Chat TTL (`D-025` / `P0-12`): APPROVED.** Default **`14 days`** workspace deletion recovery grace period; default **`24 hours`** inactivity expiration for `is_temporary = true` conversations + immediate `"End Session"` revocation (shipped in `P0-12` / `a761fd1`).
+3. **P25-Q3 — Async Purge Execution Timing: APPROVED WITH CONDITIONS.** Lightweight concurrency-safe periodic sweeper inside `@nexus/api` + `pnpm db:gc` CLI using PostgreSQL advisory locks (`0x4e580004, 1`), bounded batches, and retryable queue shipped in `P0-12` for attachment/temp cleanup, ready to generalize to `D-025` workspace purge in P1 and `apps/worker` in Phase 3.
