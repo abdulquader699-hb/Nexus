@@ -6,12 +6,17 @@ import {
   createDbClient,
   createDbPool,
   createWorkspaceWithDefaults,
+  modelRouteFallbacks,
+  modelRoutes,
+  providerCooldowns,
   providerCredentials,
   runMigrations,
   seedGlobalModelCatalog,
   user,
   withWorkspaceScope,
   workspaceMembers,
+  workspaceModelCapabilityEvidence,
+  workspaceModels,
   type NexusDatabase,
 } from "@nexus/db";
 import { DeterministicTestAdapter } from "@nexus/provider-adapters";
@@ -177,5 +182,261 @@ describe.skipIf(!dbUrl)("Model Registry Stage 2 PostgreSQL 17 integration & isol
 
     const afterProbe = await listWorkspaceModels(appDb, { workspaceId: wsA.id, userId: memberA });
     expect(afterProbe[0]!.availabilityState).toBe("verified");
+  });
+
+  it("enforces P0-02 personal credential sync/probe authorization & P0-03 RLS sharing_scope containment under nexus_app", async () => {
+    const suffix = randomBytes(4).toString("hex");
+    const ownerId = `p03-owner-${suffix}`;
+    const memberId = `p03-mem-${suffix}`;
+    const viewerId = `p03-view-${suffix}`;
+
+    await adminDb.insert(user).values([
+      { id: ownerId, name: "Owner", email: `${ownerId}@nexus.local`, emailVerified: true },
+      { id: memberId, name: "Member", email: `${memberId}@nexus.local`, emailVerified: true },
+      { id: viewerId, name: "Viewer", email: `${viewerId}@nexus.local`, emailVerified: true },
+    ]);
+
+    const ws = await createWorkspaceWithDefaults(appDb, {
+      name: `P03 Scope Workspace ${suffix}`,
+      ownerUserId: ownerId,
+    });
+    await adminDb.insert(workspaceMembers).values([
+      { workspaceId: ws.id, userId: memberId, role: "member" },
+      { workspaceId: ws.id, userId: viewerId, role: "viewer" },
+    ]);
+
+    const cipher = new CredentialCipher({ activeKeyVersion: 1, keys: { 1: randomBytes(32) } });
+    const personalCredId = randomUUID();
+    const workspaceCredId = randomUUID();
+    const encPersonal = cipher.encrypt("sk-personal", {
+      workspaceId: ws.id,
+      credentialId: personalCredId,
+      providerKey: "test_adapter",
+    });
+    const encWorkspace = cipher.encrypt("sk-shared", {
+      workspaceId: ws.id,
+      credentialId: workspaceCredId,
+      providerKey: "test_adapter",
+    });
+    await adminDb.insert(providerCredentials).values([
+      {
+        id: personalCredId,
+        workspaceId: ws.id,
+        providerKey: "test_adapter",
+        nickname: "Member Personal Cred",
+        sharingScope: "personal",
+        encryptedSecret: encPersonal.encryptedSecret,
+        encryptionVersion: 1,
+        keyVersion: 1,
+        keyFingerprint: encPersonal.keyFingerprint,
+        createdByUserId: memberId,
+      },
+      {
+        id: workspaceCredId,
+        workspaceId: ws.id,
+        providerKey: "test_adapter",
+        nickname: "Admin Shared Cred",
+        sharingScope: "workspace",
+        encryptedSecret: encWorkspace.encryptedSecret,
+        encryptionVersion: 1,
+        keyVersion: 1,
+        keyFingerprint: encWorkspace.keyFingerprint,
+        createdByUserId: ownerId,
+      },
+    ]);
+
+    const adapter = new DeterministicTestAdapter();
+    let discoverCalls = 0;
+    const spiedAdapter = Object.assign(
+      Object.create(adapter) as DeterministicTestAdapter,
+      {
+        discoverModels: async (
+          ctx: Parameters<typeof adapter.discoverModels>[0],
+          sig?: AbortSignal
+        ) => {
+          discoverCalls += 1;
+          return adapter.discoverModels(ctx, sig);
+        },
+      }
+    );
+
+    const syncFixture = {
+      apiKey: "sk-test",
+      testFixture: {
+        models: [
+          {
+            providerKey: "test_adapter" as const,
+            externalModelId: "test/personal-only-model",
+            displayName: "Personal Model",
+            version: null,
+            contextWindow: null,
+            pricingMetadata: null,
+            metadataCapabilities: [],
+          },
+        ],
+      },
+    };
+
+    // Member attempting to sync workspace-shared cred must fail BEFORE calling adapter discovery
+    await expect(
+      syncWorkspaceModels(appDb, {
+        workspaceId: ws.id,
+        userId: memberId,
+        credentialId: workspaceCredId,
+        adapter: spiedAdapter,
+        authContext: syncFixture,
+      })
+    ).rejects.toThrow(/requires admin/i);
+    expect(discoverCalls).toBe(0);
+
+    // Owner/admin attempting to sync member's personal cred is rejected by RLS (not found) before discovery
+    await expect(
+      syncWorkspaceModels(appDb, {
+        workspaceId: ws.id,
+        userId: ownerId,
+        credentialId: personalCredId,
+        adapter: spiedAdapter,
+        authContext: syncFixture,
+      })
+    ).rejects.toThrow(/not found/i);
+    expect(discoverCalls).toBe(0);
+
+    // Member CAN sync and probe their own personal credential
+    const syncMember = await syncWorkspaceModels(appDb, {
+      workspaceId: ws.id,
+      userId: memberId,
+      credentialId: personalCredId,
+      adapter: spiedAdapter,
+      authContext: syncFixture,
+    });
+    expect(syncMember.syncedCount).toBe(1);
+    expect(discoverCalls).toBe(1);
+
+    const memberModels = await listWorkspaceModels(appDb, { workspaceId: ws.id, userId: memberId });
+    expect(memberModels).toHaveLength(1);
+    const personalModelId = memberModels[0]!.id;
+
+    // Owner in same workspace MUST NOT see member's personal model (RLS enforced at PostgreSQL layer!)
+    const ownerModels = await listWorkspaceModels(appDb, { workspaceId: ws.id, userId: ownerId });
+    expect(ownerModels).toHaveLength(0);
+
+    // Viewer blocked across model APIs
+    await expect(
+      listWorkspaceModels(appDb, { workspaceId: ws.id, userId: viewerId })
+    ).rejects.toThrow(/insufficient/i);
+
+    // Insert a cooldown tied to member's personal cred under member RLS context
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: memberId, minimumRole: "member" },
+      async ({ tx }) => {
+        await tx.insert(providerCooldowns).values({
+          workspaceId: ws.id,
+          credentialId: personalCredId,
+          scopeKey: "provider:test_adapter",
+          reasonCode: "rate_limited",
+          cooldownUntil: new Date(Date.now() + 60_000),
+          retryAfterSeconds: 60,
+        });
+      }
+    );
+
+    // Direct PostgreSQL nexus_app RLS isolation checks for Owner (another user in SAME workspace):
+    // 0 rows from workspace_models, workspace_model_capability_evidence, and provider_cooldowns!
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: ownerId, minimumRole: "admin" },
+      async ({ tx }) => {
+        const wmRows = await tx.select().from(workspaceModels);
+        const evRows = await tx.select().from(workspaceModelCapabilityEvidence);
+        const cdRows = await tx.select().from(providerCooldowns);
+        expect(wmRows).toHaveLength(0);
+        expect(evRows).toHaveLength(0);
+        expect(cdRows).toHaveLength(0);
+      }
+    );
+
+    // Member CAN probe their own personal model; live_probe preserved across subsequent metadata sync
+    const probed = await probeWorkspaceModel(appDb, {
+      workspaceId: ws.id,
+      userId: memberId,
+      workspaceModelId: personalModelId,
+      adapter: spiedAdapter,
+      authContext: {},
+      capabilitiesToProbe: ["streaming"],
+    });
+    expect(probed.find((e) => e.capability === "streaming")?.state).toBe("supported");
+
+    // Admin CANNOT probe member's personal model
+    await expect(
+      probeWorkspaceModel(appDb, {
+        workspaceId: ws.id,
+        userId: ownerId,
+        workspaceModelId: personalModelId,
+        adapter: spiedAdapter,
+        authContext: {},
+      })
+    ).rejects.toThrow(/not found/i);
+
+    // PostgreSQL RLS WITH CHECK rejects binding a personal model into workspace model_routes or fallbacks
+    async function expectPgRlsRejection(fn: () => Promise<unknown>): Promise<void> {
+      let caught: unknown;
+      try {
+        await fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeTruthy();
+      const pgCause = (caught as { cause?: { code?: string; message?: string } })?.cause;
+      expect(pgCause?.code).toBe("42501");
+      expect(pgCause?.message ?? "").toMatch(/row-level security/i);
+    }
+
+    await expectPgRlsRejection(() =>
+      withWorkspaceScope(
+        appDb,
+        { workspaceId: ws.id, userId: memberId, minimumRole: "member" },
+        async ({ tx }) => {
+          await tx.insert(modelRoutes).values({
+            workspaceId: ws.id,
+            taskCategory: "general",
+            routerMode: "auto",
+            preferredModelId: personalModelId,
+          });
+        }
+      )
+    );
+
+    const routeRow = await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: ownerId, minimumRole: "admin" },
+      async ({ tx }) => {
+        const [r] = await tx
+          .insert(modelRoutes)
+          .values({
+            workspaceId: ws.id,
+            taskCategory: "general",
+            routerMode: "auto",
+            preferredModelId: null,
+          })
+          .returning({ id: modelRoutes.id });
+        return r!;
+      }
+    );
+
+    await expectPgRlsRejection(() =>
+      withWorkspaceScope(
+        appDb,
+        { workspaceId: ws.id, userId: memberId, minimumRole: "member" },
+        async ({ tx }) => {
+          await tx.insert(modelRouteFallbacks).values({
+            workspaceId: ws.id,
+            routeId: routeRow.id,
+            workspaceModelId: personalModelId,
+            priorityOrder: 1,
+          });
+        }
+      )
+    );
   });
 });

@@ -235,8 +235,7 @@ export function registerModelsAndRoutingRoutes(
 
           return Array.from(byProvider.entries()).map(([providerKey, info]) => {
             const activeCooldownCount = cooldowns.filter(
-              (cd) =>
-                info.credIds.has(cd.credentialId) || cd.scopeKey === `provider:${providerKey}`
+              (cd) => info.credIds.has(cd.credentialId)
             ).length;
             return {
               providerKey,
@@ -318,8 +317,8 @@ export function registerModelsAndRoutingRoutes(
       const sess = await ctx.requireSession(request);
       const credRow = await withWorkspaceScope(
         ctx.db,
-        { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "admin" },
-        async ({ tx, workspaceId }) => {
+        { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
+        async ({ tx, workspaceId, role, userId }) => {
           const [found] = await tx
             .select()
             .from(providerCredentials)
@@ -331,6 +330,16 @@ export function registerModelsAndRoutingRoutes(
             )
             .limit(1);
           if (!found) {
+            throw new HttpError(404, "CREDENTIAL_NOT_FOUND", "Provider credential not found.");
+          }
+          if (found.sharingScope === "workspace" && role !== "owner" && role !== "admin") {
+            throw new HttpError(
+              403,
+              "FORBIDDEN",
+              "Workspace-shared credential model sync requires admin or owner role."
+            );
+          }
+          if (found.sharingScope === "personal" && found.createdByUserId !== userId) {
             throw new HttpError(404, "CREDENTIAL_NOT_FOUND", "Provider credential not found.");
           }
           return found;
@@ -391,11 +400,24 @@ export function registerModelsAndRoutingRoutes(
       const sess = await ctx.requireSession(request);
       const modelRow = await withWorkspaceScope(
         ctx.db,
-        { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "admin" },
-        async ({ tx, workspaceId }) => {
+        { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
+        async ({ tx, workspaceId, role, userId }) => {
           const [found] = await tx
-            .select()
+            .select({
+              id: workspaceModels.id,
+              credentialId: workspaceModels.credentialId,
+              providerKey: workspaceModels.providerKey,
+              sharingScope: providerCredentials.sharingScope,
+              createdByUserId: providerCredentials.createdByUserId,
+            })
             .from(workspaceModels)
+            .innerJoin(
+              providerCredentials,
+              and(
+                eq(providerCredentials.workspaceId, workspaceModels.workspaceId),
+                eq(providerCredentials.id, workspaceModels.credentialId)
+              )
+            )
             .where(
               and(
                 eq(workspaceModels.workspaceId, workspaceId),
@@ -404,6 +426,16 @@ export function registerModelsAndRoutingRoutes(
             )
             .limit(1);
           if (!found) {
+            throw new HttpError(404, "MODEL_NOT_FOUND", "Workspace model not found.");
+          }
+          if (found.sharingScope === "workspace" && role !== "owner" && role !== "admin") {
+            throw new HttpError(
+              403,
+              "FORBIDDEN",
+              "Workspace-shared model probe requires admin or owner role."
+            );
+          }
+          if (found.sharingScope === "personal" && found.createdByUserId !== userId) {
             throw new HttpError(404, "MODEL_NOT_FOUND", "Workspace model not found.");
           }
           return found;
@@ -427,6 +459,10 @@ export function registerModelsAndRoutingRoutes(
         authContext: {
           apiKey: decrypted.apiKey,
           baseUrl: decrypted.baseUrl ?? undefined,
+          testFixture:
+            modelRow.providerKey === "test_adapter" && ctx.testConnectionFixtureResolver
+              ? ctx.testConnectionFixtureResolver(modelRow.credentialId)
+              : undefined,
         },
       });
 
@@ -462,8 +498,44 @@ export function registerModelsAndRoutingRoutes(
       const sess = await ctx.requireSession(request);
       const saved = await withWorkspaceScope(
         ctx.db,
-        { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "admin" },
-        async ({ tx, workspaceId, userId }) => {
+        { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
+        async ({ tx, workspaceId, role, userId }) => {
+          const [existingModel] = await tx
+            .select({
+              id: workspaceModels.id,
+              sharingScope: providerCredentials.sharingScope,
+              createdByUserId: providerCredentials.createdByUserId,
+            })
+            .from(workspaceModels)
+            .innerJoin(
+              providerCredentials,
+              and(
+                eq(providerCredentials.workspaceId, workspaceModels.workspaceId),
+                eq(providerCredentials.id, workspaceModels.credentialId)
+              )
+            )
+            .where(
+              and(
+                eq(workspaceModels.workspaceId, workspaceId),
+                eq(workspaceModels.id, request.params.workspaceModelId)
+              )
+            )
+            .limit(1);
+
+          if (!existingModel) {
+            throw new HttpError(404, "MODEL_NOT_FOUND", "Workspace model not found.");
+          }
+          if (existingModel.sharingScope === "workspace" && role !== "owner" && role !== "admin") {
+            throw new HttpError(
+              403,
+              "FORBIDDEN",
+              "Workspace-shared model availability updates require admin or owner role."
+            );
+          }
+          if (existingModel.sharingScope === "personal" && existingModel.createdByUserId !== userId) {
+            throw new HttpError(404, "MODEL_NOT_FOUND", "Workspace model not found.");
+          }
+
           const [updated] = await tx
             .update(workspaceModels)
             .set({
@@ -605,17 +677,25 @@ export function registerModelsAndRoutingRoutes(
             const validRows = await tx
               .select({ id: workspaceModels.id })
               .from(workspaceModels)
+              .innerJoin(
+                providerCredentials,
+                and(
+                  eq(providerCredentials.workspaceId, workspaceModels.workspaceId),
+                  eq(providerCredentials.id, workspaceModels.credentialId)
+                )
+              )
               .where(
                 and(
                   eq(workspaceModels.workspaceId, workspaceId),
-                  inArray(workspaceModels.id, uniqueCheck)
+                  inArray(workspaceModels.id, uniqueCheck),
+                  eq(providerCredentials.sharingScope, "workspace")
                 )
               );
             if (validRows.length !== uniqueCheck.length) {
               throw new HttpError(
                 400,
                 "INVALID_ROUTE_MODEL",
-                "Preferred or fallback model ID does not exist in this workspace."
+                "Preferred or fallback model ID does not exist or is not a workspace-shared model."
               );
             }
           }

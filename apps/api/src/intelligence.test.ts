@@ -367,6 +367,74 @@ describe("Stage 4 Fastify Intelligence API Routes, Security, SSE, Attachments & 
       );
       expect(dbCred?.lastErrorMessage ?? "").not.toContain("ws-shared-secret-abcdef");
 
+      // P0-02: member CAN sync, probe, and toggle availability on their own enabled personal credential;
+      // admin/owner in same workspace MUST NOT access or route-bind member's personal model
+      const memberSyncPersonal = await app.inject({
+        method: "POST",
+        url: `/api/v1/workspaces/${wsId}/models/sync`,
+        headers: { cookie: memberCookie },
+        payload: { credentialId: personalCredId },
+      });
+      expect(memberSyncPersonal.statusCode).toBe(200);
+      expect(memberSyncPersonal.json().syncedCount).toBe(2);
+
+      const memberPersonalModels = await app.inject({
+        method: "GET",
+        url: `/api/v1/workspaces/${wsId}/models`,
+        headers: { cookie: memberCookie },
+      });
+      expect(memberPersonalModels.statusCode).toBe(200);
+      const personalAlpha = (
+        memberPersonalModels.json().items as Array<{ id: string; credentialId: string }>
+      ).find((m) => m.credentialId === personalCredId)!;
+      expect(personalAlpha).toBeDefined();
+
+      const memberProbePersonal = await app.inject({
+        method: "POST",
+        url: `/api/v1/workspaces/${wsId}/models/${personalAlpha.id}/probe`,
+        headers: { cookie: memberCookie },
+        payload: { capabilities: ["streaming"] },
+      });
+      expect(memberProbePersonal.statusCode).toBe(200);
+
+      const memberPatchPersonal = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/workspaces/${wsId}/models/${personalAlpha.id}`,
+        headers: { cookie: memberCookie },
+        payload: { availabilityState: "deprecated" },
+      });
+      expect(memberPatchPersonal.statusCode).toBe(200);
+      expect(memberPatchPersonal.json().availabilityState).toBe("deprecated");
+
+      // Owner/admin CANNOT view, probe, patch, or route-bind member's personal model
+      const ownerViewPersonalProbe = await app.inject({
+        method: "POST",
+        url: `/api/v1/workspaces/${wsId}/models/${personalAlpha.id}/probe`,
+        headers: { cookie: ownerCookie },
+        payload: { capabilities: ["streaming"] },
+      });
+      expect(ownerViewPersonalProbe.statusCode).toBe(404);
+
+      const ownerPatchPersonal = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/workspaces/${wsId}/models/${personalAlpha.id}`,
+        headers: { cookie: ownerCookie },
+        payload: { availabilityState: "verified" },
+      });
+      expect(ownerPatchPersonal.statusCode).toBe(404);
+
+      const bindPersonalRoute = await app.inject({
+        method: "PUT",
+        url: `/api/v1/workspaces/${wsId}/routes/general`,
+        headers: { cookie: ownerCookie },
+        payload: {
+          routerMode: "auto",
+          preferredModelId: personalAlpha.id,
+          fallbackModelIds: [],
+        },
+      });
+      expect(bindPersonalRoute.statusCode).toBe(400);
+
       // PATCH toggling isEnabled + omitted secret preserves encrypted secret; delete removes personal cred
       const patchRes = await app.inject({
         method: "PATCH",
@@ -453,6 +521,39 @@ describe("Stage 4 Fastify Intelligence API Routes, Security, SSE, Attachments & 
       payload: { routerMode: "manual", selectedModelId: alpha.id, streaming: true },
     });
     expect(resolveBeforeProbe.statusCode).toBe(400);
+
+    // Member and viewer CANNOT sync, probe, or toggle workspace-shared models
+    const memberSyncShared = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/models/sync`,
+      headers: { cookie: memberCookie },
+      payload: { credentialId: credId },
+    });
+    expect(memberSyncShared.statusCode).toBe(403);
+
+    const viewerSyncShared = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/models/sync`,
+      headers: { cookie: viewerCookie },
+      payload: { credentialId: credId },
+    });
+    expect(viewerSyncShared.statusCode).toBe(403);
+
+    const memberProbeShared = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/models/${alpha.id}/probe`,
+      headers: { cookie: memberCookie },
+      payload: { capabilities: ["streaming"] },
+    });
+    expect(memberProbeShared.statusCode).toBe(403);
+
+    const viewerProbeShared = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/models/${alpha.id}/probe`,
+      headers: { cookie: viewerCookie },
+      payload: { capabilities: ["streaming"] },
+    });
+    expect(viewerProbeShared.statusCode).toBe(403);
 
     // Explicit probe marks streaming as verified/supported
     const probeRes = await app.inject({

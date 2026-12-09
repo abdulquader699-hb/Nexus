@@ -184,8 +184,10 @@ export async function listWorkspaceModels(
 }
 
 /**
- * Synchronizes workspace models strictly when explicitly invoked by an authorized admin/owner.
- * Never infers capabilities from model names or unverified global catalog rows.
+ * Synchronizes workspace models explicitly:
+ * - Workspace-shared credentials require admin/owner role.
+ * - Personal credentials may be synced only by their owner (member+).
+ * Never calls provider discovery before authorization, and never infers capabilities from names.
  */
 export async function syncWorkspaceModels(
   db: NexusDatabase,
@@ -198,15 +200,18 @@ export async function syncWorkspaceModels(
     signal?: AbortSignal;
   }
 ): Promise<{ syncedCount: number }> {
-  // Fetch live models first outside the DB lock/transaction to avoid holding PG tx open across network calls
-  const discovered = await params.adapter.discoverModels(params.authContext, params.signal);
-
-  return withWorkspaceScope(
+  // Authorize workspace membership, role, and credential sharing_scope BEFORE external discovery
+  const targetCred = await withWorkspaceScope(
     db,
-    { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "admin" },
-    async ({ tx, workspaceId }) => {
+    { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
+    async ({ tx, workspaceId, role, userId }) => {
       const [cred] = await tx
-        .select({ id: providerCredentials.id, providerKey: providerCredentials.providerKey })
+        .select({
+          id: providerCredentials.id,
+          providerKey: providerCredentials.providerKey,
+          sharingScope: providerCredentials.sharingScope,
+          createdByUserId: providerCredentials.createdByUserId,
+        })
         .from(providerCredentials)
         .where(
           and(
@@ -221,6 +226,51 @@ export async function syncWorkspaceModels(
       }
       if (cred.providerKey !== params.adapter.providerKey) {
         throw new Error("Adapter providerKey does not match credential providerKey.");
+      }
+      if (cred.sharingScope === "workspace" && role !== "owner" && role !== "admin") {
+        throw new Error("Workspace-shared model sync requires admin or owner role.");
+      }
+      if (cred.sharingScope === "personal" && cred.createdByUserId !== userId) {
+        throw new Error("Personal credential model sync is restricted to the credential owner.");
+      }
+      return cred;
+    }
+  );
+
+  // Fetch live models outside the DB transaction so connections are not held open across network calls
+  const discovered = await params.adapter.discoverModels(params.authContext, params.signal);
+
+  return withWorkspaceScope(
+    db,
+    { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
+    async ({ tx, workspaceId, role, userId }) => {
+      const [cred] = await tx
+        .select({
+          id: providerCredentials.id,
+          providerKey: providerCredentials.providerKey,
+          sharingScope: providerCredentials.sharingScope,
+          createdByUserId: providerCredentials.createdByUserId,
+        })
+        .from(providerCredentials)
+        .where(
+          and(
+            eq(providerCredentials.workspaceId, workspaceId),
+            eq(providerCredentials.id, targetCred.id)
+          )
+        )
+        .limit(1);
+
+      if (!cred) {
+        throw new Error("Credential not found in workspace.");
+      }
+      if (cred.providerKey !== params.adapter.providerKey) {
+        throw new Error("Adapter providerKey does not match credential providerKey.");
+      }
+      if (cred.sharingScope === "workspace" && role !== "owner" && role !== "admin") {
+        throw new Error("Workspace-shared model sync requires admin or owner role.");
+      }
+      if (cred.sharingScope === "personal" && cred.createdByUserId !== userId) {
+        throw new Error("Personal credential model sync is restricted to the credential owner.");
       }
 
       const catalogRows = await tx
@@ -270,16 +320,32 @@ export async function syncWorkspaceModels(
 
         if (!upserted) continue;
 
+        const existingEvidence = await tx
+          .select({
+            capability: workspaceModelCapabilityEvidence.capability,
+            verificationMethod: workspaceModelCapabilityEvidence.verificationMethod,
+          })
+          .from(workspaceModelCapabilityEvidence)
+          .where(
+            and(
+              eq(workspaceModelCapabilityEvidence.workspaceId, workspaceId),
+              eq(workspaceModelCapabilityEvidence.workspaceModelId, upserted.id)
+            )
+          );
+        const existingMethodByCap = new Map(
+          existingEvidence.map((e) => [e.capability, e.verificationMethod])
+        );
+
         const metaByCap = new Map(
           item.metadataCapabilities.map((cap) => [cap.capability, cap])
         );
 
         for (const capName of ALL_CAPABILITIES) {
           const fromApi = metaByCap.get(capName);
+          const existingMethod = existingMethodByCap.get(capName);
           if (fromApi) {
-            await tx
-              .insert(workspaceModelCapabilityEvidence)
-              .values({
+            if (!existingMethod) {
+              await tx.insert(workspaceModelCapabilityEvidence).values({
                 workspaceId,
                 workspaceModelId: upserted.id,
                 capability: capName,
@@ -288,18 +354,26 @@ export async function syncWorkspaceModels(
                 evidenceSummary: fromApi.evidenceSummary,
                 verifiedAt: fromApi.verifiedAt ? new Date(fromApi.verifiedAt) : new Date(),
                 measuredLatencyMs: fromApi.measuredLatencyMs,
-              })
-              .onConflictDoUpdate({
-                target: [
-                  workspaceModelCapabilityEvidence.workspaceId,
-                  workspaceModelCapabilityEvidence.workspaceModelId,
-                  workspaceModelCapabilityEvidence.capability,
-                ],
-                // Do not overwrite an existing live_probe verification with lower-tier metadata
-                set: {
-                  updatedAt: new Date(),
-                },
               });
+            } else if (existingMethod !== "live_probe") {
+              await tx
+                .update(workspaceModelCapabilityEvidence)
+                .set({
+                  state: fromApi.state,
+                  verificationMethod: fromApi.verificationMethod,
+                  evidenceSummary: fromApi.evidenceSummary,
+                  verifiedAt: fromApi.verifiedAt ? new Date(fromApi.verifiedAt) : new Date(),
+                  measuredLatencyMs: fromApi.measuredLatencyMs,
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(workspaceModelCapabilityEvidence.workspaceId, workspaceId),
+                    eq(workspaceModelCapabilityEvidence.workspaceModelId, upserted.id),
+                    eq(workspaceModelCapabilityEvidence.capability, capName)
+                  )
+                );
+            }
           } else {
             await tx
               .insert(workspaceModelCapabilityEvidence)
@@ -352,18 +426,27 @@ export async function probeWorkspaceModel(
     signal?: AbortSignal;
   }
 ): Promise<CapabilityEvidenceDto[]> {
-  // Confirm workspace model ownership before running external probe
+  // Confirm workspace model ownership and sharing_scope authorization before running external probe
   const target = await withWorkspaceScope(
     db,
-    { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "admin" },
-    async ({ tx, workspaceId }) => {
+    { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
+    async ({ tx, workspaceId, role, userId }) => {
       const [row] = await tx
         .select({
           id: workspaceModels.id,
           providerKey: workspaceModels.providerKey,
           externalModelId: workspaceModels.externalModelId,
+          sharingScope: providerCredentials.sharingScope,
+          createdByUserId: providerCredentials.createdByUserId,
         })
         .from(workspaceModels)
+        .innerJoin(
+          providerCredentials,
+          and(
+            eq(providerCredentials.workspaceId, workspaceModels.workspaceId),
+            eq(providerCredentials.id, workspaceModels.credentialId)
+          )
+        )
         .where(
           and(
             eq(workspaceModels.workspaceId, workspaceId),
@@ -372,6 +455,12 @@ export async function probeWorkspaceModel(
         )
         .limit(1);
       if (!row) throw new Error("Workspace model not found.");
+      if (row.sharingScope === "workspace" && role !== "owner" && role !== "admin") {
+        throw new Error("Workspace-shared model probe requires admin or owner role.");
+      }
+      if (row.sharingScope === "personal" && row.createdByUserId !== userId) {
+        throw new Error("Personal model probe is restricted to the credential owner.");
+      }
       return row;
     }
   );
@@ -391,8 +480,37 @@ export async function probeWorkspaceModel(
 
   return withWorkspaceScope(
     db,
-    { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "admin" },
-    async ({ tx, workspaceId }) => {
+    { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
+    async ({ tx, workspaceId, role, userId }) => {
+      const [verifyModel] = await tx
+        .select({
+          id: workspaceModels.id,
+          sharingScope: providerCredentials.sharingScope,
+          createdByUserId: providerCredentials.createdByUserId,
+        })
+        .from(workspaceModels)
+        .innerJoin(
+          providerCredentials,
+          and(
+            eq(providerCredentials.workspaceId, workspaceModels.workspaceId),
+            eq(providerCredentials.id, workspaceModels.credentialId)
+          )
+        )
+        .where(
+          and(
+            eq(workspaceModels.workspaceId, workspaceId),
+            eq(workspaceModels.id, target.id)
+          )
+        )
+        .limit(1);
+      if (!verifyModel) throw new Error("Workspace model not found.");
+      if (verifyModel.sharingScope === "workspace" && role !== "owner" && role !== "admin") {
+        throw new Error("Workspace-shared model probe requires admin or owner role.");
+      }
+      if (verifyModel.sharingScope === "personal" && verifyModel.createdByUserId !== userId) {
+        throw new Error("Personal model probe is restricted to the credential owner.");
+      }
+
       for (const ev of report.evidence) {
         await tx
           .insert(workspaceModelCapabilityEvidence)

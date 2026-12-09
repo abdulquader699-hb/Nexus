@@ -340,6 +340,32 @@ export function ProvidersAndModelsPanel({
     }
   }
 
+  const credById = React.useMemo(
+    () => new Map(credentials.map((c) => [c.id, c])),
+    [credentials]
+  );
+
+  const canManageModel = React.useCallback(
+    (m: WorkspaceModelWithGovernance) => {
+      const cred = credById.get(m.credentialId);
+      if (cred?.sharingScope === "personal") {
+        return cred.createdByUserId === userId;
+      }
+      return isAdminOrOwner;
+    },
+    [credById, isAdminOrOwner, userId]
+  );
+
+  const canManageAnyModel = React.useMemo(
+    () => isAdminOrOwner || models.some((m) => canManageModel(m)),
+    [canManageModel, isAdminOrOwner, models]
+  );
+
+  const workspaceSharedModels = React.useMemo(
+    () => models.filter((m) => credById.get(m.credentialId)?.sharingScope === "workspace"),
+    [credById, models]
+  );
+
   if (!canUseMemberFeatures) {
     return (
       <div className="mx-auto max-w-4xl space-y-6 p-4 sm:p-6">
@@ -785,11 +811,13 @@ export function ProvidersAndModelsPanel({
                   <th className="py-2 pr-3 font-medium">Availability</th>
                   <th className="py-2 pr-3 font-medium">Context</th>
                   <th className="py-2 pr-3 font-medium">Capabilities</th>
-                  {isAdminOrOwner ? <th className="py-2 text-right font-medium">Verify</th> : null}
+                  {canManageAnyModel ? <th className="py-2 text-right font-medium">Verify</th> : null}
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--nexus-border)]/70">
-                {models.map((m) => (
+                {models.map((m) => {
+                  const canEditModel = canManageModel(m);
+                  return (
                   <tr key={m.id}>
                     <td className="py-2.5 pr-3 align-top">
                       <div className="font-medium text-[var(--nexus-text)]">{m.displayName}</div>
@@ -804,7 +832,7 @@ export function ProvidersAndModelsPanel({
                       </div>
                     </td>
                     <td className="py-2.5 pr-3 align-top">
-                      {isAdminOrOwner ? (
+                      {canEditModel ? (
                         <select
                           aria-label={`Availability for ${m.externalModelId}`}
                           value={m.availabilityState}
@@ -849,23 +877,26 @@ export function ProvidersAndModelsPanel({
                         ))}
                       </div>
                     </td>
-                    {isAdminOrOwner ? (
+                    {canManageAnyModel ? (
                       <td className="py-2.5 text-right align-top">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="secondary"
-                          disabled={busyModelId === m.id}
-                          onClick={() => void handleProbeModel(m.id)}
-                          className="h-7 px-2 text-xs"
-                        >
-                          <FlaskConical className="h-3 w-3" aria-hidden="true" />
-                          Probe
-                        </Button>
+                        {canEditModel ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="secondary"
+                            disabled={busyModelId === m.id}
+                            onClick={() => void handleProbeModel(m.id)}
+                            className="h-7 px-2 text-xs"
+                          >
+                            <FlaskConical className="h-3 w-3" aria-hidden="true" />
+                            Probe
+                          </Button>
+                        ) : null}
                       </td>
                     ) : null}
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -930,7 +961,7 @@ export function ProvidersAndModelsPanel({
                 className="mt-1 h-9 w-full rounded-[var(--nexus-radius-md)] border border-[var(--nexus-border)] bg-[var(--nexus-surface-2)] px-2 text-xs disabled:opacity-60"
               >
                 <option value="">None (gateway selects best eligible)</option>
-                {models.map((m) => (
+                {workspaceSharedModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.providerKey} · {m.displayName}
                   </option>
