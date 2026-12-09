@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -160,6 +160,13 @@ export function validateAttachmentBytes(input: {
   return mime;
 }
 
+function isPathInsideRealRoot(realRoot: string, realCandidate: string): boolean {
+  const norm = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const root = norm(realRoot);
+  const cand = norm(realCandidate);
+  return cand === root || cand.startsWith(`${root}${path.sep}`);
+}
+
 export class LocalDiskAttachmentStorage implements AttachmentStorage {
   readonly rootDir: string;
 
@@ -175,16 +182,73 @@ export class LocalDiskAttachmentStorage implements AttachmentStorage {
     this.rootDir = resolved;
   }
 
+  private async resolveVerifiedTarget(
+    storageKey: string,
+    opts: { allowMissingRoot?: boolean } = {}
+  ): Promise<string> {
+    const lexicalTarget = resolveContainedPath(this.rootDir, storageKey);
+
+    let realRoot: string;
+    try {
+      const rootStat = await fs.lstat(this.rootDir);
+      if (rootStat.isSymbolicLink()) {
+        throw new Error("Attachment storage root cannot be a symbolic link.");
+      }
+      realRoot = await fs.realpath(this.rootDir);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (opts.allowMissingRoot && code === "ENOENT") {
+        return lexicalTarget;
+      }
+      throw err;
+    }
+
+    // Walk every existing segment along the relative path to block directory/file symlinks
+    const rel = path.relative(this.rootDir, lexicalTarget);
+    const segments = rel.split(path.sep).filter(Boolean);
+    let cursor = this.rootDir;
+    for (const seg of segments) {
+      cursor = path.join(cursor, seg);
+      try {
+        const st = await fs.lstat(cursor);
+        if (st.isSymbolicLink()) {
+          throw new Error("Symbolic links are not permitted inside attachment storage.");
+        }
+        const realSeg = await fs.realpath(cursor);
+        if (!isPathInsideRealRoot(realRoot, realSeg)) {
+          throw new Error("Resolved realpath escaped attachment storage root.");
+        }
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          break;
+        }
+        throw err;
+      }
+    }
+
+    return lexicalTarget;
+  }
+
   async put(input: {
     storageKey: string;
     bytes: Buffer;
     mimeType: AllowedAttachmentMimeType;
   }): Promise<{ storageKey: string; byteSize: number; sha256: string }> {
-    const targetPath = resolveContainedPath(this.rootDir, input.storageKey);
+    const lexicalTarget = resolveContainedPath(this.rootDir, input.storageKey);
+    await fs.mkdir(this.rootDir, { recursive: true });
+    const targetPath = await this.resolveVerifiedTarget(input.storageKey);
     await fs.mkdir(path.dirname(targetPath), { recursive: true });
-    const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-    await fs.writeFile(tempPath, input.bytes, { flag: "wx" });
-    await fs.rename(tempPath, targetPath);
+    // Re-verify after mkdir in case any intermediate parent was replaced
+    await this.resolveVerifiedTarget(input.storageKey);
+
+    const tempPath = `${lexicalTarget}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(tempPath, input.bytes, { flag: "wx" });
+      await fs.rename(tempPath, targetPath);
+    } finally {
+      await fs.rm(tempPath, { force: true }).catch(() => undefined);
+    }
 
     const sha256 = createHash("sha256").update(input.bytes).digest("hex");
     return {
@@ -195,13 +259,16 @@ export class LocalDiskAttachmentStorage implements AttachmentStorage {
   }
 
   async getStream(storageKey: string): Promise<Readable> {
-    const targetPath = resolveContainedPath(this.rootDir, storageKey);
-    await fs.access(targetPath);
+    const targetPath = await this.resolveVerifiedTarget(storageKey);
+    const st = await fs.lstat(targetPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error("Attachment target is missing or not a regular file.");
+    }
     return createReadStream(targetPath);
   }
 
   async delete(storageKey: string): Promise<void> {
-    const targetPath = resolveContainedPath(this.rootDir, storageKey);
+    const targetPath = await this.resolveVerifiedTarget(storageKey, { allowMissingRoot: true });
     await fs.rm(targetPath, { force: true });
   }
 }

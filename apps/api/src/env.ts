@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
+
+const REPO_ROOT = resolve(import.meta.dirname, "../../..");
 
 const ApiEnvSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -38,7 +40,14 @@ export function loadRootEnvFile(): void {
 
 export function parseApiEnv(overrides?: Partial<Record<string, string>>): ApiEnv {
   const merged = { ...process.env, ...overrides };
-  return ApiEnvSchema.parse(merged);
+  const parsed = ApiEnvSchema.parse(merged);
+  return {
+    ...parsed,
+    // Anchor relative NEXUS_STORAGE_DIR to repository root so subprocess cwd differences never drift
+    NEXUS_STORAGE_DIR: isAbsolute(parsed.NEXUS_STORAGE_DIR)
+      ? parsed.NEXUS_STORAGE_DIR
+      : resolve(REPO_ROOT, parsed.NEXUS_STORAGE_DIR),
+  };
 }
 
 export function resolveAllowedWebOrigins(env: ApiEnv): string[] {

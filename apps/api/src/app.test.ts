@@ -118,6 +118,30 @@ describe("NEXUS API core contract & log redaction (no DB required)", () => {
     expect(logged).not.toContain("nested-secret-token");
     await probeServer.close();
   });
+
+  it("P0-11: resolves relative NEXUS_STORAGE_DIR stably from repo root regardless of process.cwd()", () => {
+    const envA = parseApiEnv({
+      NODE_ENV: "test",
+      DATABASE_URL: "postgresql://nexus:invalid@127.0.0.1:59999/nexus_unreachable",
+      BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+      NEXUS_STORAGE_DIR: "./data/attachments",
+    });
+    const origCwd = process.cwd();
+    try {
+      process.chdir("src");
+      const envB = parseApiEnv({
+        NODE_ENV: "test",
+        DATABASE_URL: "postgresql://nexus:invalid@127.0.0.1:59999/nexus_unreachable",
+        BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+        NEXUS_STORAGE_DIR: "./data/attachments",
+      });
+      expect(envB.NEXUS_STORAGE_DIR).toBe(envA.NEXUS_STORAGE_DIR);
+      expect(envB.NEXUS_STORAGE_DIR).not.toContain("apps\\api\\src\\data");
+      expect(envB.NEXUS_STORAGE_DIR).not.toContain("apps/api/src/data");
+    } finally {
+      process.chdir(origCwd);
+    }
+  });
 });
 
 const dbAvailable = await isDatabaseReachable(testDbUrl);

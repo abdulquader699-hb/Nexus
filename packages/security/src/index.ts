@@ -69,13 +69,16 @@ export function hasRequiredWorkspaceRole(
  */
 export function resolveContainedPath(rootDir: string, candidatePath: string): string {
   const normalizedRoot = path.resolve(rootDir);
+  if (!candidatePath || candidatePath.trim().length === 0 || candidatePath.includes("\0")) {
+    throw new Error("Path must be a non-empty relative path inside workspace scope.");
+  }
   if (path.isAbsolute(candidatePath)) {
     throw new Error("Absolute paths are not permitted inside workspace scope.");
   }
   const resolved = path.resolve(normalizedRoot, candidatePath);
   const relative = path.relative(normalizedRoot, resolved);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new Error("Path traversal outside workspace root is blocked.");
+  if (!relative || relative === "." || relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new Error("Path traversal or root directory reference outside workspace scope is blocked.");
   }
   return resolved;
 }

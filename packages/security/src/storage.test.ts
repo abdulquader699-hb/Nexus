@@ -71,5 +71,47 @@ describe("AttachmentStorage & validation", () => {
     await expect(
       storage.put({ storageKey: "../../escape.bin", bytes: payload, mimeType: "text/plain" })
     ).rejects.toThrow(/traversal/i);
+
+    // P0-11: Empty / root paths must never resolve to storage root
+    await expect(storage.delete("")).rejects.toThrow(/non-empty relative/i);
+    await expect(storage.delete(".")).rejects.toThrow(/root directory reference/i);
+    await expect(
+      storage.put({ storageKey: ".", bytes: payload, mimeType: "text/plain" })
+    ).rejects.toThrow(/root directory reference/i);
+  });
+
+  it("P0-11: rejects directory/file symlink escapes and cleans temp files on failure", async () => {
+    const storageRoot = await fs.mkdtemp(path.join(tempDir, "root-"));
+    const outsideDir = await fs.mkdtemp(path.join(tempDir, "outside-"));
+    await fs.writeFile(path.join(outsideDir, "secret.txt"), "outside secret", "utf8");
+
+    const storage = new LocalDiskAttachmentStorage(storageRoot);
+    const linkSubdir = path.join(storageRoot, "linked-ws");
+    await fs.symlink(outsideDir, linkSubdir, process.platform === "win32" ? "junction" : "dir");
+
+    await expect(storage.getStream("linked-ws/secret.txt")).rejects.toThrow(/symbolic link/i);
+    await expect(
+      storage.put({
+        storageKey: "linked-ws/pwn.txt",
+        bytes: Buffer.from("overwrite"),
+        mimeType: "text/plain",
+      })
+    ).rejects.toThrow(/symbolic link/i);
+    await expect(storage.delete("linked-ws/secret.txt")).rejects.toThrow(/symbolic link/i);
+    // Outside file must remain intact
+    expect(await fs.readFile(path.join(outsideDir, "secret.txt"), "utf8")).toBe("outside secret");
+
+    // Failed write (e.g. target already exists as a directory -> EISDIR on rename) must not leave .tmp files
+    const dirCollision = path.join(storageRoot, "ws-col", "att.bin");
+    await fs.mkdir(dirCollision, { recursive: true });
+    await expect(
+      storage.put({
+        storageKey: "ws-col/att.bin",
+        bytes: Buffer.from("data"),
+        mimeType: "text/plain",
+      })
+    ).rejects.toThrow();
+    const leftovers = await fs.readdir(path.join(storageRoot, "ws-col"));
+    expect(leftovers.filter((f) => f.endsWith(".tmp"))).toEqual([]);
   });
 });
