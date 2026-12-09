@@ -231,16 +231,18 @@ export async function runIntelligenceGarbageCollection(
                 END LOOP;
               END IF;
 
-              -- 1c & 1d. Per-workspace 7d terminal idempotency & expired cooldown cleanup (audit_events never pruned)
+              -- 1c. Per-user 7d terminal idempotency cleanup (chat_idemp_private_isolation RLS requires matching user_id)
+              DELETE FROM chat_idempotency_records
+              WHERE workspace_id = v_scope.workspace_id
+                AND user_id = v_scope.user_id
+                AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+                AND updated_at <= v_cfg.idemp_cutoff;
+              GET DIAGNOSTICS v_row_count = ROW_COUNT;
+              v_idemp_total := v_idemp_total + v_row_count;
+
+              -- 1d. Per-workspace expired cooldown cleanup (audit_events never pruned)
               IF NOT (v_scope.workspace_id = ANY(v_seen_ws)) THEN
                 v_seen_ws := array_append(v_seen_ws, v_scope.workspace_id);
-
-                DELETE FROM chat_idempotency_records
-                WHERE workspace_id = v_scope.workspace_id
-                  AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
-                  AND updated_at <= v_cfg.idemp_cutoff;
-                GET DIAGNOSTICS v_row_count = ROW_COUNT;
-                v_idemp_total := v_idemp_total + v_row_count;
 
                 DELETE FROM provider_cooldowns
                 WHERE workspace_id = v_scope.workspace_id
@@ -332,71 +334,27 @@ export async function runIntelligenceGarbageCollection(
     void workspaces;
 
     // Step 2: Drain retryable blob purges from attachment_purge_queue outside open DB transactions
-    let blobsDeleted = 0;
-    let blobsFailed = 0;
-    const queuedRows = await db
-      .select()
-      .from(attachmentPurgeQueue)
-      .where(
-        and(
-          lte(attachmentPurgeQueue.nextAttemptAt, now),
-          lt(attachmentPurgeQueue.attempts, maxBlobAttempts)
-        )
-      )
-      .orderBy(asc(attachmentPurgeQueue.nextAttemptAt))
-      .limit(batchSize);
-
-    for (const item of queuedRows) {
-      if (options.signal?.aborted) {
-        return {
-          acquiredLock: true,
-          expiredOrTerminatedPurged,
-          workspacesPurged,
-          orphanAttachmentsPurged,
-          expiredIdempotencyPurged,
-          expiredVerificationPurged,
-          expiredCooldownsPurged,
-          queuedBlobsEnqueued,
-          blobsDeleted,
-          blobsFailed,
-          aborted: true,
-        };
-      }
-      try {
-        await attachmentStorage.delete(item.storageKey);
-        await db.delete(attachmentPurgeQueue).where(eq(attachmentPurgeQueue.id, item.id));
-        blobsDeleted += 1;
-      } catch (err) {
-        const nextAttempts = item.attempts + 1;
-        const backoffSec = Math.min(3600, 30 * 2 ** Math.min(6, item.attempts));
-        const nextAttemptAt = new Date(now.getTime() + backoffSec * 1000);
-        const msg = err instanceof Error ? err.message.slice(0, 240) : "Blob deletion error";
-
-        await db
-          .update(attachmentPurgeQueue)
-          .set({
-            attempts: nextAttempts,
-            nextAttemptAt,
-            lastError: msg,
-          })
-          .where(eq(attachmentPurgeQueue.id, item.id));
-
-        await db.transaction(async (tx) => {
-          await tx.execute(
-            sql`SELECT set_config('app.current_workspace_id', ${item.workspaceId}, true)`
-          );
-          await tx.insert(auditEvents).values({
-            workspaceId: item.workspaceId,
-            userId: null,
-            action: "gc.blob_purge_failed",
-            resourceType: "message_attachment",
-            resourceId: item.attachmentId,
-            metadata: { attempts: nextAttempts, error: msg },
-          });
-        }).catch(() => undefined);
-
-        blobsFailed += 1;
-      }
+    const drain = await drainAttachmentPurgeQueue(db, attachmentStorage, {
+      workspaceId: options.workspaceId,
+      batchSize,
+      maxBlobAttempts,
+      now,
+      signal: options.signal,
+    });
+    if (drain.aborted) {
+      return {
+        acquiredLock: true,
+        expiredOrTerminatedPurged,
+        workspacesPurged,
+        orphanAttachmentsPurged,
+        expiredIdempotencyPurged,
+        expiredVerificationPurged,
+        expiredCooldownsPurged,
+        queuedBlobsEnqueued,
+        blobsDeleted: drain.blobsDeleted,
+        blobsFailed: drain.blobsFailed,
+        aborted: true,
+      };
     }
 
     return {
@@ -408,8 +366,8 @@ export async function runIntelligenceGarbageCollection(
       expiredVerificationPurged,
       expiredCooldownsPurged,
       queuedBlobsEnqueued,
-      blobsDeleted,
-      blobsFailed,
+      blobsDeleted: drain.blobsDeleted,
+      blobsFailed: drain.blobsFailed,
       aborted: false,
     };
   } finally {
@@ -423,6 +381,84 @@ export async function runIntelligenceGarbageCollection(
     }
     client.release();
   }
+}
+
+export async function drainAttachmentPurgeQueue(
+  db: NexusDatabase,
+  attachmentStorage: AttachmentStorage,
+  options: {
+    workspaceId?: string;
+    batchSize?: number;
+    maxBlobAttempts?: number;
+    now?: Date;
+    signal?: AbortSignal;
+  } = {}
+): Promise<{ blobsDeleted: number; blobsFailed: number; aborted: boolean }> {
+  const batchSize = Math.max(1, Math.min(200, options.batchSize ?? 50));
+  const maxBlobAttempts = Math.max(1, Math.min(50, options.maxBlobAttempts ?? 10));
+  const now = options.now ?? new Date();
+
+  let blobsDeleted = 0;
+  let blobsFailed = 0;
+  const queuedRows = await db
+    .select()
+    .from(attachmentPurgeQueue)
+    .where(
+      and(
+        options.workspaceId
+          ? eq(attachmentPurgeQueue.workspaceId, options.workspaceId)
+          : undefined,
+        lte(attachmentPurgeQueue.nextAttemptAt, now),
+        lt(attachmentPurgeQueue.attempts, maxBlobAttempts)
+      )
+    )
+    .orderBy(asc(attachmentPurgeQueue.nextAttemptAt))
+    .limit(batchSize);
+
+  for (const item of queuedRows) {
+    if (options.signal?.aborted) {
+      return { blobsDeleted, blobsFailed, aborted: true };
+    }
+    try {
+      await attachmentStorage.delete(item.storageKey);
+      await db.delete(attachmentPurgeQueue).where(eq(attachmentPurgeQueue.id, item.id));
+      blobsDeleted += 1;
+    } catch (err) {
+      const nextAttempts = item.attempts + 1;
+      const backoffSec = Math.min(3600, 30 * 2 ** Math.min(6, item.attempts));
+      const nextAttemptAt = new Date(now.getTime() + backoffSec * 1000);
+      const msg = err instanceof Error ? err.message.slice(0, 240) : "Blob deletion error";
+
+      await db
+        .update(attachmentPurgeQueue)
+        .set({
+          attempts: nextAttempts,
+          nextAttemptAt,
+          lastError: msg,
+        })
+        .where(eq(attachmentPurgeQueue.id, item.id));
+
+      await db
+        .transaction(async (tx) => {
+          await tx.execute(
+            sql`SELECT set_config('app.current_workspace_id', ${item.workspaceId}, true)`
+          );
+          await tx.insert(auditEvents).values({
+            workspaceId: item.workspaceId,
+            userId: null,
+            action: "gc.blob_purge_failed",
+            resourceType: "message_attachment",
+            resourceId: item.attachmentId,
+            metadata: { attempts: nextAttempts, error: msg },
+          });
+        })
+        .catch(() => undefined);
+
+      blobsFailed += 1;
+    }
+  }
+
+  return { blobsDeleted, blobsFailed, aborted: false };
 }
 
 function loadEnvSilently(): Record<string, string | undefined> {
