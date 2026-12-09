@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
@@ -68,6 +69,7 @@ import { registerConversationAndUsageRoutes } from "./intelligence/conversations
 import { registerCredentialRoutes } from "./intelligence/credentials-routes.js";
 import { registerModelsAndRoutingRoutes } from "./intelligence/models-routes.js";
 import { registerLifecycleRoutes } from "./lifecycle-routes.js";
+import { assertPlatformAdminAndAudit, parsePlatformAdminAllowlist } from "./platform-admin.js";
 
 export interface BuildAppOptions {
   env: ApiEnv;
@@ -116,7 +118,39 @@ export async function buildApp({
       filePath: env.NEXUS_DELETION_LEDGER_PATH,
       hmacSecret: env.NEXUS_MASTER_KEY ?? env.BETTER_AUTH_SECRET,
     });
+  const platformAdminAllowlist = parsePlatformAdminAllowlist(env.NEXUS_PLATFORM_ADMIN_USER_IDS);
+  const allowedOriginSet = new Set(resolveAllowedWebOrigins(env));
+
+  // Bounded account-keyed auth rate limiter (prevents credential stuffing across rotating IPs)
+  const accountAuthWindows = new Map<string, { count: number; resetAt: number }>();
+  const consumeAccountAuthAttempt = (normalizedEmail: string): { allowed: boolean; retryAfterSeconds: number } => {
+    const nowMs = Date.now();
+    const key = createHash("sha256").update(normalizedEmail).digest("hex");
+    const existing = accountAuthWindows.get(key);
+    if (!existing || existing.resetAt <= nowMs) {
+      if (accountAuthWindows.size > 5000) {
+        for (const [k, v] of accountAuthWindows.entries()) {
+          if (v.resetAt <= nowMs) accountAuthWindows.delete(k);
+        }
+      }
+      accountAuthWindows.set(key, { count: 1, resetAt: nowMs + 60_000 });
+      return { allowed: true, retryAfterSeconds: 60 };
+    }
+    existing.count += 1;
+    const retryAfterSeconds = Math.max(1, Math.ceil((existing.resetAt - nowMs) / 1000));
+    return {
+      allowed: existing.count <= env.AUTH_ACCOUNT_RATE_LIMIT_MAX,
+      retryAfterSeconds,
+    };
+  };
+
+  const resolvedTrustProxy: boolean | ((_address: string, hop: number) => boolean) =
+    typeof env.TRUST_PROXY === "number"
+      ? (_address, hop) => hop < Number(env.TRUST_PROXY)
+      : env.TRUST_PROXY;
+
   const app = Fastify({
+    trustProxy: resolvedTrustProxy,
     logger: {
       level: env.LOG_LEVEL,
       redact: {
@@ -134,10 +168,10 @@ export async function buildApp({
   });
 
   await app.register(cors, {
-    origin: resolveAllowedWebOrigins(env),
+    origin: [...allowedOriginSet],
     credentials: true,
     methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-NEXUS-CSRF"],
   });
 
   await app.register(rateLimit, {
@@ -288,6 +322,101 @@ export async function buildApp({
 
   const auth = createAuth(db, env);
 
+  // Operational edge controls: production Swagger/OpenAPI gate + strict Origin/CSRF header protection
+  app.addHook("onRequest", async (request, reply) => {
+    const cleanPath = request.url.split("?")[0] ?? "";
+
+    // 1. Protect /documentation & /documentation/* in production unless ENABLE_API_DOCS=true or verified platform_admin
+    if (
+      (cleanPath === "/documentation" || cleanPath.startsWith("/documentation/")) &&
+      env.NODE_ENV === "production" &&
+      !env.ENABLE_API_DOCS
+    ) {
+      const sessionData = await auth.api.getSession({
+        headers: toWebHeaders(request.headers),
+      });
+      if (!sessionData?.user) {
+        return reply.status(401).send({
+          error: {
+            code: "UNAUTHORIZED",
+            message: "Authentication required for API documentation in production.",
+            requestId: request.id,
+          },
+        });
+      }
+      try {
+        await assertPlatformAdminAndAudit(db, {
+          userId: sessionData.user.id,
+          allowlist: platformAdminAllowlist,
+          action: "platform_admin.documentation_accessed",
+          resourceType: "documentation",
+          resourceId: cleanPath,
+        });
+      } catch (err) {
+        if (err instanceof HttpError) {
+          return reply.status(err.statusCode).send({
+            error: {
+              code: err.code,
+              message: err.message,
+              requestId: request.id,
+            },
+          });
+        }
+        throw err;
+      }
+    }
+
+    // 2. Strict Origin/Referer & X-NEXUS-CSRF custom header guard on all /api/v1/* state-changing requests
+    const method = request.method.toUpperCase();
+    const isMutation =
+      method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
+    if (isMutation && cleanPath.startsWith("/api/v1/")) {
+      const extractOrigin = (raw: string): string | null => {
+        try {
+          return new URL(raw).origin;
+        } catch {
+          return null;
+        }
+      };
+
+      const originHeader = request.headers.origin;
+      if (typeof originHeader === "string" && originHeader.length > 0) {
+        const parsedOrigin = extractOrigin(originHeader);
+        if (!parsedOrigin || !allowedOriginSet.has(parsedOrigin)) {
+          return reply.status(403).send({
+            error: {
+              code: "CSRF_ORIGIN_REJECTED",
+              message: "Cross-origin state-changing request rejected.",
+              requestId: request.id,
+            },
+          });
+        }
+      } else if (typeof request.headers.referer === "string" && request.headers.referer.length > 0) {
+        const parsedRefererOrigin = extractOrigin(request.headers.referer);
+        if (!parsedRefererOrigin || !allowedOriginSet.has(parsedRefererOrigin)) {
+          return reply.status(403).send({
+            error: {
+              code: "CSRF_ORIGIN_REJECTED",
+              message: "Cross-origin referer on state-changing request rejected.",
+              requestId: request.id,
+            },
+          });
+        }
+      }
+
+      const csrfHeader = request.headers["x-nexus-csrf"];
+      if (csrfHeader !== "1") {
+        return reply.status(403).send({
+          error: {
+            code: "CSRF_HEADER_REQUIRED",
+            message: "Missing required X-NEXUS-CSRF header for state-changing API request.",
+            requestId: request.id,
+          },
+        });
+      }
+    }
+  });
+
   app.setErrorHandler((err, request, reply) => {
     if (err instanceof GatewayIdempotencyInProgressError) {
       return reply.status(202).send({
@@ -436,6 +565,29 @@ export async function buildApp({
       },
     },
     handler: async (request: FastifyRequest, reply: FastifyReply) => {
+      const cleanAuthPath = request.url.split("?")[0] ?? "";
+      if (
+        request.method.toUpperCase() === "POST" &&
+        cleanAuthPath.includes("/sign-in") &&
+        request.body &&
+        typeof request.body === "object"
+      ) {
+        const emailVal = (request.body as { email?: unknown }).email;
+        if (typeof emailVal === "string" && emailVal.trim().length > 0) {
+          const check = consumeAccountAuthAttempt(emailVal.trim().toLowerCase());
+          if (!check.allowed) {
+            reply.header("Retry-After", String(check.retryAfterSeconds));
+            return reply.status(429).send({
+              error: {
+                code: "ACCOUNT_RATE_LIMIT_EXCEEDED",
+                message: "Too many sign-in attempts for this account. Please retry shortly.",
+                requestId: request.id,
+              },
+            });
+          }
+        }
+      }
+
       const url = new URL(request.url, env.BETTER_AUTH_URL);
       const headers = toWebHeaders(request.headers);
       const hasBody = request.method !== "GET" && request.method !== "HEAD";
@@ -1148,6 +1300,38 @@ export async function buildApp({
     deletionLedger,
     attachmentStorage: intelligenceCtx.attachmentStorage,
   });
+
+  typed.get(
+    "/api/v1/platform/admin/status",
+    {
+      schema: {
+        tags: ["Platform Administration"],
+        summary: "Verify fail-closed platform administrator authorization (P25-Q1)",
+        response: {
+          200: z.object({
+            authorized: z.boolean(),
+            userId: z.string(),
+          }),
+          401: ApiErrorSchema,
+          403: ApiErrorSchema,
+        },
+      },
+    },
+    async (request) => {
+      const sess = await requireSession(request);
+      await assertPlatformAdminAndAudit(db, {
+        userId: sess.user.id,
+        allowlist: platformAdminAllowlist,
+        action: "platform_admin.status_checked",
+        resourceType: "platform_admin",
+        resourceId: sess.user.id,
+      });
+      return {
+        authorized: true,
+        userId: sess.user.id,
+      };
+    }
+  );
 
   // Confirm pgvector availability check helper is reachable at startup in logs
   app.addHook("onReady", async () => {

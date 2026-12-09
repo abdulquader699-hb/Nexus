@@ -465,6 +465,7 @@ export const intelligenceApi = {
       );
       xhr.withCredentials = true;
       xhr.setRequestHeader("Content-Type", "application/json");
+      xhr.setRequestHeader("X-NEXUS-CSRF", "1");
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable && onProgress) {
           onProgress(30 + Math.round((ev.loaded / ev.total) * 70));
@@ -521,7 +522,10 @@ export const intelligenceApi = {
       {
         method: "POST",
         credentials: "include",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-NEXUS-CSRF": "1",
+        },
         body: JSON.stringify(params.payload),
         signal: params.signal,
       }

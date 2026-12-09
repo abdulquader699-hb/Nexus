@@ -15,6 +15,25 @@ const ApiEnvSchema = z.object({
   WEB_ORIGIN: z.string().url().default("http://localhost:3000"),
   NEXUS_STORAGE_DIR: z.string().default("./data/attachments"),
   NEXUS_DELETION_LEDGER_PATH: z.string().default("./data/deletion-ledger/tombstones.jsonl"),
+  TRUST_PROXY: z
+    .string()
+    .optional()
+    .default("false")
+    .transform((raw): boolean | number => {
+      const normalized = raw.trim().toLowerCase();
+      if (normalized === "" || normalized === "false" || normalized === "0") return false;
+      if (normalized === "true") return true;
+      const hops = Number.parseInt(normalized, 10);
+      if (Number.isFinite(hops) && hops > 0 && hops <= 10) return hops;
+      return false;
+    }),
+  ENABLE_API_DOCS: z
+    .string()
+    .optional()
+    .default("false")
+    .transform((v) => v.trim().toLowerCase() === "true"),
+  NEXUS_PLATFORM_ADMIN_USER_IDS: z.string().optional().default(""),
+  AUTH_ACCOUNT_RATE_LIMIT_MAX: z.coerce.number().int().min(1).max(100).default(10),
   NEXUS_MASTER_KEY: z.string().optional(),
   NEXUS_ACTIVE_KEY_VERSION: z.string().optional(),
   NEXUS_MASTER_KEYS_JSON: z.string().optional(),

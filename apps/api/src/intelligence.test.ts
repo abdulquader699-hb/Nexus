@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, InjectOptions } from "fastify";
 import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -145,6 +145,7 @@ describe("Stage 4 Fastify Intelligence API Routes, Security, SSE, Attachments & 
       LOG_LEVEL: "silent",
       NEXUS_MASTER_KEY: masterKeyHex,
       NEXUS_STORAGE_DIR: tempStorageDir,
+      NEXUS_DELETION_LEDGER_PATH: path.join(tempStorageDir, "tombstones.jsonl"),
     });
 
     app = await buildApp({
@@ -159,6 +160,22 @@ describe("Stage 4 Fastify Intelligence API Routes, Security, SSE, Attachments & 
       },
       testConnectionFixtureResolver: (credId) => connectionTestFixtureHandler(credId),
     });
+
+    const rawInject = app.inject.bind(app);
+    (app as unknown as { inject: (opts: string | InjectOptions) => unknown }).inject = (
+      opts: string | InjectOptions
+    ) => {
+      if (typeof opts === "object" && opts !== null) {
+        const m = String(opts.method ?? "GET").toUpperCase();
+        if (m === "POST" || m === "PUT" || m === "PATCH" || m === "DELETE") {
+          return rawInject({
+            ...opts,
+            headers: { "x-nexus-csrf": "1", ...(opts.headers ?? {}) },
+          });
+        }
+      }
+      return rawInject(opts);
+    };
 
     const owner = await registerUser("owner");
     ownerCookie = owner.cookie;
@@ -875,6 +892,7 @@ describe("Stage 4 Fastify Intelligence API Routes, Security, SSE, Attachments & 
         method: "POST",
         headers: {
           "content-type": "application/json",
+          "x-nexus-csrf": "1",
           cookie: ownerCookie,
         },
         body: JSON.stringify({
@@ -910,7 +928,7 @@ describe("Stage 4 Fastify Intelligence API Routes, Security, SSE, Attachments & 
       `${address}/api/v1/workspaces/${chatWsId}/conversations/${convId}/stream`,
       {
         method: "POST",
-        headers: { "content-type": "application/json", cookie: ownerCookie },
+        headers: { "content-type": "application/json", "x-nexus-csrf": "1", cookie: ownerCookie },
         body: JSON.stringify({
           clientRequestId: cancelKey,
           mode: "send",
@@ -961,7 +979,7 @@ describe("Stage 4 Fastify Intelligence API Routes, Security, SSE, Attachments & 
       `${address}/api/v1/workspaces/${chatWsId}/conversations/${convId}/stream`,
       {
         method: "POST",
-        headers: { "content-type": "application/json", cookie: ownerCookie },
+        headers: { "content-type": "application/json", "x-nexus-csrf": "1", cookie: ownerCookie },
         body: JSON.stringify({
           clientRequestId: interruptedKey,
           mode: "send",

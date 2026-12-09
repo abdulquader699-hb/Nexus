@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, InjectOptions } from "fastify";
 import type { Pool } from "pg";
 import { createDbClient, createDbPool, runMigrations } from "@nexus/db";
 import { buildApp } from "./app.js";
@@ -151,6 +151,7 @@ const dbAvailable = await isDatabaseReachable(testDbUrl);
 
 describe.skipIf(!dbAvailable)("NEXUS API + PostgreSQL + Better Auth + RLS + Tenant Isolation", () => {
   let app: FastifyInstance;
+  let rawInject: FastifyInstance["inject"];
   let pool: Pool;
   let tmpLedgerDir: string;
 
@@ -169,6 +170,21 @@ describe.skipIf(!dbAvailable)("NEXUS API + PostgreSQL + Better Auth + RLS + Tena
     pool = createDbPool(env.DATABASE_URL, { role: "nexus_app" });
     const db = createDbClient(pool);
     app = await buildApp({ env, db, pool });
+    rawInject = app.inject.bind(app);
+    (app as unknown as { inject: (opts: string | InjectOptions) => unknown }).inject = (
+      opts: string | InjectOptions
+    ) => {
+      if (typeof opts === "object" && opts !== null) {
+        const m = String(opts.method ?? "GET").toUpperCase();
+        if (m === "POST" || m === "PUT" || m === "PATCH" || m === "DELETE") {
+          return rawInject({
+            ...opts,
+            headers: { "x-nexus-csrf": "1", ...(opts.headers ?? {}) },
+          });
+        }
+      }
+      return rawInject(opts);
+    };
   });
 
   afterAll(async () => {
@@ -518,5 +534,224 @@ describe.skipIf(!dbAvailable)("NEXUS API + PostgreSQL + Better Auth + RLS + Tena
     });
     expect(memberProjs.statusCode).toBe(200);
     expect(memberProjs.json().items[0].createdByUserId).toBeNull();
+  });
+
+  it("enforces P1 operational security: X-NEXUS-CSRF & Origin guards, TRUST_PROXY, account auth rate limits, production Swagger lock, and P25-Q1 fail-closed platform_admin", async () => {
+    const suffix = randomBytes(4).toString("hex");
+    const email = `sec-${suffix}@nexus.local`;
+    const password = "SecurityOpsPassword!123";
+
+    const su = await rawInject({
+      method: "POST",
+      url: "/api/v1/auth/sign-up/email",
+      headers: { "x-nexus-csrf": "1", origin: "http://localhost:3000" },
+      payload: { name: "Sec User", email, password },
+    });
+    expect(su.statusCode).toBe(200);
+    const cookie = formatCookieHeader(su.headers["set-cookie"]);
+    const me = await rawInject({ method: "GET", url: "/api/v1/me", headers: { cookie } });
+    const userId = me.json().user.id as string;
+
+    // 1. CSRF & Origin protections
+    const missingCsrf = await rawInject({
+      method: "POST",
+      url: "/api/v1/workspaces",
+      headers: { cookie, origin: "http://localhost:3000" },
+      payload: { name: "No CSRF Header" },
+    });
+    expect(missingCsrf.statusCode).toBe(403);
+    expect(missingCsrf.json().error.code).toBe("CSRF_HEADER_REQUIRED");
+
+    const evilOrigin = await rawInject({
+      method: "POST",
+      url: "/api/v1/workspaces",
+      headers: { cookie, "x-nexus-csrf": "1", origin: "https://evil.example" },
+      payload: { name: "Evil Origin" },
+    });
+    expect(evilOrigin.statusCode).toBe(403);
+    expect(evilOrigin.json().error.code).toBe("CSRF_ORIGIN_REJECTED");
+
+    const evilReferer = await rawInject({
+      method: "POST",
+      url: "/api/v1/workspaces",
+      headers: { cookie, "x-nexus-csrf": "1", referer: "https://evil.example/csrf" },
+      payload: { name: "Evil Referer" },
+    });
+    expect(evilReferer.statusCode).toBe(403);
+    expect(evilReferer.json().error.code).toBe("CSRF_ORIGIN_REJECTED");
+
+    const preflight = await rawInject({
+      method: "OPTIONS",
+      url: "/api/v1/workspaces",
+      headers: {
+        origin: "http://localhost:3000",
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "content-type,x-nexus-csrf",
+      },
+    });
+    expect(preflight.statusCode).toBe(204);
+    expect(String(preflight.headers["access-control-allow-headers"]).toLowerCase()).toContain(
+      "x-nexus-csrf"
+    );
+
+    // 2. TRUST_PROXY defaults to false
+    expect(parseApiEnv({ DATABASE_URL: testDbUrl!, BETTER_AUTH_SECRET: randomBytes(32).toString("hex") }).TRUST_PROXY).toBe(false);
+    expect(
+      parseApiEnv({
+        DATABASE_URL: testDbUrl!,
+        BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+        TRUST_PROXY: "1",
+      }).TRUST_PROXY
+    ).toBe(1);
+
+    // 3. Account-keyed rate limit + production Swagger + fail-closed platform_admin (P25-Q1)
+    const secretHex = randomBytes(32).toString("hex");
+    const prodEnvEmptyList = parseApiEnv({
+      NODE_ENV: "production",
+      DATABASE_URL: testDbUrl!,
+      BETTER_AUTH_SECRET: secretHex,
+      BETTER_AUTH_URL: "https://app.nexus.local",
+      WEB_ORIGIN: "https://app.nexus.local",
+      LOG_LEVEL: "silent",
+      TRUST_PROXY: "false",
+      ENABLE_API_DOCS: "false",
+      NEXUS_PLATFORM_ADMIN_USER_IDS: "",
+      AUTH_ACCOUNT_RATE_LIMIT_MAX: "2",
+      NEXUS_DELETION_LEDGER_PATH: path.join(tmpLedgerDir, "prod-tombstones.jsonl"),
+    });
+    const prodDb = createDbClient(pool);
+    const prodAppNoAdmins = await buildApp({ env: prodEnvEmptyList, db: prodDb, pool });
+    try {
+      // Unauthenticated Swagger blocked in production
+      const unauthDocs = await prodAppNoAdmins.inject({ method: "GET", url: "/documentation/json" });
+      expect(unauthDocs.statusCode).toBe(401);
+
+      // Account-keyed sign-in limiter trips at attempt #3 regardless of spoofed X-Forwarded-For IP
+      const targetEmail = `ratelimit-${suffix}@nexus.local`;
+      for (let i = 0; i < 2; i++) {
+        const res = await prodAppNoAdmins.inject({
+          method: "POST",
+          url: "/api/v1/auth/sign-in/email",
+          headers: {
+            "x-nexus-csrf": "1",
+            origin: "https://app.nexus.local",
+            "x-forwarded-for": `198.51.100.${i + 10}`,
+          },
+          payload: { email: targetEmail, password: "WrongPassword!9" },
+        });
+        expect(res.statusCode).toBe(401);
+      }
+      const blockedSignIn = await prodAppNoAdmins.inject({
+        method: "POST",
+        url: "/api/v1/auth/sign-in/email",
+        headers: {
+          "x-nexus-csrf": "1",
+          origin: "https://app.nexus.local",
+          "x-forwarded-for": "203.0.113.99",
+        },
+        payload: { email: targetEmail, password: "WrongPassword!9" },
+      });
+      expect(blockedSignIn.statusCode).toBe(429);
+      expect(blockedSignIn.json().error.code).toBe("ACCOUNT_RATE_LIMIT_EXCEEDED");
+
+      // Sign in as `email` on prodAppNoAdmins to get production session cookie
+      const prodLogin = await prodAppNoAdmins.inject({
+        method: "POST",
+        url: "/api/v1/auth/sign-in/email",
+        headers: { "x-nexus-csrf": "1", origin: "https://app.nexus.local" },
+        payload: { email, password },
+      });
+      expect(prodLogin.statusCode).toBe(200);
+      const prodCookie = formatCookieHeader(prodLogin.headers["set-cookie"]);
+
+      // Promote DB role ONLY while NEXUS_PLATFORM_ADMIN_USER_IDS is empty -> MUST fail closed (403)
+      const adminPoolTmp = createDbPool(testDbUrl!);
+      try {
+        await adminPoolTmp.query(`UPDATE "user" SET platform_role = 'platform_admin' WHERE id = $1`, [
+          userId,
+        ]);
+      } finally {
+        await adminPoolTmp.end();
+      }
+
+      const emptyAllowDocs = await prodAppNoAdmins.inject({
+        method: "GET",
+        url: "/documentation/json",
+        headers: { cookie: prodCookie },
+      });
+      expect(emptyAllowDocs.statusCode).toBe(403);
+      expect(emptyAllowDocs.json().error.code).toBe("PLATFORM_ADMIN_REQUIRED");
+
+      const emptyAllowAdminApi = await prodAppNoAdmins.inject({
+        method: "GET",
+        url: "/api/v1/platform/admin/status",
+        headers: { cookie: prodCookie },
+      });
+      expect(emptyAllowAdminApi.statusCode).toBe(403);
+    } finally {
+      await prodAppNoAdmins.close();
+    }
+
+    // With BOTH non-empty allowlist AND DB platform_role = 'platform_admin' -> allowed; DB demotion immediately revokes!
+    const prodEnvWithAdmin = parseApiEnv({
+      NODE_ENV: "production",
+      DATABASE_URL: testDbUrl!,
+      BETTER_AUTH_SECRET: secretHex,
+      BETTER_AUTH_URL: "https://app.nexus.local",
+      WEB_ORIGIN: "https://app.nexus.local",
+      LOG_LEVEL: "silent",
+      ENABLE_API_DOCS: "false",
+      NEXUS_PLATFORM_ADMIN_USER_IDS: userId,
+      NEXUS_DELETION_LEDGER_PATH: path.join(tmpLedgerDir, "prod-tombstones2.jsonl"),
+    });
+    const prodAppWithAdmin = await buildApp({ env: prodEnvWithAdmin, db: prodDb, pool });
+    try {
+      const prodLogin2 = await prodAppWithAdmin.inject({
+        method: "POST",
+        url: "/api/v1/auth/sign-in/email",
+        headers: { "x-nexus-csrf": "1", origin: "https://app.nexus.local" },
+        payload: { email, password },
+      });
+      const adminCookie = formatCookieHeader(prodLogin2.headers["set-cookie"]);
+
+      const allowedDocs = await prodAppWithAdmin.inject({
+        method: "GET",
+        url: "/documentation/json",
+        headers: { cookie: adminCookie },
+      });
+      expect(allowedDocs.statusCode).toBe(200);
+
+      const allowedStatus = await prodAppWithAdmin.inject({
+        method: "GET",
+        url: "/api/v1/platform/admin/status",
+        headers: { cookie: adminCookie },
+      });
+      expect(allowedStatus.statusCode).toBe(200);
+      expect(allowedStatus.json().authorized).toBe(true);
+
+      // Revoke DB role -> immediately denied (403) + audited in security_audit_events
+      const adminPoolTmp2 = createDbPool(testDbUrl!);
+      try {
+        await adminPoolTmp2.query(`UPDATE "user" SET platform_role = 'user' WHERE id = $1`, [userId]);
+        const deniedAfterRevoke = await prodAppWithAdmin.inject({
+          method: "GET",
+          url: "/api/v1/platform/admin/status",
+          headers: { cookie: adminCookie },
+        });
+        expect(deniedAfterRevoke.statusCode).toBe(403);
+
+        const auditRows = await adminPoolTmp2.query<{ action: string }>(
+          `SELECT action FROM security_audit_events WHERE actor_user_id = $1`,
+          [userId]
+        );
+        const actions = auditRows.rows.map((r) => r.action);
+        expect(actions).toContain("platform_admin.status_checked");
+        expect(actions).toContain("platform_admin.access_denied");
+      } finally {
+        await adminPoolTmp2.end();
+      }
+    } finally {
+      await prodAppWithAdmin.close();
+    }
   });
 });
