@@ -8,6 +8,7 @@ import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activeStreamSlots,
+  conversations,
   createDbClient,
   createDbPool,
   providerCredentials,
@@ -1028,5 +1029,80 @@ describe("Stage 4 Fastify Intelligence API Routes, Security, SSE, Attachments & 
     expect(deleteConv.statusCode).toBe(200);
     const remainingFiles = await fs.readdir(path.join(tempStorageDir, chatWsId, convId)).catch(() => []);
     expect(remainingFiles).toHaveLength(0);
+
+    // P0-12: Temporary conversation sets 24h TTL; expired temp chats & End Session revoke access immediately + purge blobs
+    const tempCreate1 = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${chatWsId}/conversations`,
+      headers: { cookie: ownerCookie },
+      payload: { title: "Temporary Chat 1", isTemporary: true },
+    });
+    expect(tempCreate1.statusCode).toBe(201);
+    const temp1Id = tempCreate1.json().conversation.id as string;
+    expect(tempCreate1.json().conversation.isTemporary).toBe(true);
+    expect(tempCreate1.json().conversation.temporaryExpiresAt).toBeTruthy();
+
+    const tempAttach = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${chatWsId}/conversations/${temp1Id}/attachments`,
+      headers: { cookie: ownerCookie },
+      payload: {
+        filename: "ephemeral.png",
+        mimeType: "image/png",
+        contentBase64: VALID_PNG_BYTES.toString("base64"),
+      },
+    });
+    expect(tempAttach.statusCode).toBe(201);
+    const tempAttId = tempAttach.json().attachment.id as string;
+
+    // Immediate End Session revokes access across GET, messages, and attachments + purges attachment file
+    const endSessionRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${chatWsId}/conversations/${temp1Id}/end-session`,
+      headers: { cookie: ownerCookie },
+      payload: {},
+    });
+    expect(endSessionRes.statusCode).toBe(200);
+    expect(endSessionRes.json().ended).toBe(true);
+    expect(endSessionRes.json().purgedAttachmentsCount).toBe(1);
+
+    const getEnded = await app.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${chatWsId}/conversations/${temp1Id}`,
+      headers: { cookie: ownerCookie },
+    });
+    expect(getEnded.statusCode).toBe(404);
+
+    const getEndedAtt = await app.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${chatWsId}/conversations/${temp1Id}/attachments/${tempAttId}`,
+      headers: { cookie: ownerCookie },
+    });
+    expect(getEndedAtt.statusCode).toBe(404);
+
+    const remainingEndedFiles = await fs.readdir(path.join(tempStorageDir, chatWsId, temp1Id)).catch(() => []);
+    expect(remainingEndedFiles).toHaveLength(0);
+
+    // 24h inactivity expiry check: expired temp conversation immediately disappears & returns 404
+    const tempCreate2 = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${chatWsId}/conversations`,
+      headers: { cookie: ownerCookie },
+      payload: { title: "Temporary Chat 2", isTemporary: true },
+    });
+    expect(tempCreate2.statusCode).toBe(201);
+    const temp2Id = tempCreate2.json().conversation.id as string;
+
+    await adminDb
+      .update(conversations)
+      .set({ temporaryExpiresAt: new Date(Date.now() - 60_000) })
+      .where(eq(conversations.id, temp2Id));
+
+    const getExpired = await app.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${chatWsId}/conversations/${temp2Id}`,
+      headers: { cookie: ownerCookie },
+    });
+    expect(getExpired.statusCode).toBe(404);
   }, 15_000);
 });

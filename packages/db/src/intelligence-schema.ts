@@ -229,6 +229,8 @@ export const conversations = pgTable(
     folderName: text("folder_name"),
     isPinned: boolean("is_pinned").notNull().default(false),
     isTemporary: boolean("is_temporary").notNull().default(false),
+    temporaryExpiresAt: timestamp("temporary_expires_at", { withTimezone: true }),
+    terminatedAt: timestamp("terminated_at", { withTimezone: true }),
     systemInstruction: text("system_instruction"),
     selectedModelId: uuid("selected_model_id"),
     routerMode: text("router_mode").notNull().default("auto"),
@@ -347,6 +349,23 @@ export const messageAttachments = pgTable(
   },
   (table) => [
     index("message_attachments_ws_conv_idx").on(table.workspaceId, table.conversationId),
+  ]
+);
+
+export const attachmentPurgeQueue = pgTable(
+  "attachment_purge_queue",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    workspaceId: uuid("workspace_id").notNull(),
+    attachmentId: uuid("attachment_id").notNull(),
+    storageKey: text("storage_key").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("attachment_purge_queue_next_idx").on(table.nextAttemptAt, table.attempts),
   ]
 );
 

@@ -7,7 +7,7 @@ async function main() {
   const env = parseApiEnv();
   const pool = createDbPool(env.DATABASE_URL, { role: "nexus_app" });
   const db = createDbClient(pool);
-  const app = await buildApp({ env, db, pool });
+  const app = await buildApp({ env, db, pool, enableBackgroundGc: true });
 
   const shutdown = async () => {
     await app.close();

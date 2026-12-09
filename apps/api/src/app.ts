@@ -17,6 +17,7 @@ import {
   auditEvents,
   createWorkspaceWithDefaults,
   projects,
+  runIntelligenceGarbageCollection,
   StreamConcurrencyLimitError,
   TenantAuthorizationError,
   withWorkspaceScope,
@@ -73,6 +74,9 @@ export interface BuildAppOptions {
   adapters?: AdapterRegistry;
   testFixtureResolver?: (candidate: GatewayCandidateModel) => TestAdapterFixture | undefined;
   testConnectionFixtureResolver?: (credentialId: string) => TestAdapterFixture | undefined;
+  /** Periodic GC sweeper for temporary chat expiry and queued blob purges (enabled by default in runtime server). */
+  enableBackgroundGc?: boolean;
+  gcIntervalMs?: number;
 }
 
 function toWebHeaders(rawHeaders: FastifyRequest["headers"]): Headers {
@@ -97,6 +101,8 @@ export async function buildApp({
   adapters,
   testFixtureResolver,
   testConnectionFixtureResolver,
+  enableBackgroundGc = false,
+  gcIntervalMs = 5 * 60_000,
 }: BuildAppOptions): Promise<FastifyInstance> {
   const app = Fastify({
     logger: {
@@ -1093,6 +1099,45 @@ export async function buildApp({
       app.log.warn("Database unreachable on API startup; /api/v1/health will report degraded.");
     }
   });
+
+  // Lightweight periodic GC sweeper for expired temporary chats & retryable blob purges
+  if (enableBackgroundGc) {
+    const gcAbort = new AbortController();
+    let inFlightSweep: Promise<void> | null = null;
+
+    const triggerSweep = () => {
+      if (gcAbort.signal.aborted || inFlightSweep) return;
+      inFlightSweep = runIntelligenceGarbageCollection(pool, db, intelligenceCtx.attachmentStorage, {
+        signal: gcAbort.signal,
+      })
+        .then((summary) => {
+          if (
+            summary.expiredOrTerminatedPurged > 0 ||
+            summary.blobsDeleted > 0 ||
+            summary.blobsFailed > 0
+          ) {
+            app.log.info({ gc: summary }, "Intelligence garbage collection sweep completed");
+          }
+        })
+        .catch((err) => {
+          app.log.warn({ err }, "Intelligence garbage collection sweep failed");
+        })
+        .finally(() => {
+          inFlightSweep = null;
+        });
+    };
+
+    const gcTimer = setInterval(triggerSweep, Math.max(5_000, gcIntervalMs));
+    gcTimer.unref();
+
+    app.addHook("onClose", async () => {
+      clearInterval(gcTimer);
+      gcAbort.abort();
+      if (inFlightSweep) {
+        await inFlightSweep.catch(() => undefined);
+      }
+    });
+  }
 
   return app;
 }

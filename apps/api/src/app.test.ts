@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import os from "node:os";
 import { Writable } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
@@ -128,7 +129,7 @@ describe("NEXUS API core contract & log redaction (no DB required)", () => {
     });
     const origCwd = process.cwd();
     try {
-      process.chdir("src");
+      process.chdir(os.tmpdir());
       const envB = parseApiEnv({
         NODE_ENV: "test",
         DATABASE_URL: "postgresql://nexus:invalid@127.0.0.1:59999/nexus_unreachable",

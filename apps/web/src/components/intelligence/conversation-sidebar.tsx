@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Folder, Lock, MessageSquarePlus, Pin, PinOff, Search, Trash2, Pencil, Check, X } from "lucide-react";
+import { Folder, Lock, MessageSquarePlus, Pin, PinOff, Search, Timer, Trash2, Pencil, Check, X } from "lucide-react";
 import type { ConversationDto } from "@nexus/shared-types";
 import { Button, Input, cn } from "@nexus/ui";
 
@@ -185,23 +185,41 @@ export function ConversationSidebar({
     <div className="flex h-full flex-col bg-[var(--nexus-surface-1)]">
       <div className="space-y-2 border-b border-[var(--nexus-border)] p-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--nexus-text)]">
+          <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-semibold text-[var(--nexus-text)]">
             <Lock className="h-3.5 w-3.5 text-[var(--nexus-intelligence)]" aria-hidden="true" />
-            Private Threads
+            Threads
           </span>
-          <Button
-            type="button"
-            size="sm"
-            disabled={!canCreate}
-            onClick={() => {
-              onCreateConversation();
-              onCloseMobile();
-            }}
-            className="h-8 px-2.5 text-xs"
-          >
-            <MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />
-            New chat
-          </Button>
+          <div className="flex shrink-0 items-center gap-1">
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={!canCreate}
+              title="Start temporary session (24h inactivity TTL)"
+              aria-label="New temporary chat"
+              onClick={() => {
+                onCreateConversation({ isTemporary: true });
+                onCloseMobile();
+              }}
+              className="h-8 shrink-0 whitespace-nowrap px-2 text-xs"
+            >
+              <Timer className="h-3.5 w-3.5" aria-hidden="true" />
+              Temp
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!canCreate}
+              onClick={() => {
+                onCreateConversation();
+                onCloseMobile();
+              }}
+              className="h-8 shrink-0 whitespace-nowrap px-2.5 text-xs"
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />
+              New chat
+            </Button>
+          </div>
         </div>
 
         <div className="relative">

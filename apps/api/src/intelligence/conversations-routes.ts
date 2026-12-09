@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import {
+  attachmentPurgeQueue,
+  auditEvents,
   chatIdempotencyRecords,
   conversations,
   messageAttachments,
@@ -75,6 +77,19 @@ const CompletionResponseSchema = z.object({
   latencyMs: z.number().int(),
 });
 
+const TEMP_CHAT_TTL_MS = 24 * 60 * 60 * 1000;
+
+function activeConversationFilter(now: Date) {
+  return and(
+    isNull(conversations.terminatedAt),
+    or(
+      eq(conversations.isTemporary, false),
+      isNull(conversations.temporaryExpiresAt),
+      gt(conversations.temporaryExpiresAt, now)
+    )
+  );
+}
+
 function toConversationDto(row: typeof conversations.$inferSelect): z.infer<typeof ConversationDtoSchema> {
   return {
     id: row.id,
@@ -86,6 +101,7 @@ function toConversationDto(row: typeof conversations.$inferSelect): z.infer<type
     folderName: row.folderName,
     isPinned: row.isPinned,
     isTemporary: row.isTemporary,
+    temporaryExpiresAt: row.temporaryExpiresAt ? row.temporaryExpiresAt.toISOString() : null,
     systemInstruction: row.systemInstruction,
     selectedModelId: row.selectedModelId,
     routerMode: row.routerMode as RouterMode,
@@ -173,6 +189,7 @@ async function prepareConversationTurn(
     async ({ tx, workspaceId, userId }) => {
       await assertWithinWorkspaceRpmLimits(tx, workspaceId, userId);
 
+      const now = new Date();
       const [conv] = await tx
         .select()
         .from(conversations)
@@ -180,13 +197,26 @@ async function prepareConversationTurn(
           and(
             eq(conversations.workspaceId, workspaceId),
             eq(conversations.createdByUserId, userId),
-            eq(conversations.id, params.conversationId)
+            eq(conversations.id, params.conversationId),
+            activeConversationFilter(now)
           )
         )
         .limit(1);
 
       if (!conv) {
         throw new HttpError(404, "CONVERSATION_NOT_FOUND", "Private conversation not found.");
+      }
+
+      if (conv.isTemporary) {
+        await tx
+          .update(conversations)
+          .set({
+            temporaryExpiresAt: new Date(now.getTime() + TEMP_CHAT_TTL_MS),
+            updatedAt: now,
+          })
+          .where(
+            and(eq(conversations.workspaceId, workspaceId), eq(conversations.id, conv.id))
+          );
       }
 
       const allMsgs = await tx
@@ -524,12 +554,16 @@ async function persistTurnOutcome(
           ? params.prepared.userPromptText.slice(0, 60)
           : undefined;
 
+      const now = new Date();
       await tx
         .update(conversations)
         .set({
           activeLeafMessageId: insertedAssistant.id,
           ...(nextTitle ? { title: nextTitle } : {}),
-          updatedAt: new Date(),
+          ...(params.prepared.conversation.isTemporary
+            ? { temporaryExpiresAt: new Date(now.getTime() + TEMP_CHAT_TTL_MS) }
+            : {}),
+          updatedAt: now,
         })
         .where(
           and(
@@ -600,6 +634,7 @@ export function registerConversationAndUsageRoutes(
             }
           }
 
+          const now = new Date();
           const [inserted] = await tx
             .insert(conversations)
             .values({
@@ -610,6 +645,9 @@ export function registerConversationAndUsageRoutes(
               title: request.body.title,
               folderName: request.body.folderName ?? null,
               isTemporary: request.body.isTemporary,
+              temporaryExpiresAt: request.body.isTemporary
+                ? new Date(now.getTime() + TEMP_CHAT_TTL_MS)
+                : null,
               systemInstruction: request.body.systemInstruction ?? null,
               selectedModelId: request.body.selectedModelId ?? null,
               routerMode: request.body.routerMode,
@@ -645,13 +683,15 @@ export function registerConversationAndUsageRoutes(
         ctx.db,
         { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
         async ({ tx, workspaceId, userId }) => {
+          const now = new Date();
           const rows = await tx
             .select()
             .from(conversations)
             .where(
               and(
                 eq(conversations.workspaceId, workspaceId),
-                eq(conversations.createdByUserId, userId)
+                eq(conversations.createdByUserId, userId),
+                activeConversationFilter(now)
               )
             )
             .orderBy(desc(conversations.isPinned), desc(conversations.updatedAt));
@@ -691,6 +731,7 @@ export function registerConversationAndUsageRoutes(
         ctx.db,
         { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
         async ({ tx, workspaceId, userId }) => {
+          const now = new Date();
           const [conv] = await tx
             .select()
             .from(conversations)
@@ -698,7 +739,8 @@ export function registerConversationAndUsageRoutes(
               and(
                 eq(conversations.workspaceId, workspaceId),
                 eq(conversations.createdByUserId, userId),
-                eq(conversations.id, request.params.conversationId)
+                eq(conversations.id, request.params.conversationId),
+                activeConversationFilter(now)
               )
             )
             .limit(1);
@@ -765,6 +807,7 @@ export function registerConversationAndUsageRoutes(
         ctx.db,
         { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
         async ({ tx, workspaceId, userId }) => {
+          const now = new Date();
           const [conv] = await tx
             .select()
             .from(conversations)
@@ -772,7 +815,8 @@ export function registerConversationAndUsageRoutes(
               and(
                 eq(conversations.workspaceId, workspaceId),
                 eq(conversations.createdByUserId, userId),
-                eq(conversations.id, request.params.conversationId)
+                eq(conversations.id, request.params.conversationId),
+                activeConversationFilter(now)
               )
             )
             .limit(1);
@@ -857,6 +901,135 @@ export function registerConversationAndUsageRoutes(
     }
   );
 
+  typed.post(
+    "/api/v1/workspaces/:workspaceId/conversations/:conversationId/end-session",
+    {
+      schema: {
+        tags: ["Intelligence - Conversations"],
+        summary: "Immediately terminate a conversation session, revoke access, and purge its attachments",
+        params: z.object({
+          workspaceId: z.string().uuid(),
+          conversationId: z.string().uuid(),
+        }),
+        response: {
+          200: z.object({
+            ended: z.boolean(),
+            purgedAttachmentsCount: z.number().int(),
+          }),
+          401: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+        },
+      },
+    },
+    async (request) => {
+      const sess = await ctx.requireSession(request);
+      const now = new Date();
+      const queued = await withWorkspaceScope(
+        ctx.db,
+        { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
+        async ({ tx, workspaceId, userId }) => {
+          const [conv] = await tx
+            .select({ id: conversations.id, isTemporary: conversations.isTemporary })
+            .from(conversations)
+            .where(
+              and(
+                eq(conversations.workspaceId, workspaceId),
+                eq(conversations.createdByUserId, userId),
+                eq(conversations.id, request.params.conversationId),
+                activeConversationFilter(now)
+              )
+            )
+            .limit(1);
+
+          if (!conv) {
+            throw new HttpError(404, "CONVERSATION_NOT_FOUND", "Private conversation not found.");
+          }
+
+          const atts = await tx
+            .select({ id: messageAttachments.id, storageKey: messageAttachments.storageKey })
+            .from(messageAttachments)
+            .where(
+              and(
+                eq(messageAttachments.workspaceId, workspaceId),
+                eq(messageAttachments.conversationId, conv.id)
+              )
+            );
+
+          const queuedRows: Array<{ queueId: string; storageKey: string }> = [];
+          for (const att of atts) {
+            const [q] = await tx
+              .insert(attachmentPurgeQueue)
+              .values({
+                workspaceId,
+                attachmentId: att.id,
+                storageKey: att.storageKey,
+                attempts: 0,
+                nextAttemptAt: now,
+              })
+              .returning({ id: attachmentPurgeQueue.id });
+            if (q) {
+              queuedRows.push({ queueId: q.id, storageKey: att.storageKey });
+            }
+          }
+
+          await tx
+            .update(conversations)
+            .set({
+              terminatedAt: now,
+              activeLeafMessageId: null,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(conversations.workspaceId, workspaceId),
+                eq(conversations.createdByUserId, userId),
+                eq(conversations.id, conv.id)
+              )
+            );
+
+          await tx.insert(auditEvents).values({
+            workspaceId,
+            userId,
+            action: "conversation.session_ended",
+            resourceType: "conversation",
+            resourceId: conv.id,
+            metadata: {
+              isTemporary: conv.isTemporary,
+              attachmentsQueued: queuedRows.length,
+            },
+          });
+
+          return queuedRows;
+        }
+      );
+
+      let purgedAttachmentsCount = 0;
+      for (const item of queued) {
+        try {
+          await ctx.attachmentStorage.delete(item.storageKey);
+          await ctx.db
+            .delete(attachmentPurgeQueue)
+            .where(eq(attachmentPurgeQueue.id, item.queueId));
+          purgedAttachmentsCount += 1;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message.slice(0, 240) : "Blob unlink error";
+          await ctx.db
+            .update(attachmentPurgeQueue)
+            .set({
+              attempts: 1,
+              nextAttemptAt: new Date(Date.now() + 30_000),
+              lastError: msg,
+            })
+            .where(eq(attachmentPurgeQueue.id, item.queueId))
+            .catch(() => undefined);
+        }
+      }
+
+      return { ended: true, purgedAttachmentsCount };
+    }
+  );
+
   typed.delete(
     "/api/v1/workspaces/:workspaceId/conversations/:conversationId",
     {
@@ -877,41 +1050,87 @@ export function registerConversationAndUsageRoutes(
     },
     async (request) => {
       const sess = await ctx.requireSession(request);
-      const storageKeys = await withWorkspaceScope(
+      const now = new Date();
+      const queued = await withWorkspaceScope(
         ctx.db,
         { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
         async ({ tx, workspaceId, userId }) => {
+          const [existing] = await tx
+            .select({ id: conversations.id })
+            .from(conversations)
+            .where(
+              and(
+                eq(conversations.workspaceId, workspaceId),
+                eq(conversations.createdByUserId, userId),
+                eq(conversations.id, request.params.conversationId),
+                activeConversationFilter(now)
+              )
+            )
+            .limit(1);
+
+          if (!existing) {
+            throw new HttpError(404, "CONVERSATION_NOT_FOUND", "Private conversation not found.");
+          }
+
           const atts = await tx
-            .select({ storageKey: messageAttachments.storageKey })
+            .select({ id: messageAttachments.id, storageKey: messageAttachments.storageKey })
             .from(messageAttachments)
             .where(
               and(
                 eq(messageAttachments.workspaceId, workspaceId),
-                eq(messageAttachments.conversationId, request.params.conversationId)
+                eq(messageAttachments.conversationId, existing.id)
               )
             );
 
-          const [deleted] = await tx
+          const queuedRows: Array<{ queueId: string; storageKey: string }> = [];
+          for (const att of atts) {
+            const [q] = await tx
+              .insert(attachmentPurgeQueue)
+              .values({
+                workspaceId,
+                attachmentId: att.id,
+                storageKey: att.storageKey,
+                attempts: 0,
+                nextAttemptAt: now,
+              })
+              .returning({ id: attachmentPurgeQueue.id });
+            if (q) {
+              queuedRows.push({ queueId: q.id, storageKey: att.storageKey });
+            }
+          }
+
+          await tx
             .delete(conversations)
             .where(
               and(
                 eq(conversations.workspaceId, workspaceId),
                 eq(conversations.createdByUserId, userId),
-                eq(conversations.id, request.params.conversationId)
+                eq(conversations.id, existing.id)
               )
-            )
-            .returning({ id: conversations.id });
+            );
 
-          if (!deleted) {
-            throw new HttpError(404, "CONVERSATION_NOT_FOUND", "Private conversation not found.");
-          }
-
-          return atts.map((a) => a.storageKey);
+          return queuedRows;
         }
       );
 
-      for (const key of storageKeys) {
-        await ctx.attachmentStorage.delete(key).catch(() => undefined);
+      for (const item of queued) {
+        try {
+          await ctx.attachmentStorage.delete(item.storageKey);
+          await ctx.db
+            .delete(attachmentPurgeQueue)
+            .where(eq(attachmentPurgeQueue.id, item.queueId));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message.slice(0, 240) : "Blob unlink error";
+          await ctx.db
+            .update(attachmentPurgeQueue)
+            .set({
+              attempts: 1,
+              nextAttemptAt: new Date(Date.now() + 30_000),
+              lastError: msg,
+            })
+            .where(eq(attachmentPurgeQueue.id, item.queueId))
+            .catch(() => undefined);
+        }
       }
 
       return { deleted: true };

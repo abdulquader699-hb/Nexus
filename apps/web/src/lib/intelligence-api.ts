@@ -434,6 +434,11 @@ export const intelligenceApi = {
       `/api/v1/workspaces/${workspaceId}/conversations/${conversationId}`,
       { method: "DELETE" }
     ),
+  endConversationSession: (workspaceId: string, conversationId: string) =>
+    apiFetch<{ ended: boolean; purgedAttachmentsCount: number }>(
+      `/api/v1/workspaces/${workspaceId}/conversations/${conversationId}/end-session`,
+      { method: "POST", body: JSON.stringify({}) }
+    ),
 
   listAttachments: (workspaceId: string, conversationId: string) =>
     apiFetch<{ items: AttachmentMetadataDto[] }>(

@@ -1,11 +1,17 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, or } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
-import { auditEvents, conversations, messageAttachments, withWorkspaceScope } from "@nexus/db";
+import {
+  attachmentPurgeQueue,
+  auditEvents,
+  conversations,
+  messageAttachments,
+  withWorkspaceScope,
+} from "@nexus/db";
 import { ATTACHMENT_LIMITS, validateAttachmentBytes } from "@nexus/security";
 import { ApiErrorSchema } from "@nexus/shared-types";
 import { HttpError, type IntelligenceContext } from "./context.js";
@@ -57,6 +63,17 @@ function decodeStrictBase64(raw: string): Buffer {
   return Buffer.from(normalized, "base64");
 }
 
+function activeConversationFilter(now: Date) {
+  return and(
+    isNull(conversations.terminatedAt),
+    or(
+      eq(conversations.isTemporary, false),
+      isNull(conversations.temporaryExpiresAt),
+      gt(conversations.temporaryExpiresAt, now)
+    )
+  );
+}
+
 export function registerAttachmentRoutes(
   app: FastifyInstance,
   ctx: IntelligenceContext
@@ -98,7 +115,8 @@ export function registerAttachmentRoutes(
         bytes,
       });
 
-      // Verify private conversation ownership before touching AttachmentStorage
+      // Verify active private conversation ownership before touching AttachmentStorage
+      const now = new Date();
       await withWorkspaceScope(
         ctx.db,
         { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
@@ -110,7 +128,8 @@ export function registerAttachmentRoutes(
               and(
                 eq(conversations.workspaceId, workspaceId),
                 eq(conversations.createdByUserId, userId),
-                eq(conversations.id, request.params.conversationId)
+                eq(conversations.id, request.params.conversationId),
+                activeConversationFilter(now)
               )
             )
             .limit(1);
@@ -200,6 +219,7 @@ export function registerAttachmentRoutes(
     },
     async (request) => {
       const sess = await ctx.requireSession(request);
+      const now = new Date();
       const items = await withWorkspaceScope(
         ctx.db,
         { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
@@ -211,7 +231,8 @@ export function registerAttachmentRoutes(
               and(
                 eq(conversations.workspaceId, workspaceId),
                 eq(conversations.createdByUserId, userId),
-                eq(conversations.id, request.params.conversationId)
+                eq(conversations.id, request.params.conversationId),
+                activeConversationFilter(now)
               )
             )
             .limit(1);
@@ -258,10 +279,27 @@ export function registerAttachmentRoutes(
     },
     async (request, reply) => {
       const sess = await ctx.requireSession(request);
+      const now = new Date();
       const row = await withWorkspaceScope(
         ctx.db,
         { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
-        async ({ tx, workspaceId }) => {
+        async ({ tx, workspaceId, userId }) => {
+          const [conv] = await tx
+            .select({ id: conversations.id })
+            .from(conversations)
+            .where(
+              and(
+                eq(conversations.workspaceId, workspaceId),
+                eq(conversations.createdByUserId, userId),
+                eq(conversations.id, request.params.conversationId),
+                activeConversationFilter(now)
+              )
+            )
+            .limit(1);
+          if (!conv) {
+            throw new HttpError(404, "CONVERSATION_NOT_FOUND", "Private conversation not found.");
+          }
+
           const [found] = await tx
             .select()
             .from(messageAttachments)
@@ -315,10 +353,27 @@ export function registerAttachmentRoutes(
     },
     async (request) => {
       const sess = await ctx.requireSession(request);
-      const storageKey = await withWorkspaceScope(
+      const now = new Date();
+      const queued = await withWorkspaceScope(
         ctx.db,
         { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
         async ({ tx, workspaceId, userId }) => {
+          const [conv] = await tx
+            .select({ id: conversations.id })
+            .from(conversations)
+            .where(
+              and(
+                eq(conversations.workspaceId, workspaceId),
+                eq(conversations.createdByUserId, userId),
+                eq(conversations.id, request.params.conversationId),
+                activeConversationFilter(now)
+              )
+            )
+            .limit(1);
+          if (!conv) {
+            throw new HttpError(404, "CONVERSATION_NOT_FOUND", "Private conversation not found.");
+          }
+
           const [deleted] = await tx
             .delete(messageAttachments)
             .where(
@@ -334,6 +389,17 @@ export function registerAttachmentRoutes(
             throw new HttpError(404, "ATTACHMENT_NOT_FOUND", "Attachment not found.");
           }
 
+          const [q] = await tx
+            .insert(attachmentPurgeQueue)
+            .values({
+              workspaceId,
+              attachmentId: deleted.id,
+              storageKey: deleted.storageKey,
+              attempts: 0,
+              nextAttemptAt: now,
+            })
+            .returning({ id: attachmentPurgeQueue.id });
+
           await tx.insert(auditEvents).values({
             workspaceId,
             userId,
@@ -343,11 +409,31 @@ export function registerAttachmentRoutes(
             metadata: { conversationId: request.params.conversationId },
           });
 
-          return deleted.storageKey;
+          return { queueId: q?.id ?? null, storageKey: deleted.storageKey };
         }
       );
 
-      await ctx.attachmentStorage.delete(storageKey).catch(() => undefined);
+      try {
+        await ctx.attachmentStorage.delete(queued.storageKey);
+        if (queued.queueId) {
+          await ctx.db
+            .delete(attachmentPurgeQueue)
+            .where(eq(attachmentPurgeQueue.id, queued.queueId));
+        }
+      } catch (err) {
+        if (queued.queueId) {
+          const msg = err instanceof Error ? err.message.slice(0, 240) : "Blob unlink error";
+          await ctx.db
+            .update(attachmentPurgeQueue)
+            .set({
+              attempts: 1,
+              nextAttemptAt: new Date(Date.now() + 30_000),
+              lastError: msg,
+            })
+            .where(eq(attachmentPurgeQueue.id, queued.queueId))
+            .catch(() => undefined);
+        }
+      }
       return { deleted: true };
     }
   );

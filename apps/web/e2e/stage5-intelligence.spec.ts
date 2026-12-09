@@ -29,7 +29,7 @@ test.describe("NEXUS Phase 2 Stage 5 — Intelligence Studio E2E", () => {
     test.skip(health.database !== "connected", "PostgreSQL database is not connected");
 
     const remaining = Number(healthRes.headers()["x-ratelimit-remaining"] ?? "120");
-    if (Number.isFinite(remaining) && remaining < 65) {
+    if (Number.isFinite(remaining) && remaining < 95) {
       const resetSec = Number(healthRes.headers()["x-ratelimit-reset"] ?? "40");
       await page.waitForTimeout(Math.max(5, Math.min(62, resetSec + 2)) * 1000);
     }
@@ -310,6 +310,23 @@ test.describe("NEXUS Phase 2 Stage 5 — Intelligence Studio E2E", () => {
       page.getByRole("alert").filter({ hasText: "Generation stopped by user request." })
     ).toBeVisible();
     await page.unroute("**/conversations/*/stream");
+
+    // 14. Create a temporary session, verify 24h TTL indicator, and immediately revoke via End Session
+    const preTempHealth = await page.request.get("/api/v1/health");
+    const preTempRem = Number(preTempHealth.headers()["x-ratelimit-remaining"] ?? "120");
+    if (preTempHealth.status() === 429 || (Number.isFinite(preTempRem) && preTempRem < 10)) {
+      const resetSec = Number(preTempHealth.headers()["x-ratelimit-reset"] ?? "35");
+      await page.waitForTimeout(Math.max(5, Math.min(62, resetSec + 2)) * 1000);
+    }
+    if (isMobile) {
+      await page.getByRole("button", { name: "Open conversations menu" }).click();
+    }
+    await page.getByRole("button", { name: "New temporary chat" }).click();
+    await expect(page.getByText("Temporary · 24h TTL")).toBeVisible();
+    await expect(page.getByRole("button", { name: "End Session" })).toBeVisible();
+    await page.getByRole("button", { name: "End Session" }).click();
+    await expect(page.getByText("Temporary · 24h TTL")).toHaveCount(0);
+    await expect(page.getByText("Temporary session ended")).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
   });

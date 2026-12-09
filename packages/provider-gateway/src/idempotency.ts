@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, or, sql } from "drizzle-orm";
 import {
   activeStreamSlots,
   chatIdempotencyRecords,
@@ -112,8 +112,9 @@ export type BeginIdempotencyResult =
 
 export async function assertOwnedConversation(
   db: NexusDatabase,
-  params: { workspaceId: string; userId: string; conversationId: string }
+  params: { workspaceId: string; userId: string; conversationId: string; now?: Date }
 ): Promise<void> {
+  const now = params.now ?? new Date();
   await withWorkspaceScope(
     db,
     { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
@@ -125,7 +126,13 @@ export async function assertOwnedConversation(
           and(
             eq(conversations.workspaceId, workspaceId),
             eq(conversations.createdByUserId, userId),
-            eq(conversations.id, params.conversationId)
+            eq(conversations.id, params.conversationId),
+            isNull(conversations.terminatedAt),
+            or(
+              eq(conversations.isTemporary, false),
+              isNull(conversations.temporaryExpiresAt),
+              gt(conversations.temporaryExpiresAt, now)
+            )
           )
         )
         .limit(1);
@@ -190,7 +197,13 @@ export async function beginIdempotentExecution(
           and(
             eq(conversations.workspaceId, workspaceId),
             eq(conversations.createdByUserId, userId),
-            eq(conversations.id, params.conversationId)
+            eq(conversations.id, params.conversationId),
+            isNull(conversations.terminatedAt),
+            or(
+              eq(conversations.isTemporary, false),
+              isNull(conversations.temporaryExpiresAt),
+              gt(conversations.temporaryExpiresAt, now)
+            )
           )
         )
         .limit(1);

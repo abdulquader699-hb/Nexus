@@ -310,6 +310,26 @@ export default function IntelligenceStudioPage(): React.ReactElement {
     }
   }
 
+  async function handleEndConversationSession(convId: string) {
+    if (!activeWorkspace) return;
+    await intelligenceApi.endConversationSession(activeWorkspace.id, convId);
+    const nextList = conversations.filter((c) => c.id !== convId);
+    setConversations(nextList);
+    if (activeConversationId === convId) {
+      const nextId = nextList[0]?.id ?? null;
+      setActiveConversationId(nextId);
+      if (nextId) {
+        await loadConversationDetail(activeWorkspace.id, nextId);
+      } else {
+        setActiveConversation(null);
+        setActiveBranchMessages([]);
+        setAllMessages([]);
+        setConvAttachments([]);
+      }
+    }
+    setThreadState({ status: "verified", label: "Temporary session ended" });
+  }
+
   async function handleRefreshConversation(convId: string) {
     if (!activeWorkspace) return;
     const [detail, attRes] = await Promise.all([
@@ -440,6 +460,7 @@ export default function IntelligenceStudioPage(): React.ReactElement {
             onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
             onEnsureConversation={handleEnsureConversation}
             onRefreshConversation={handleRefreshConversation}
+            onEndSession={handleEndConversationSession}
             onSwitchToProvidersTab={() => setActiveTab("providers")}
             onThreadStatusChange={(status, label) => setThreadState({ status, label })}
           />

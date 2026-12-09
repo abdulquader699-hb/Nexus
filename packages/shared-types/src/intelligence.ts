@@ -248,6 +248,7 @@ export const ConversationDtoSchema = z.object({
   folderName: z.string().nullable(),
   isPinned: z.boolean(),
   isTemporary: z.boolean(),
+  temporaryExpiresAt: z.string().nullable().optional(),
   systemInstruction: z.string().nullable(),
   selectedModelId: z.string().uuid().nullable(),
   routerMode: RouterModeSchema,

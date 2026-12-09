@@ -1,12 +1,16 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path, { resolve } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { CredentialCipher } from "@nexus/security";
+import { CredentialCipher, LocalDiskAttachmentStorage } from "@nexus/security";
 import { createDbClient, createDbPool, type NexusDatabase } from "./client.js";
+import { runIntelligenceGarbageCollection } from "./gc.js";
 import {
   activeStreamSlots,
+  attachmentPurgeQueue,
   conversations,
   globalModelCatalog,
   messageAttachments,
@@ -620,4 +624,195 @@ describe.skipIf(!dbUrl)("Phase 2 Stage 1 PostgreSQL 17 Schema, FKs, RLS, Rotatio
       slotId: recovered.slotId,
     });
   });
+
+  it("P0-12: sweeps expired temporary & terminated chats, retries failed blob unlinks, and honors advisory lock concurrency", async () => {
+    const suffix = randomBytes(4).toString("hex");
+    const gcUserId = `gc-${suffix}`;
+    await adminDb.insert(user).values({
+      id: gcUserId,
+      name: "GC Owner",
+      email: `${gcUserId}@nexus.local`,
+      emailVerified: false,
+    });
+    const ws = await createWorkspaceWithDefaults(appDb, {
+      name: `GC WS ${suffix}`,
+      ownerUserId: gcUserId,
+    });
+
+    const storageDir = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-gc-test-"));
+    const storage = new LocalDiskAttachmentStorage(storageDir);
+    const futureDate = new Date(Date.now() + 12 * 3600 * 1000);
+    const pastDate = new Date(Date.now() - 60_000);
+
+    try {
+      const ids = await withWorkspaceScope(
+        appDb,
+        { workspaceId: ws.id, userId: gcUserId, minimumRole: "member" },
+        async ({ tx }) => {
+          const [perm] = await tx
+            .insert(conversations)
+            .values({ workspaceId: ws.id, createdByUserId: gcUserId, title: "Permanent" })
+            .returning();
+          const [activeTemp] = await tx
+            .insert(conversations)
+            .values({
+              workspaceId: ws.id,
+              createdByUserId: gcUserId,
+              title: "Active Temp",
+              isTemporary: true,
+              temporaryExpiresAt: futureDate,
+            })
+            .returning();
+          const [expiredTemp] = await tx
+            .insert(conversations)
+            .values({
+              workspaceId: ws.id,
+              createdByUserId: gcUserId,
+              title: "Expired Temp",
+              isTemporary: true,
+              temporaryExpiresAt: pastDate,
+            })
+            .returning();
+          const [terminatedConv] = await tx
+            .insert(conversations)
+            .values({
+              workspaceId: ws.id,
+              createdByUserId: gcUserId,
+              title: "Ended Session",
+              isTemporary: true,
+              temporaryExpiresAt: futureDate,
+              terminatedAt: new Date(),
+            })
+            .returning();
+
+          const permAttKey = `${ws.id}/${perm!.id}/keep.txt`;
+          const expAttKey = `${ws.id}/${expiredTemp!.id}/expired.txt`;
+          const termAttKey = `${ws.id}/${terminatedConv!.id}/ended.txt`;
+          await storage.put({ storageKey: permAttKey, bytes: Buffer.from("keep"), mimeType: "text/plain" });
+          await storage.put({ storageKey: expAttKey, bytes: Buffer.from("exp"), mimeType: "text/plain" });
+          await storage.put({ storageKey: termAttKey, bytes: Buffer.from("end"), mimeType: "text/plain" });
+
+          await tx.insert(messageAttachments).values([
+            {
+              workspaceId: ws.id,
+              conversationId: perm!.id,
+              uploadedByUserId: gcUserId,
+              filename: "keep.txt",
+              mimeType: "text/plain",
+              byteSize: 4,
+              sha256: "a".repeat(64),
+              storageKey: permAttKey,
+            },
+            {
+              workspaceId: ws.id,
+              conversationId: expiredTemp!.id,
+              uploadedByUserId: gcUserId,
+              filename: "expired.txt",
+              mimeType: "text/plain",
+              byteSize: 3,
+              sha256: "b".repeat(64),
+              storageKey: expAttKey,
+            },
+            {
+              workspaceId: ws.id,
+              conversationId: terminatedConv!.id,
+              uploadedByUserId: gcUserId,
+              filename: "ended.txt",
+              mimeType: "text/plain",
+              byteSize: 3,
+              sha256: "c".repeat(64),
+              storageKey: termAttKey,
+            },
+          ]);
+
+          return {
+            permId: perm!.id,
+            activeTempId: activeTemp!.id,
+            expiredTempId: expiredTemp!.id,
+            terminatedId: terminatedConv!.id,
+            permAttKey,
+            expAttKey,
+            termAttKey,
+          };
+        }
+      );
+
+      // 1. Advisory lock contention check: holding the lock on another connection causes concurrent GC to skip immediately
+      const lockHolder = await appPool.connect();
+      try {
+        await lockHolder.query("SELECT pg_advisory_lock($1::int4, $2::int4)", [0x4e580004, 1]);
+        const skippedSummary = await runIntelligenceGarbageCollection(appPool, appDb, storage);
+        expect(skippedSummary.acquiredLock).toBe(false);
+        expect(skippedSummary.expiredOrTerminatedPurged).toBe(0);
+      } finally {
+        await lockHolder.query("SELECT pg_advisory_unlock($1::int4, $2::int4)", [0x4e580004, 1]);
+        lockHolder.release();
+      }
+
+      // 2. Flaky storage wrapper fails once for expAttKey to test retry queue & audit, then succeeds on next sweep
+      let failOnce = true;
+      const flakyStorage = {
+        ...storage,
+        put: storage.put.bind(storage),
+        getStream: storage.getStream.bind(storage),
+        async delete(key: string) {
+          if (failOnce && key === ids.expAttKey) {
+            failOnce = false;
+            throw new Error("Simulated EBUSY transient unlink failure");
+          }
+          await storage.delete(key);
+        },
+      };
+
+      const sweep1 = await runIntelligenceGarbageCollection(appPool, appDb, flakyStorage, {
+        workspaceId: ws.id,
+        batchSize: 50,
+      });
+      expect(sweep1.acquiredLock).toBe(true);
+      expect(sweep1.expiredOrTerminatedPurged).toBeGreaterThanOrEqual(2);
+      expect(sweep1.blobsDeleted).toBeGreaterThanOrEqual(1);
+      expect(sweep1.blobsFailed).toBeGreaterThanOrEqual(1);
+
+      // Permanent & active-temp conversations remain intact alongside permanent attachment blob
+      const remaining = await withWorkspaceScope(
+        appDb,
+        { workspaceId: ws.id, userId: gcUserId, minimumRole: "member" },
+        ({ tx }) => tx.select({ id: conversations.id }).from(conversations)
+      );
+      expect(remaining.map((r) => r.id).sort()).toEqual([ids.activeTempId, ids.permId].sort());
+      await expect(fs.stat(path.join(storageDir, ids.permAttKey))).resolves.toBeTruthy();
+      await expect(fs.stat(path.join(storageDir, ids.termAttKey))).rejects.toThrow();
+
+      // Failed blob sits in attachment_purge_queue with retry metadata; bump next_attempt_at -> retry sweep deletes it
+      const queuedRows = await adminDb
+        .select()
+        .from(attachmentPurgeQueue)
+        .where(eq(attachmentPurgeQueue.workspaceId, ws.id));
+      expect(queuedRows).toHaveLength(1);
+      expect(queuedRows[0]?.attempts).toBe(1);
+      expect(queuedRows[0]?.lastError).toContain("EBUSY");
+
+      await adminDb
+        .update(attachmentPurgeQueue)
+        .set({ nextAttemptAt: new Date(Date.now() - 1000) })
+        .where(eq(attachmentPurgeQueue.id, queuedRows[0]!.id));
+
+      const sweep2 = await runIntelligenceGarbageCollection(appPool, appDb, flakyStorage, {
+        workspaceId: ws.id,
+        batchSize: 50,
+      });
+      expect(sweep2.acquiredLock).toBe(true);
+      expect(sweep2.blobsDeleted).toBe(1);
+      expect(sweep2.blobsFailed).toBe(0);
+      await expect(fs.stat(path.join(storageDir, ids.expAttKey))).rejects.toThrow();
+
+      const remainingQueue = await adminDb
+        .select()
+        .from(attachmentPurgeQueue)
+        .where(eq(attachmentPurgeQueue.workspaceId, ws.id));
+      expect(remainingQueue).toHaveLength(0);
+    } finally {
+      await fs.rm(storageDir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

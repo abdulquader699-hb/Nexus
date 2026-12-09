@@ -43,6 +43,13 @@
       "when": 1796800800000,
       "tag": "0005_p0_idempotency_slot_id",
       "breakpoints": false
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796804400000,
+      "tag": "0006_p0_temp_chat_ttl",
+      "breakpoints": false
     }
   ]
 }

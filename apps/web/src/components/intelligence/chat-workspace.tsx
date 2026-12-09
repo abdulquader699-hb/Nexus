@@ -95,6 +95,7 @@ export function ChatWorkspace({
   onOpenMobileSidebar,
   onEnsureConversation,
   onRefreshConversation,
+  onEndSession,
   onSwitchToProvidersTab,
   onThreadStatusChange,
 }: {
@@ -111,6 +112,7 @@ export function ChatWorkspace({
   onOpenMobileSidebar: () => void;
   onEnsureConversation: () => Promise<ConversationDto>;
   onRefreshConversation: (conversationId: string) => Promise<void>;
+  onEndSession: (conversationId: string) => Promise<void>;
   onSwitchToProvidersTab: () => void;
   onThreadStatusChange: (status: "idle" | "active" | "verified" | "error", label: string) => void;
 }): React.ReactElement {
@@ -567,6 +569,11 @@ export function ChatWorkspace({
                   {activeProjectName}
                 </Badge>
               ) : null}
+              {conversation?.isTemporary ? (
+                <Badge tone="warning" className="text-[10px]">
+                  Temporary · 24h TTL
+                </Badge>
+              ) : null}
               {conversation?.folderName ? (
                 <Badge tone="intelligence" className="text-[10px]">
                   {conversation.folderName}
@@ -576,17 +583,31 @@ export function ChatWorkspace({
           </div>
         </div>
 
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          onClick={() => setSettingsOpen((v) => !v)}
-          aria-expanded={settingsOpen}
-          className="h-8 px-2.5 text-xs"
-        >
-          <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-          Parameters
-        </Button>
+        <div className="flex items-center gap-1.5">
+          {conversation?.isTemporary ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={streaming}
+              onClick={() => void onEndSession(conversation.id)}
+              className="h-8 border-[var(--nexus-warning)]/40 px-2.5 text-xs text-[var(--nexus-warning)] hover:bg-[var(--nexus-warning)]/10"
+            >
+              End Session
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => setSettingsOpen((v) => !v)}
+            aria-expanded={settingsOpen}
+            className="h-8 px-2.5 text-xs"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+            Parameters
+          </Button>
+        </div>
       </div>
 
       {/* Collapsible Conversation Parameters Drawer */}
