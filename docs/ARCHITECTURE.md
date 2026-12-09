@@ -1,6 +1,6 @@
 # NEXUS Architecture Specification
 
-> **Status:** Phase 2.5 Priority 1 Verified (`edfb25e`) · Priority 2 & Phase 3+ Pending Authorization  
+> **Status:** Phase 2.5 Priority 1 Verified (Code Baseline `8c3370d`) · Priority 2 & Phase 3+ Pending Authorization  
 > **Verification Date:** 2026-12-10  
 > **Source of Truth:** `NEXUS_SPEC.md`
 
@@ -152,7 +152,7 @@ Resource constraints:
 
 ## 9. Post-Phase-2 Architecture Review, Phase 2.5 Hardening & Expansion Blueprint
 
-Following verification of `fa69cc8`, an end-to-end codebase inspection identified concrete Phase 1–2 security, correctness, and operational lifecycle defects alongside the expanded multi-user platform blueprint. Phase 2.5 Priority 0 (`03c41ad`..`a761fd1`, migrations `0004`–`0006`) and Phase 2.5 Priority 1 + P0-05 Refinement (`3b4d8e7`..`edfb25e`, migrations `0007`–`0008`, `FileDeletionLedger`, `pnpm db:backup`/`restore`, and API edge security) are now implemented and verified, while Priority 2 remains pending authorization:
+Following verification of `fa69cc8`, an end-to-end codebase inspection identified concrete Phase 1–2 security, correctness, and operational lifecycle defects alongside the expanded multi-user platform blueprint. Phase 2.5 Priority 0 (`03c41ad`..`a761fd1`, migrations `0004`–`0006`) and Phase 2.5 Priority 1 + P0-05 Refinement (`3b4d8e7`..`8c3370d`, migrations `0007`–`0008`, `FileDeletionLedger`, `pnpm db:backup`/`restore`, and API edge security) are now implemented and verified, while Priority 2 remains pending authorization:
 
 - **Expanded Master Specification:** [NEXUS_EXPANDED_MASTER_SPEC.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/NEXUS_EXPANDED_MASTER_SPEC.md)
 - **Native Agent Platform (`@nexus/agent-core`):** [NATIVE_AGENT_ARCHITECTURE.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/NATIVE_AGENT_ARCHITECTURE.md)

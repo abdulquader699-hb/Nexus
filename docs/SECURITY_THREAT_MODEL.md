@@ -1,6 +1,6 @@
 # NEXUS Security Architecture & Threat Model
 
-> **Status:** Phase 2.5 Priority 0 & Priority 1 Remediations Verified (`edfb25e`) · Priority 2 Remaining  
+> **Status:** Phase 2.5 Priority 0 & Priority 1 Remediations Verified (Code Baseline `8c3370d`) · Priority 2 Remaining  
 > **Scope:** Codebase security posture, resolved Priority 0/1 findings, remaining Priority 2 items, and STRIDE threat model for multi-user workspaces, native agents, IDE execution, and external integrations.
 
 ---
@@ -55,8 +55,8 @@
 
 1. **Right to Erasure & Hybrid Account Deletion (`D-025` — Implemented in P1 `0007`/`0008`):**
    - Personal artifacts (`personal` credentials, private conversations, personal attachments): hard deleted with account/member removal (`attachment_purge_queue` disk cleanup).
-   - Shared workspace artifacts (`workspaces`, `projects`, `workspace` credentials): preserved via **mandatory sole-owner transfer** (`POST .../transfer-ownership`) or controlled `[Deleted User]` attribution; durable `security_audit_events` preserve redacted security/accounting trails across deletions.
-2. **Five-Stage Workspace Deletion Lifecycle (`D-025` — Implemented in P1 `0008`):** Enforce `active → deletion_requested → grace_period (14 days) → purging → deleted`, write-frozen mutations during deletion, `attachment_purge_queue` disk purge, and external HMAC-chained `FileDeletionLedger` (`./data/deletion-ledger/tombstones.jsonl`) anti-resurrection checks during `pnpm db:restore` staging verification.
+   - Shared workspace artifacts (`workspaces`, `projects`, `workspace` credentials): preserved via **mandatory sole-owner transfer** (`POST /api/v1/workspaces/:workspaceId/ownership-transfer`) or controlled `[Deleted User]` attribution; durable `security_audit_events` preserve redacted security/accounting trails across deletions.
+2. **Five-Stage Workspace Deletion Lifecycle (`D-025` — Implemented in P1 `0008`):** Enforce `active → deletion_requested → grace_period (14 days) → purging → deleted`, write-frozen mutations during deletion, `attachment_purge_queue` disk purge, and external HMAC-chained `FileDeletionLedger` (`./data/deletion-ledger/tombstones.jsonl`, HMAC key derived from `NEXUS_MASTER_KEY ?? BETTER_AUTH_SECRET`) idempotent anti-resurrection reconciliation prior to exposing restored databases. Tampering/corrupt JSON/symlinks fail closed; `ENOENT` (absent ledger file) returns `[]`, so external ledger files and `.env` key material must be preserved alongside backups.
 3. **Strict Opt-In Platform Credential Governance (`D-024`):** Default `allow_platform_credentials = false` enforced in schema (`0007`); execution and quota UI/budget controls remain gated until Priority 2.
 4. **Temporary Chats & Approved Operational Retention (`P0-12` + `P1`):** `temporary_expires_at` (`NOW() + 24h`) + immediate `"End Session"` wipe; 7-day terminal `chat_idempotency_records` cleanup (per user under `FORCE RLS`, never removing active `in_progress` keys); 24h max `verification` tokens; expired cooldowns & 24h orphan blobs; indefinite workspace `audit_events` until explicit workspace purge; durable redacted `security_audit_events`.
-5. **Backup & Recovery:** Verified `pnpm db:backup` / `pnpm db:restore` (`pg_dump -Fc` / `pg_restore`) staging workflow confirming `nexus_app` grants, `FORCE RLS`, read-only `global_model_catalog`, migration state, and external `FileDeletionLedger` tombstone reconciliation before exposing restored databases.
+5. **Backup & Recovery:** Verified `pnpm db:backup` / `pnpm db:restore` (`pg_dump -Fc -Z 6` compressed archive + unkeyed SHA-256 `.meta.json`, relying on host OS encryption at rest) staging workflow confirming pre-existing cluster `nexus_app` grants, `FORCE RLS`, read-only `global_model_catalog`, migration state, ciphertext-only credential storage (`NEXUS_MASTER_KEY` / plaintext secrets excluded), and external `FileDeletionLedger` tombstone reconciliation before exposing restored databases.
