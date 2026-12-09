@@ -1295,7 +1295,6 @@ export async function buildApp({
   registerConversationAndUsageRoutes(app, intelligenceCtx);
   registerLifecycleRoutes(app, {
     db,
-    pool,
     requireSession,
     deletionLedger,
     attachmentStorage: intelligenceCtx.attachmentStorage,

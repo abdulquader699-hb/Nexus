@@ -2,14 +2,13 @@ import { verifyPassword } from "better-auth/crypto";
 import { and, eq } from "drizzle-orm";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
-import type { Pool } from "pg";
 import { z } from "zod";
 import {
   account,
   cancelWorkspaceDeletion,
   deleteUserAccount,
+  drainAttachmentPurgeQueue,
   requestWorkspaceDeletion,
-  runIntelligenceGarbageCollection,
   transferWorkspaceOwnership,
   withWorkspaceScope,
   workspaces,
@@ -25,13 +24,12 @@ export function registerLifecycleRoutes(
   app: FastifyInstance,
   deps: {
     db: NexusDatabase;
-    pool: Pool;
     requireSession: (request: FastifyRequest) => Promise<{ user: { id: string } }>;
     deletionLedger: FileDeletionLedger;
     attachmentStorage: AttachmentStorage;
   }
 ): void {
-  const { db, pool, requireSession, deletionLedger, attachmentStorage } = deps;
+  const { db, requireSession, deletionLedger, attachmentStorage } = deps;
 
   // Global write freeze for workspaces in deletion_requested / grace_period / purging / deleted state
   app.addHook("preHandler", async (request) => {
@@ -265,11 +263,12 @@ export function registerLifecycleRoutes(
       deletionLedger,
     });
 
-    // Best-effort immediate blob cleanup; any transient failures remain in attachment_purge_queue for db:gc retry
-    await runIntelligenceGarbageCollection(pool, db, attachmentStorage, {
-      deletionLedger,
-      batchSize: 50,
-    }).catch(() => undefined);
+    // Best-effort immediate blob cleanup only when blobs were actually queued
+    if (result.blobsEnqueued > 0) {
+      await drainAttachmentPurgeQueue(db, attachmentStorage, { batchSize: 50 }).catch(
+        () => undefined
+      );
+    }
 
     reply.header(
       "set-cookie",
