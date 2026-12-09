@@ -250,7 +250,8 @@ export class OpenAiCompatibleAdapter implements ProviderAdapter {
         displayName: extras.displayName ?? m.id,
         version: null,
         contextWindow: extras.contextWindow ?? m.context_window ?? m.context_length ?? null,
-        pricingMetadata: extras.pricingMetadata ?? m.pricing ?? null,
+        pricingMetadata:
+          extras.pricingMetadata !== undefined ? extras.pricingMetadata : (m.pricing ?? null),
         metadataCapabilities: extras.metadataCapabilities ?? [],
       };
     });

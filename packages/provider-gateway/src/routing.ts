@@ -7,8 +7,10 @@ import {
   providerCredentials,
   withWorkspaceScope,
   workspaceAiLimits,
+  workspaceMembers,
   workspaceModelCapabilityEvidence,
   workspaceModels,
+  workspacePlatformPolicies,
   type NexusDatabase,
 } from "@nexus/db";
 import type { AdapterMessage } from "@nexus/provider-adapters";
@@ -26,6 +28,7 @@ import type {
   TaskCategory,
   VerificationMethod,
 } from "@nexus/shared-types";
+import { listConfiguredPlatformProviders } from "./platform-policy.js";
 import { extractVerifiedPricingRates } from "./usage-cost.js";
 import {
   GatewayError,
@@ -54,11 +57,20 @@ export interface WorkspaceRoutePreference {
   fallbackModelIds: string[];
 }
 
+export interface LoadedPlatformAccessState {
+  allowPlatformCredentials: boolean;
+  workspaceOptOut: boolean;
+  isSuspended: boolean;
+  suspensionReason: string | null;
+  memberCanUse: boolean;
+}
+
 export interface LoadedRoutingWorkspaceState {
   policy: WorkspacePolicyConfig;
   routePreference: WorkspaceRoutePreference | null;
   candidates: GatewayCandidateModel[];
   activeCooldowns: ActiveCooldownEntry[];
+  platformAccess?: LoadedPlatformAccessState;
 }
 
 export function deriveRequiredCapabilities(params: {
@@ -177,6 +189,7 @@ export async function loadRoutingWorkspaceState(
     workspaceId: string;
     userId: string;
     taskCategory: TaskCategory;
+    platformEnv?: Record<string, string | undefined>;
     now?: Date;
   }
 ): Promise<LoadedRoutingWorkspaceState> {
@@ -184,7 +197,7 @@ export async function loadRoutingWorkspaceState(
   return withWorkspaceScope(
     db,
     { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
-    async ({ tx, workspaceId }) => {
+    async ({ tx, workspaceId, userId }) => {
       const [limitsRow] = await tx
         .select()
         .from(workspaceAiLimits)
@@ -288,6 +301,7 @@ export async function loadRoutingWorkspaceState(
         workspaceModelId: r.model.id,
         workspaceId: r.model.workspaceId,
         credentialId: r.cred.id,
+        credentialOwnership: r.cred.sharingScope === "personal" ? "personal" : "workspace",
         credentialNickname: r.cred.nickname,
         credentialIsEnabled: r.cred.isEnabled,
         credentialBaseUrl: r.cred.baseUrl,
@@ -326,10 +340,116 @@ export async function loadRoutingWorkspaceState(
           : null,
       }));
 
+      // D-024: Strictly opt-in platform-managed candidates (allow_platform_credentials = false by default)
+      const [platPol] = await tx
+        .select()
+        .from(workspacePlatformPolicies)
+        .where(eq(workspacePlatformPolicies.workspaceId, workspaceId))
+        .limit(1);
+
+      const [memberAccess] = await tx
+        .select({ canUse: workspaceMembers.canUsePlatformCredentials })
+        .from(workspaceMembers)
+        .where(
+          and(
+            eq(workspaceMembers.workspaceId, workspaceId),
+            eq(workspaceMembers.userId, userId)
+          )
+        )
+        .limit(1);
+
+      const platformAccess: LoadedPlatformAccessState = {
+        allowPlatformCredentials: platPol?.allowPlatformCredentials ?? false,
+        workspaceOptOut: platPol?.workspaceOptOut ?? false,
+        isSuspended: platPol?.isSuspended ?? false,
+        suspensionReason: platPol?.suspensionReason ?? null,
+        memberCanUse: memberAccess?.canUse ?? true,
+      };
+
+      if (
+        platformAccess.allowPlatformCredentials &&
+        !platformAccess.workspaceOptOut &&
+        !platformAccess.isSuspended &&
+        platformAccess.memberCanUse
+      ) {
+        const configuredProviders = listConfiguredPlatformProviders(
+          params.platformEnv ?? process.env
+        );
+        const allowedProviders = platPol?.allowedProviderKeys
+          ? configuredProviders.filter((pk) => platPol.allowedProviderKeys!.includes(pk))
+          : configuredProviders;
+
+        if (allowedProviders.length > 0) {
+          const catalogRows = await tx
+            .select()
+            .from(globalModelCatalog)
+            .where(inArray(globalModelCatalog.providerKey, allowedProviders));
+
+          for (const cat of catalogRows) {
+            if (
+              platPol?.allowedExternalModelIds &&
+              !platPol.allowedExternalModelIds.includes(cat.externalModelId)
+            ) {
+              continue;
+            }
+            const catDto: GlobalModelCatalogDto = {
+              id: cat.id,
+              providerKey: cat.providerKey as ProviderKey,
+              externalModelId: cat.externalModelId,
+              displayName: cat.displayName,
+              version: cat.version,
+              modelLicenseType: cat.modelLicenseType as GlobalModelCatalogDto["modelLicenseType"],
+              licenseName: cat.licenseName,
+              commercialUseAllowed: cat.commercialUseAllowed,
+              inferenceHosting: cat.inferenceHosting as GlobalModelCatalogDto["inferenceHosting"],
+              defaultBillingClassification:
+                cat.defaultBillingClassification as GlobalModelCatalogDto["defaultBillingClassification"],
+              defaultRetentionPolicy:
+                cat.defaultRetentionPolicy as GlobalModelCatalogDto["defaultRetentionPolicy"],
+              officialLimitsUrl: cat.officialLimitsUrl,
+              termsVerifiedAt: cat.termsVerifiedAt ? cat.termsVerifiedAt.toISOString() : null,
+              termsEvidenceSource: cat.termsEvidenceSource,
+              contextWindow: cat.contextWindow,
+            };
+
+            candidates.push({
+              workspaceModelId: `platform:${cat.id}`,
+              workspaceId,
+              credentialId: `platform:${cat.providerKey}`,
+              credentialOwnership: "platform",
+              credentialNickname: "Platform-Managed Allocation",
+              credentialIsEnabled: true,
+              credentialBaseUrl: null,
+              credentialPriority: 500,
+              providerKey: cat.providerKey as ProviderKey,
+              externalModelId: cat.externalModelId,
+              displayName: cat.displayName,
+              availabilityState: "verified",
+              contextWindow: cat.contextWindow,
+              pricingMetadata: null,
+              billingClassification: catDto.defaultBillingClassification,
+              dataRetentionPolicy: catDto.defaultRetentionPolicy,
+              capabilities: [
+                {
+                  capability: "streaming",
+                  state: "supported",
+                  verificationMethod: "curated_docs",
+                  evidenceSummary: "Platform-managed catalog chat endpoint supports streaming.",
+                  verifiedAt: catDto.termsVerifiedAt,
+                  measuredLatencyMs: null,
+                },
+              ],
+              globalCatalog: catDto,
+            });
+          }
+        }
+      }
+
       return {
         policy,
         routePreference,
         candidates,
+        platformAccess,
         activeCooldowns: cooldownRows.map((c) => ({
           credentialId: c.credentialId,
           scopeKey: c.scopeKey,
@@ -351,6 +471,7 @@ export function selectRoutingCandidates(params: {
   routerMode?: RouterMode;
   taskCategory?: TaskCategory;
   selectedModelId?: string;
+  platformCatalogModelId?: string;
   requiredCapabilities: CapabilityName[];
   preferences?: RoutingPreferences;
   ollamaEnabled?: boolean;
@@ -362,7 +483,7 @@ export function selectRoutingCandidates(params: {
   const now = params.now ?? new Date();
   const taskCategory: TaskCategory = params.taskCategory ?? "general";
   const effectiveMode: RouterMode =
-    params.selectedModelId && !params.routerMode
+    (params.selectedModelId || params.platformCatalogModelId) && !params.routerMode
       ? "manual"
       : params.routerMode ?? params.state.routePreference?.routerMode ?? "auto";
   const ollamaEnabled = params.ollamaEnabled ?? loadOllamaIsolationConfig().enabled;
@@ -443,15 +564,57 @@ export function selectRoutingCandidates(params: {
   };
 
   if (effectiveMode === "manual") {
+    const manualPlatformId = params.platformCatalogModelId
+      ? `platform:${params.platformCatalogModelId}`
+      : null;
     const manualModelId =
-      params.selectedModelId ?? params.state.routePreference?.preferredModelId ?? null;
+      manualPlatformId ??
+      params.selectedModelId ??
+      params.state.routePreference?.preferredModelId ??
+      null;
     if (!manualModelId) {
       throw new GatewayError({
         code: "MANUAL_MODEL_REQUIRED",
         errorClass: "validation_error",
         httpStatus: 400,
-        message: "Manual routerMode requires selectedModelId.",
+        message: "Manual routerMode requires selectedModelId or platformCatalogModelId.",
       });
+    }
+    if (manualPlatformId && params.state.platformAccess) {
+      const pa = params.state.platformAccess;
+      if (!pa.allowPlatformCredentials) {
+        throw new GatewayError({
+          code: "PLATFORM_CREDENTIALS_DISABLED",
+          errorClass: "policy_denied",
+          httpStatus: 403,
+          message: "Platform-managed credentials are disabled for this workspace (D-024).",
+        });
+      }
+      if (pa.workspaceOptOut) {
+        throw new GatewayError({
+          code: "PLATFORM_CREDENTIALS_OPTED_OUT",
+          errorClass: "policy_denied",
+          httpStatus: 403,
+          message: "Workspace administrators have opted out of platform-managed credentials.",
+        });
+      }
+      if (pa.isSuspended) {
+        throw new GatewayError({
+          code: "PLATFORM_POLICY_SUSPENDED",
+          errorClass: "quota_exhausted",
+          httpStatus: 429,
+          message:
+            pa.suspensionReason ?? "Platform-managed credential access is suspended due to limits.",
+        });
+      }
+      if (!pa.memberCanUse) {
+        throw new GatewayError({
+          code: "MEMBER_PLATFORM_ACCESS_DENIED",
+          errorClass: "policy_denied",
+          httpStatus: 403,
+          message: "Workspace policy disables platform-managed credentials for this member.",
+        });
+      }
     }
     const target = params.state.candidates.find((c) => c.workspaceModelId === manualModelId);
     if (!target) {
@@ -459,7 +622,9 @@ export function selectRoutingCandidates(params: {
         code: "MODEL_NOT_FOUND",
         errorClass: "invalid_model",
         httpStatus: 404,
-        message: "Selected workspace model does not exist in this workspace.",
+        message: manualPlatformId
+          ? "Selected platform-managed model is unavailable or not allowlisted in this workspace."
+          : "Selected workspace model does not exist in this workspace.",
       });
     }
     const eligibility = checkBaseEligibility(target);
@@ -490,16 +655,19 @@ export function selectRoutingCandidates(params: {
       });
     }
 
+    const isPlat = target.credentialOwnership === "platform";
     return {
       orderedCandidates: [target],
       selection: {
         routerMode: "manual",
         taskCategory,
-        selectedModelId: target.workspaceModelId,
-        credentialId: target.credentialId,
+        selectedModelId: isPlat ? null : target.workspaceModelId,
+        platformCatalogModelId: isPlat ? (target.globalCatalog?.id ?? null) : null,
+        credentialId: isPlat ? null : target.credentialId,
+        credentialOwnership: target.credentialOwnership ?? "workspace",
         providerKey: target.providerKey,
         externalModelId: target.externalModelId,
-        routeReason: `manual selection (${target.providerKey}:${target.externalModelId})`,
+        routeReason: `manual selection (${isPlat ? "platform:" : ""}${target.providerKey}:${target.externalModelId})`,
         requiredCapabilities: requiredList,
         preferenceApplied: "explicit_manual_selection",
         candidatesEvaluated: 1,
@@ -710,13 +878,16 @@ export function selectRoutingCandidates(params: {
     reasons.push(`verifiedCaps=[${requiredList.join(",")}]`);
   }
 
+  const primaryIsPlatform = primary.credentialOwnership === "platform";
   return {
     orderedCandidates: ordered,
     selection: {
       routerMode: effectiveMode,
       taskCategory,
-      selectedModelId: primary.workspaceModelId,
-      credentialId: primary.credentialId,
+      selectedModelId: primaryIsPlatform ? null : primary.workspaceModelId,
+      platformCatalogModelId: primaryIsPlatform ? (primary.globalCatalog?.id ?? null) : null,
+      credentialId: primaryIsPlatform ? null : primary.credentialId,
+      credentialOwnership: primary.credentialOwnership ?? "workspace",
       providerKey: primary.providerKey,
       externalModelId: primary.externalModelId,
       routeReason: reasons.join("; "),

@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activeStreamSlots,
@@ -10,6 +10,7 @@ import {
   createDbClient,
   createDbPool,
   createWorkspaceWithDefaults,
+  globalModelCatalog,
   messages,
   modelRouteFallbacks,
   modelRoutes,
@@ -23,6 +24,7 @@ import {
   workspaceMembers,
   workspaceModelCapabilityEvidence,
   workspaceModels,
+  workspacePlatformPolicies,
   type NexusDatabase,
 } from "@nexus/db";
 import {
@@ -1280,5 +1282,179 @@ describe("ProviderGateway PG 17 integration, failover, cooldowns, streaming, slo
         tx.select().from(activeStreamSlots).where(eq(activeStreamSlots.workspaceId, wsP08.id))
     );
     expect(remainingSlotsAfterFlood).toHaveLength(0);
+  });
+
+  it("D-024: enforces opt-in platform credentials default false, allowlists, member opt-out, usage attribution, and quota auto-suspension", async () => {
+    const platWs = await createWorkspaceWithDefaults(db, {
+      name: "D-024 Platform Governance WS",
+      ownerUserId: ownerAId,
+    });
+
+    const [nvidiaCat] = await db
+      .select()
+      .from(globalModelCatalog)
+      .where(eq(globalModelCatalog.providerKey, "nvidia"))
+      .limit(1);
+    expect(nvidiaCat).toBeDefined();
+
+    let upstreamCalls = 0;
+    const mockNvidiaAdapter: ProviderAdapter = {
+      providerKey: "nvidia",
+      async discoverModels() {
+        return [];
+      },
+      async complete(req, auth) {
+        upstreamCalls += 1;
+        expect(auth.apiKey).toBe("plat-nvapi-secret-xyz");
+        return {
+          providerKey: "nvidia",
+          externalModelId: req.externalModelId,
+          content: "Platform response OK",
+          finishReason: "stop",
+          latencyMs: 5,
+          usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          rawRateLimitSnapshot: {},
+        };
+      },
+      async *streamComplete() {
+        yield { type: "done", finishReason: "stop", latencyMs: 1, rateLimitSnapshot: {} };
+      },
+      async probeCapabilities() {
+        throw new Error("not used");
+      },
+    };
+
+    const platGw = new ProviderGateway({
+      db,
+      cipher,
+      adapters: new AdapterRegistry([mockNvidiaAdapter]),
+    });
+    const fakePlatEnv = { NEXUS_PLATFORM_NVIDIA_API_KEY: "plat-nvapi-secret-xyz" };
+
+    // 1. Default allow_platform_credentials = false blocks execution even when server key is configured
+    await expect(
+      platGw.complete({
+        workspaceId: platWs.id,
+        userId: ownerAId,
+        platformCatalogModelId: nvidiaCat!.id,
+        platformEnv: fakePlatEnv,
+        routerMode: "manual",
+        messages: [{ role: "user", parts: [{ type: "text", text: "Hello" }] }],
+      })
+    ).rejects.toMatchObject({ code: "PLATFORM_CREDENTIALS_DISABLED" });
+    expect(upstreamCalls).toBe(0);
+
+    // 2. Enable platform credentials explicitly via platform_admin_write transaction with dailyRequestLimit=2
+    await withWorkspaceScope(
+      db,
+      { workspaceId: platWs.id, userId: ownerAId, minimumRole: "owner" },
+      async ({ tx }) => {
+        await tx.execute(sql`SELECT set_config('app.platform_admin_write', 'true', true)`);
+        await tx
+          .update(workspacePlatformPolicies)
+          .set({
+            allowPlatformCredentials: true,
+            allowedProviderKeys: ["nvidia"],
+            dailyRequestLimit: 2,
+            monthlyRequestLimit: 10,
+            perUserDailyRequestLimit: 5,
+            grantedByUserId: ownerAId,
+            grantedAt: new Date(),
+          })
+          .where(eq(workspacePlatformPolicies.workspaceId, platWs.id));
+      }
+    );
+
+    // Execute 2 allowed requests
+    const res1 = await platGw.complete({
+      workspaceId: platWs.id,
+      userId: ownerAId,
+      platformCatalogModelId: nvidiaCat!.id,
+      platformEnv: fakePlatEnv,
+      routerMode: "manual",
+      messages: [{ role: "user", parts: [{ type: "text", text: "Plat call 1" }] }],
+    });
+    expect(res1.content).toBe("Platform response OK");
+    expect(res1.credentialId).toBeNull();
+    expect(res1.workspaceModelId).toBeNull();
+
+    // Test member-level disable & workspaceOptOut gating cleanly
+    await withWorkspaceScope(
+      db,
+      { workspaceId: platWs.id, userId: ownerAId, minimumRole: "owner" },
+      async ({ tx }) => {
+        await tx
+          .update(workspacePlatformPolicies)
+          .set({ workspaceOptOut: true })
+          .where(eq(workspacePlatformPolicies.workspaceId, platWs.id));
+      }
+    );
+    await expect(
+      platGw.complete({
+        workspaceId: platWs.id,
+        userId: ownerAId,
+        platformCatalogModelId: nvidiaCat!.id,
+        platformEnv: fakePlatEnv,
+        routerMode: "manual",
+        messages: [{ role: "user", parts: [{ type: "text", text: "Opted out" }] }],
+      })
+    ).rejects.toMatchObject({ code: "PLATFORM_CREDENTIALS_OPTED_OUT" });
+
+    // Re-open opt-out and make 2nd request
+    await withWorkspaceScope(
+      db,
+      { workspaceId: platWs.id, userId: ownerAId, minimumRole: "owner" },
+      async ({ tx }) => {
+        await tx
+          .update(workspacePlatformPolicies)
+          .set({ workspaceOptOut: false })
+          .where(eq(workspacePlatformPolicies.workspaceId, platWs.id));
+      }
+    );
+    await platGw.complete({
+      workspaceId: platWs.id,
+      userId: ownerAId,
+      platformCatalogModelId: nvidiaCat!.id,
+      platformEnv: fakePlatEnv,
+      routerMode: "manual",
+      messages: [{ role: "user", parts: [{ type: "text", text: "Plat call 2" }] }],
+    });
+    expect(upstreamCalls).toBe(2);
+
+    // 3. 3rd request hits dailyRequestLimit (2/2) -> auto-suspends policy & throws 429 without calling upstream
+    await expect(
+      platGw.complete({
+        workspaceId: platWs.id,
+        userId: ownerAId,
+        platformCatalogModelId: nvidiaCat!.id,
+        platformEnv: fakePlatEnv,
+        routerMode: "manual",
+        messages: [{ role: "user", parts: [{ type: "text", text: "Over limit" }] }],
+      })
+    ).rejects.toMatchObject({ code: "PLATFORM_QUOTA_EXCEEDED" });
+    expect(upstreamCalls).toBe(2);
+
+    const [suspendedPol] = await withWorkspaceScope(
+      db,
+      { workspaceId: platWs.id, userId: ownerAId, minimumRole: "member" },
+      ({ tx }) =>
+        tx
+          .select()
+          .from(workspacePlatformPolicies)
+          .where(eq(workspacePlatformPolicies.workspaceId, platWs.id))
+    );
+    expect(suspendedPol?.isSuspended).toBe(true);
+    expect(suspendedPol?.suspensionReason).toContain("daily platform request limit");
+
+    // Verify usage_events attributed to credentialOwnership = 'platform' & never store secret
+    const platUsage = await withWorkspaceScope(
+      db,
+      { workspaceId: platWs.id, userId: ownerAId, minimumRole: "member" },
+      ({ tx }) => tx.select().from(usageEvents).where(eq(usageEvents.workspaceId, platWs.id))
+    );
+    expect(platUsage.filter((u) => u.status === "completed")).toHaveLength(2);
+    expect(platUsage.some((u) => u.status === "failed" && u.httpStatus === 429)).toBe(true);
+    expect(platUsage.every((u) => u.credentialOwnership === "platform" && u.credentialId === null)).toBe(true);
+    expect(JSON.stringify(platUsage)).not.toContain("plat-nvapi-secret-xyz");
   });
 });

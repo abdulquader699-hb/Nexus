@@ -175,10 +175,13 @@ export const DEFAULT_IDEMPOTENCY_POLICY: IdempotencyPolicy = {
   allowFailedKeyRecovery: false,
 };
 
+export type CredentialOwnership = "workspace" | "personal" | "platform";
+
 export interface GatewayCandidateModel {
   workspaceModelId: string;
   workspaceId: string;
   credentialId: string;
+  credentialOwnership?: CredentialOwnership;
   credentialNickname: string;
   credentialIsEnabled: boolean;
   credentialBaseUrl: string | null;
@@ -206,7 +209,9 @@ export interface GatewayRouteSelection {
   routerMode: RouterMode;
   taskCategory: TaskCategory;
   selectedModelId: string | null;
+  platformCatalogModelId?: string | null;
   credentialId: string | null;
+  credentialOwnership?: CredentialOwnership;
   providerKey: ProviderKey;
   externalModelId: string;
   routeReason: string;
@@ -269,6 +274,8 @@ export interface GatewayExecutionRequest {
   clientRequestId?: string;
   payloadHash?: string;
   selectedModelId?: string;
+  platformCatalogModelId?: string;
+  platformEnv?: Record<string, string | undefined>;
   routerMode?: RouterMode;
   taskCategory?: TaskCategory;
   messages: AdapterMessage[];

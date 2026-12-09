@@ -12,6 +12,7 @@ import {
   GroqAdapter,
   OPENROUTER_MAX_DISCOVERY_JSON_BYTES,
   OpenRouterAdapter,
+  normalizeOpenRouterPricing,
   parseRetryAfterSeconds,
   parseSseDataEvents,
   ProviderAdapterError,
@@ -287,5 +288,28 @@ describe("DeterministicTestAdapter & error normalization", () => {
     const iterator = iter[Symbol.asyncIterator]();
     await expect(iterator.next()).rejects.toMatchObject({ errorClass: "invalid_response" });
     expect(cancelledSse).toBe(true);
+  });
+
+  it("normalizes OpenRouter per-token USD strings to verified per-million USD rates without inventing free tiers", () => {
+    expect(
+      normalizeOpenRouterPricing({ prompt: "0.0000015", completion: "0.000006" })
+    ).toEqual({
+      promptPerMillionUsd: 1.5,
+      completionPerMillionUsd: 6,
+      currency: "USD",
+      pricingSource: "openrouter_models_api",
+    });
+
+    expect(normalizeOpenRouterPricing({ prompt: "0", completion: "0" })).toEqual({
+      verifiedFree: true,
+      promptPerMillionUsd: 0,
+      completionPerMillionUsd: 0,
+      currency: "USD",
+      pricingSource: "openrouter_models_api",
+    });
+
+    expect(normalizeOpenRouterPricing({ prompt: "-1", completion: "-1" })).toBeNull();
+    expect(normalizeOpenRouterPricing({ prompt: "0.000001" })).toBeNull();
+    expect(normalizeOpenRouterPricing(null)).toBeNull();
   });
 });

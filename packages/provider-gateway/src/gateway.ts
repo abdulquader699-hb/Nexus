@@ -25,6 +25,10 @@ import {
   sleepWithAbort,
 } from "./retry-cooldown.js";
 import {
+  checkAndEnforcePlatformQuotaBeforeDispatch,
+  resolvePlatformApiKeyForProvider,
+} from "./platform-policy.js";
+import {
   deriveRequiredCapabilities,
   loadRoutingWorkspaceState,
   selectRoutingCandidates,
@@ -168,9 +172,20 @@ export class ProviderGateway {
       });
     }
     if (err instanceof GatewayError) {
+      const adapterSafeClass =
+        err.errorClass === "auth_error" ||
+        err.errorClass === "quota_exhausted" ||
+        err.errorClass === "rate_limit" ||
+        err.errorClass === "timeout" ||
+        err.errorClass === "network_error" ||
+        err.errorClass === "provider_outage" ||
+        err.errorClass === "invalid_response" ||
+        err.errorClass === "cancelled"
+          ? err.errorClass
+          : "invalid_model";
       return new ProviderAdapterError({
         providerKey: candidate.providerKey,
-        errorClass: err.errorClass === "auth_error" ? "auth_error" : "invalid_model",
+        errorClass: adapterSafeClass,
         httpStatus: err.httpStatus,
         retryablePreFirstToken: false,
         message: sanitizeGatewayErrorMessage(err.message, secretFragments),
@@ -223,10 +238,10 @@ export class ProviderGateway {
         message: fallbackMessage,
       });
     }
-    const preservedCode = normErr.cause instanceof GatewayError ? normErr.cause.code : undefined;
+    const preservedGateway = normErr.cause instanceof GatewayError ? normErr.cause : null;
     return new GatewayError({
-      code: preservedCode ?? `PROVIDER_${normErr.errorClass.toUpperCase()}`,
-      errorClass: normErr.errorClass,
+      code: preservedGateway?.code ?? `PROVIDER_${normErr.errorClass.toUpperCase()}`,
+      errorClass: preservedGateway?.errorClass ?? normErr.errorClass,
       httpStatus: normErr.httpStatus,
       providerKey: normErr.providerKey,
       retryAfterSeconds: normErr.retryAfterSeconds,
@@ -246,6 +261,8 @@ export class ProviderGateway {
     userId: string;
     streaming?: boolean;
     selectedModelId?: string;
+    platformCatalogModelId?: string;
+    platformEnv?: Record<string, string | undefined>;
     routerMode?: RouterMode;
     taskCategory?: TaskCategory;
     messages?: GatewayExecutionRequest["messages"];
@@ -263,10 +280,11 @@ export class ProviderGateway {
       workspaceId: params.workspaceId,
       userId: params.userId,
       taskCategory,
+      platformEnv: params.platformEnv,
       now: this.now(),
     });
     const effectiveMode =
-      params.selectedModelId && !params.routerMode
+      (params.selectedModelId || params.platformCatalogModelId) && !params.routerMode
         ? "manual"
         : params.routerMode ?? state.routePreference?.routerMode ?? "auto";
     const requiredCapabilities = deriveRequiredCapabilities({
@@ -284,6 +302,7 @@ export class ProviderGateway {
       routerMode: params.routerMode,
       taskCategory,
       selectedModelId: params.selectedModelId,
+      platformCatalogModelId: params.platformCatalogModelId,
       requiredCapabilities,
       preferences: params.preferences,
       ollamaEnabled: this.ollamaEnabledOverride,
@@ -291,6 +310,41 @@ export class ProviderGateway {
     });
 
     return { policy: state.policy, orderedCandidates, selection };
+  }
+
+  private async resolveCandidateExecutionCredentials(
+    req: GatewayExecutionRequest,
+    candidate: GatewayCandidateModel
+  ): Promise<{ apiKey: string | undefined; baseUrl: string | null }> {
+    if (candidate.credentialOwnership === "platform") {
+      await checkAndEnforcePlatformQuotaBeforeDispatch(this.db, {
+        workspaceId: req.workspaceId,
+        userId: req.userId,
+        providerKey: candidate.providerKey,
+        externalModelId: candidate.externalModelId,
+        now: this.now(),
+      });
+      const platformKey = resolvePlatformApiKeyForProvider(
+        candidate.providerKey,
+        req.platformEnv ?? process.env
+      );
+      if (!platformKey) {
+        throw new GatewayError({
+          code: "PLATFORM_KEY_UNCONFIGURED",
+          errorClass: "auth_error",
+          httpStatus: 503,
+          providerKey: candidate.providerKey,
+          message: "Platform-managed API key is unavailable on server.",
+        });
+      }
+      return { apiKey: platformKey, baseUrl: null };
+    }
+    return resolveDecryptedCredentialForCall(this.db, this.getCipher(), {
+      workspaceId: req.workspaceId,
+      userId: req.userId,
+      credentialId: candidate.credentialId,
+      expectedProviderKey: candidate.providerKey,
+    });
   }
 
   private startSlotLeaseManager(params: {
@@ -479,6 +533,8 @@ export class ProviderGateway {
         userId: req.userId,
         streaming: false,
         selectedModelId: req.selectedModelId,
+        platformCatalogModelId: req.platformCatalogModelId,
+        platformEnv: req.platformEnv,
         routerMode: req.routerMode,
         taskCategory: req.taskCategory,
         messages: req.messages,
@@ -521,12 +577,7 @@ export class ProviderGateway {
           } | null = null;
 
           try {
-            const cred = await resolveDecryptedCredentialForCall(this.db, this.getCipher(), {
-              workspaceId: req.workspaceId,
-              userId: req.userId,
-              credentialId: candidate.credentialId,
-              expectedProviderKey: candidate.providerKey,
-            });
+            const cred = await this.resolveCandidateExecutionCredentials(req, candidate);
             decryptedSecret = cred.apiKey;
 
             timeoutSignal = AbortSignal.timeout(remainingMs);
@@ -595,23 +646,26 @@ export class ProviderGateway {
             });
 
             if (normErr.errorClass !== "cancelled" && !leaseManager?.signal.aborted) {
-              await recordCredentialErrorAndCooldown(this.db, {
-                workspaceId: req.workspaceId,
-                userId: req.userId,
-                credentialId: candidate.credentialId,
-                providerKey: candidate.providerKey,
-                externalModelId: candidate.externalModelId,
-                err: normErr,
-                defaultCooldownSeconds: policy.defaultCooldownSeconds,
-                secretFragments,
-                now: this.now(),
-              });
+              if (candidate.credentialOwnership !== "platform") {
+                await recordCredentialErrorAndCooldown(this.db, {
+                  workspaceId: req.workspaceId,
+                  userId: req.userId,
+                  credentialId: candidate.credentialId,
+                  providerKey: candidate.providerKey,
+                  externalModelId: candidate.externalModelId,
+                  err: normErr,
+                  defaultCooldownSeconds: policy.defaultCooldownSeconds,
+                  secretFragments,
+                  now: this.now(),
+                });
+              }
 
               await recordUsageEvent(this.db, {
                 workspaceId: req.workspaceId,
                 userId: req.userId,
                 projectId: req.projectId,
                 credentialId: candidate.credentialId,
+                credentialOwnership: candidate.credentialOwnership ?? "workspace",
                 workspaceModelId: candidate.workspaceModelId,
                 providerKey: candidate.providerKey,
                 externalModelId: candidate.externalModelId,
@@ -718,10 +772,13 @@ export class ProviderGateway {
           });
 
           const usage = normalizeUsageAndCost(response.usage, candidate.pricingMetadata);
+          const isPlatComplete = candidate.credentialOwnership === "platform";
           const effectiveSelection: GatewayRouteSelection = {
             ...selection,
-            selectedModelId: candidate.workspaceModelId,
-            credentialId: candidate.credentialId,
+            selectedModelId: isPlatComplete ? null : candidate.workspaceModelId,
+            platformCatalogModelId: isPlatComplete ? (candidate.globalCatalog?.id ?? null) : null,
+            credentialId: isPlatComplete ? null : candidate.credentialId,
+            credentialOwnership: candidate.credentialOwnership ?? "workspace",
             providerKey: candidate.providerKey,
             externalModelId: candidate.externalModelId,
             routeReason:
@@ -731,18 +788,21 @@ export class ProviderGateway {
           };
 
           try {
-            await recordCredentialSuccess(this.db, {
-              workspaceId: req.workspaceId,
-              userId: req.userId,
-              credentialId: candidate.credentialId,
-              rateLimitSnapshot: response.rawRateLimitSnapshot,
-            });
+            if (!isPlatComplete) {
+              await recordCredentialSuccess(this.db, {
+                workspaceId: req.workspaceId,
+                userId: req.userId,
+                credentialId: candidate.credentialId,
+                rateLimitSnapshot: response.rawRateLimitSnapshot,
+              });
+            }
 
             await recordUsageEvent(this.db, {
               workspaceId: req.workspaceId,
               userId: req.userId,
               projectId: req.projectId,
               credentialId: candidate.credentialId,
+              credentialOwnership: candidate.credentialOwnership ?? "workspace",
               workspaceModelId: candidate.workspaceModelId,
               providerKey: candidate.providerKey,
               externalModelId: candidate.externalModelId,
@@ -787,8 +847,8 @@ export class ProviderGateway {
               requestId,
               providerKey: candidate.providerKey,
               externalModelId: candidate.externalModelId,
-              credentialId: candidate.credentialId,
-              workspaceModelId: candidate.workspaceModelId,
+              credentialId: isPlatComplete ? null : candidate.credentialId,
+              workspaceModelId: isPlatComplete ? null : candidate.workspaceModelId,
               content: response.content,
               finishReason: response.finishReason,
               usage,
@@ -1007,6 +1067,8 @@ export class ProviderGateway {
           userId: req.userId,
           streaming: true,
           selectedModelId: req.selectedModelId,
+          platformCatalogModelId: req.platformCatalogModelId,
+          platformEnv: req.platformEnv,
           routerMode: req.routerMode,
           taskCategory: req.taskCategory,
           messages: req.messages,
@@ -1053,10 +1115,13 @@ export class ProviderGateway {
       for (let candIdx = 0; candIdx < candidatePool.length; candIdx++) {
         const candidate = candidatePool[candIdx]!;
         activeCandidateForCleanup = candidate;
+        const isPlatStream = candidate.credentialOwnership === "platform";
         const effectiveSelection: GatewayRouteSelection = {
           ...selection,
-          selectedModelId: candidate.workspaceModelId,
-          credentialId: candidate.credentialId,
+          selectedModelId: isPlatStream ? null : candidate.workspaceModelId,
+          platformCatalogModelId: isPlatStream ? (candidate.globalCatalog?.id ?? null) : null,
+          credentialId: isPlatStream ? null : candidate.credentialId,
+          credentialOwnership: candidate.credentialOwnership ?? "workspace",
           providerKey: candidate.providerKey,
           externalModelId: candidate.externalModelId,
           routeReason:
@@ -1093,12 +1158,7 @@ export class ProviderGateway {
           let upstreamLatencyMs = 0;
 
           try {
-            const cred = await resolveDecryptedCredentialForCall(this.db, this.getCipher(), {
-              workspaceId: req.workspaceId,
-              userId: req.userId,
-              credentialId: candidate.credentialId,
-              expectedProviderKey: candidate.providerKey,
-            });
+            const cred = await this.resolveCandidateExecutionCredentials(req, candidate);
             decryptedSecret = cred.apiKey;
 
             timeoutSignal = AbortSignal.timeout(remainingMs);
@@ -1155,8 +1215,8 @@ export class ProviderGateway {
                 requestId,
                 providerKey: candidate.providerKey,
                 externalModelId: candidate.externalModelId,
-                workspaceModelId: candidate.workspaceModelId,
-                credentialId: candidate.credentialId,
+                workspaceModelId: isPlatStream ? null : candidate.workspaceModelId,
+                credentialId: isPlatStream ? null : candidate.credentialId,
                 routeSelection: effectiveSelection,
                 slotId,
               };
@@ -1299,7 +1359,7 @@ export class ProviderGateway {
               firstTokenEmitted,
             });
 
-            if (normErr.errorClass !== "cancelled" && !leaseManager?.signal.aborted) {
+            if (normErr.errorClass !== "cancelled" && !leaseManager?.signal.aborted && !isPlatStream) {
               await recordCredentialErrorAndCooldown(this.db, {
                 workspaceId: req.workspaceId,
                 userId: req.userId,
@@ -1320,6 +1380,7 @@ export class ProviderGateway {
                 userId: req.userId,
                 projectId: req.projectId,
                 credentialId: candidate.credentialId,
+                credentialOwnership: candidate.credentialOwnership ?? "workspace",
                 workspaceModelId: candidate.workspaceModelId,
                 providerKey: candidate.providerKey,
                 externalModelId: candidate.externalModelId,
@@ -1395,6 +1456,7 @@ export class ProviderGateway {
                   userId: req.userId,
                   projectId: req.projectId,
                   credentialId: candidate.credentialId,
+                  credentialOwnership: candidate.credentialOwnership ?? "workspace",
                   workspaceModelId: candidate.workspaceModelId,
                   providerKey: candidate.providerKey,
                   externalModelId: candidate.externalModelId,
@@ -1414,6 +1476,7 @@ export class ProviderGateway {
               userId: req.userId,
               projectId: req.projectId,
               credentialId: candidate.credentialId,
+              credentialOwnership: candidate.credentialOwnership ?? "workspace",
               workspaceModelId: candidate.workspaceModelId,
               providerKey: candidate.providerKey,
               externalModelId: candidate.externalModelId,
@@ -1467,18 +1530,21 @@ export class ProviderGateway {
             );
 
             try {
-              await recordCredentialSuccess(this.db, {
-                workspaceId: req.workspaceId,
-                userId: req.userId,
-                credentialId: candidate.credentialId,
-                rateLimitSnapshot,
-              });
+              if (!isPlatStream) {
+                await recordCredentialSuccess(this.db, {
+                  workspaceId: req.workspaceId,
+                  userId: req.userId,
+                  credentialId: candidate.credentialId,
+                  rateLimitSnapshot,
+                });
+              }
 
               await recordUsageEvent(this.db, {
                 workspaceId: req.workspaceId,
                 userId: req.userId,
                 projectId: req.projectId,
                 credentialId: candidate.credentialId,
+                credentialOwnership: candidate.credentialOwnership ?? "workspace",
                 workspaceModelId: candidate.workspaceModelId,
                 providerKey: candidate.providerKey,
                 externalModelId: candidate.externalModelId,
@@ -1588,6 +1654,7 @@ export class ProviderGateway {
             userId: req.userId,
             projectId: req.projectId,
             credentialId: activeCandidateForCleanup.credentialId,
+            credentialOwnership: activeCandidateForCleanup.credentialOwnership ?? "workspace",
             workspaceModelId: activeCandidateForCleanup.workspaceModelId,
             providerKey: activeCandidateForCleanup.providerKey,
             externalModelId: activeCandidateForCleanup.externalModelId,

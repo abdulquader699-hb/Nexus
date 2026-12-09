@@ -123,8 +123,9 @@ export async function recordUsageEvent(
     workspaceId: string;
     userId: string;
     projectId?: string;
-    credentialId?: string;
-    workspaceModelId?: string;
+    credentialId?: string | null;
+    credentialOwnership?: "workspace" | "personal" | "platform";
+    workspaceModelId?: string | null;
     providerKey: ProviderKey;
     externalModelId: string;
     status: "completed" | "failed" | "cancelled" | "interrupted";
@@ -134,6 +135,9 @@ export async function recordUsageEvent(
     routeReason: string;
   }
 ): Promise<string> {
+  const ownership = params.credentialOwnership ?? "workspace";
+  const isPlatform = ownership === "platform";
+
   return withWorkspaceScope(
     db,
     { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
@@ -144,8 +148,9 @@ export async function recordUsageEvent(
           workspaceId,
           userId,
           projectId: params.projectId ?? null,
-          credentialId: params.credentialId ?? null,
-          workspaceModelId: params.workspaceModelId ?? null,
+          credentialId: isPlatform ? null : (params.credentialId ?? null),
+          workspaceModelId: isPlatform ? null : (params.workspaceModelId ?? null),
+          credentialOwnership: ownership,
           providerKey: params.providerKey,
           externalModelId: params.externalModelId,
           status: params.status,
