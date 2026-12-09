@@ -168,3 +168,46 @@ All entries record verification date, evidence, alternatives considered, and app
   - **Write-Only Browser Handling:** Secrets entered into the credential vault form are never re-populated during edits, never written to browser storage, and masked (`...last4`) strictly from Stage 4 API summaries.
   - **Explicit Opt-In for Deterministic Test Adapter:** `test_adapter` is excluded from the provider selector unless the operator explicitly enables `"Show deterministic test adapter"` and is tagged `Test Fixture Only (Not Real AI)` across credential cards, route controls, and assistant message headers.
   - **Targeted UI Refresh Scopes:** Credential, model, route, and limit mutations invoke targeted workspace refresh scopes (`credentials`, `models`, `routes`, `limits`) and lazy `Usage` loading rather than re-polling static catalogs on every action.
+
+---
+
+### D-022: Post-Phase-2 Expansion Boundaries & Mandatory Phase 2.5 Hardening
+- **Date:** 2026-12-09
+- **Status:** Proposed for User Approval
+- **Verified Ecosystem & Audit Evidence:**
+  - **MCP SDK (`@modelcontextprotocol/sdk` v1.x MIT → v2 `@modelcontextprotocol/client` / `server` Apache-2.0):** Suitable for structured tool discovery/calls with strict schema-hash rug-pull checks; unsafe as an open unreviewed marketplace.
+  - **Agent Client Protocol (`agentclientprotocol.com`, Apache-2.0, Zed + JetBrains co-governed):** Standardized JSON-RPC 2.0 stdio lifecycle (`initialize`, `session/*`, `session/request_permission`), directly supported by Hermes `acp_adapter/server.py` (MIT).
+  - **OpenCode (`anomalyco/opencode`, MIT) & Goose (`aaif-goose/goose`, Apache-2.0):** Verified open licences; OpenCode 2.x requires `OPENCODE_SERVER_PASSWORD` Basic Auth for `opencode serve --port 4096` and recommends WSL2 on Windows for heavy filesystem watching.
+  - **Activepieces & n8n Limits Verified:** n8n's Sustainable Use License prohibits customer-facing workflow building/embedding without OEM contracts; Activepieces white-label embed UI/SDK resides inside commercial `packages/ee` (`$36,000+/yr` baseline).
+  - **Temporal vs `pg-boss@12.41.0` (MIT):** Self-hosted Temporal requires multi-service Go clusters (`~16–32 GB RAM` baseline), exceeding local development envelopes; `pg-boss` runs cleanly on PostgreSQL 17 `SKIP LOCKED`.
+- **Decisions:**
+  1. Schedule **Phase 2.5 (Hardening & Multi-User Remediation)** prior to Phase 3 to resolve verified audit defects (`viewer` lockout, `member` personal key sync/probe, `undici.Agent` leak, cwd-relative `AttachmentStorage`, `NEXUS_PLATFORM_*` wiring, gateway bugs, member invitations, chat export, and temp chat TTL).
+  2. NEXUS builds and owns `@nexus/agent-core`, `@nexus/project-context`, and `@nexus/workflow-core` (`pg-boss` behind `WorkflowRuntimePort`). OpenCode wraps behind replaceable `CodingRuntimeAdapter`; Hermes and n8n integrate strictly as external user-authorized instances in the Integration Center.
+
+---
+
+### D-023 — Phase 2.5 Foundation Hardening (P0 / P1 / P2 Governance)
+- **Date:** 2026-12-09
+- **Status:** **Approved (Design & Planning Only)**
+- **Decision:** Authorize Phase 2.5 as the mandatory next engineering milestone structured strictly across three priority tiers in [PHASE_2_5_BLUEPRINT.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/PHASE_2_5_BLUEPRINT.md): **Priority 0** (12 security & correctness remediations, each with a mandatory regression test), **Priority 1** (data lifecycle, hybrid deletion, tested PG backups/restores, indexes/checks, production API doc gating), and **Priority 2** (membership invites/roles, conversation export, opt-in platform credentials, pricing normalization). Lower-priority features must not delay P0 remediation.
+
+---
+
+### D-024 — Platform-Managed Credential Governance
+- **Date:** 2026-12-09
+- **Status:** **Approved with Strict Opt-In**
+- **Decision:** Every workspace defaults to `allow_platform_credentials = false`. Platform-managed credentials may be enabled solely through explicit platform-level authorization outside workspace admin permissions, enforced with daily/monthly request, token, and spending caps, per-user limits, provider/model restrictions, usage attribution, audit logging, and automatic suspension on limit breach — never exposing underlying keys.
+
+---
+
+### D-025 — Account and Workspace Deletion (Hybrid Ownership Model)
+- **Date:** 2026-12-09
+- **Status:** **Approved**
+- **Decision:** Never apply indiscriminate cascading deletion across shared work. Personal credentials, private chats, and personal attachments delete cleanly on member/account removal, while shared workspace projects/credentials support ownership transfer or controlled `[Deleted User]` pseudonymization preserving accountability. Workspace deletion enforces a five-stage lifecycle (`Active → Deletion Requested → Grace Period → Purging → Deleted`), async attachment/blob purge, backup expiration, and tombstone exclusion on recovery.
+
+---
+
+### D-026 — Companion Runtime Environment
+- **Date:** 2026-12-09
+- **Status:** **Approved**
+- **Decision:** `apps/companion` defaults to **Windows Native execution** (PowerShell + Windows paths + directory allowlists) with optional per-project **`Ubuntu-24.04` WSL2 execution**. Both environments enforce identical authorization, `T0–T3` risk policy, filesystem containment (`fs.realpath`), audit logging, and cancellation without allowing environment switching to bypass restrictions or requiring continuously running Docker.

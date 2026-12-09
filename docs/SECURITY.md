@@ -73,3 +73,8 @@ All agent, terminal, companion, workflow, and MCP actions classify risk:
 - [x] **Credential Tier & Role Separation:** Platform env keys never appear in UI lists beyond `platformManagedAvailable` availability; personal keys show `Personal (Private)` scope while workspace-shared management controls remain gated to `owner`/`admin` roles matching Stage 4 RLS.
 - [x] **XSS-Safe Markdown & Math:** `MarkdownRenderer` uses `react-markdown` + `remark-gfm` + `remark-math` + `rehype-katex` without raw HTML injection (`rehype-raw` excluded).
 - [x] **No Fabricated Capabilities, Usage, or Live AI Claims:** Unprobed capabilities render `unverified` / `unknown`, missing pricing renders `Unknown` instead of `$0`, free-trial credentials display `Free Trial / Non-Production`, and `test_adapter` stays opt-in and explicitly tagged `Test Fixture Only (Not Real AI)`.
+
+## 9. Post-Phase-2 Security Audit & Threat Model (`2026-12-09`)
+
+A comprehensive source-level security review identified concrete remediation items scheduled for **Phase 2.5** prior to building Phase 3 (`apps/companion`, agent tools, or IDE execution):
+- Full vulnerability register (viewer lockout, `personal` sync RBAC gap, `undici.Agent` leak, Teredo/6to4 IPv6 gaps, cwd-relative `AttachmentStorage`, `rotateCredentialMasterKeys` RLS context, `ON DELETE RESTRICT` user deletion blockers, missing CSRF headers, and gateway error/idempotency fixes) and STRIDE controls for agents, sandboxes, and MCP are maintained in [SECURITY_THREAT_MODEL.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/SECURITY_THREAT_MODEL.md).

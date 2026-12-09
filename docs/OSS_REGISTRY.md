@@ -132,3 +132,19 @@
 
 ## Stage 3 Verification Note (2026-12-09)
 - `packages/provider-gateway` introduced **zero new third-party dependencies**, reusing verified Stage 1/2 packages (`zod@4.6.7`, `drizzle-orm@0.45.4`, `undici@8.14.1`, `eventsource-parser@4.1.3`).
+
+---
+
+## Post-Phase-2 Architecture Review Additions (2026-12-09)
+
+| Technology / Protocol | Verified Status & Exact Licence | Architectural Disposition |
+| :--- | :--- | :--- |
+| **MCP TypeScript SDK (`@modelcontextprotocol/sdk` → v2 `@modelcontextprotocol/client` & `server`)** | v1 MIT baseline; v2 **Apache-2.0** (2026 MCP spec) | **Adopt** cleanly inside Phase 10 `packages/mcp-client` with SHA-256 schema-drift locking; no unrestricted public marketplace |
+| **Agent Client Protocol (ACP)** (`agentclientprotocol.com`) | **Apache-2.0** (Co-governed by Zed Industries & JetBrains; JSON-RPC 2.0 over stdio with `session/request_permission`) | **Adapt** cleanly for Phase 10 Hermes bridge (`integrations/hermes`) & editor tool interoperability |
+| **OpenCode (`anomalyco/opencode`)** | **MIT**; v2 `opencode serve --port 4096 --hostname 127.0.0.1` + OpenAPI `/doc` + Basic Auth (`OPENCODE_SERVER_PASSWORD`); WSL recommended on Windows for heavy watching | **Wrap (Replaceable)** behind `CodingRuntimeAdapter` in Phase 4; never NEXUS's permanent core |
+| **Hermes Agent (`NousResearch/hermes-agent`)** | **MIT** (`v0.22.0+119.g0e427d7` verified local); exposes ACP stdio & MCP `mcp-serve` | **Integrate** as user-paired external agent runtime in Phase 10; retain own `state.db`/skills |
+| **Block / AAIF Goose (`aaif-goose/goose`, formerly `block/goose`)** | **Apache-2.0** (Rust `oi-kit` + native MCP client; Linux Foundation AAIF) | **Reference / Optional Future Adapter** (Phase 4/10) |
+| **OpenHands (`OpenHands/OpenHands`)** | **MIT** (Docker container sandbox + Action-Observation REST server) | **Reference / Defer** to Phase 10+ cloud sandboxes (heavy for 16 GB Windows baseline) |
+| **`node-pty@1.1.0`** | **MIT** (ships `win32-x64` & `win32-arm64` prebuilds) | **Adopt (with Phase 3 Node 24 ABI smoke test)** inside `apps/companion` |
+| **Activepieces / n8n** | Activepieces: Core MIT + **`packages/ee` Commercial** (Embed SDK `$36k+/yr`); n8n: **SUL** (forbids multi-tenant/end-user workflow building) | **Reject Embedding**; Phase 9 Automation is 100% NEXUS-native (`@xyflow/react` + `pg-boss`) with outbound/inbound user n8n webhooks |
+| **Temporal vs `pg-boss@12.41.0`** | Temporal: MIT (multi-service Go cluster `~16–32 GB RAM`); `pg-boss`: MIT (PG 13+/17 `SKIP LOCKED`) | **Adopt `pg-boss` (Phases 3–10); Defer Temporal** behind `WorkflowRuntimePort` until measured multi-region scale requires it |
