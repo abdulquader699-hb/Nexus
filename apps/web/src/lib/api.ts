@@ -9,13 +9,14 @@ export class ApiClientError extends Error {
   constructor(
     public readonly status: number,
     public readonly code: string,
-    message: string
+    message: string,
+    public readonly details?: unknown
   ) {
     super(message);
   }
 }
 
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
     credentials: "include",
@@ -28,6 +29,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     let errCode = `HTTP_${res.status}`;
     let errMessage = `Request failed (${res.status})`;
+    let errDetails: unknown;
     try {
       const parsed = (await res.json()) as Partial<ApiErrorResponse> & {
         message?: string;
@@ -36,6 +38,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
       if (parsed.error?.message) {
         errCode = parsed.error.code ?? errCode;
         errMessage = parsed.error.message;
+        errDetails = parsed.error.details;
       } else if (parsed.message) {
         errCode = parsed.code ?? errCode;
         errMessage = parsed.message;
@@ -43,7 +46,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore non-JSON body
     }
-    throw new ApiClientError(res.status, errCode, errMessage);
+    throw new ApiClientError(res.status, errCode, errMessage, errDetails);
   }
 
   return (await res.json()) as T;

@@ -120,7 +120,7 @@ export interface NavItemDefinition {
 
 export const NEXUS_NAV_ITEMS: readonly NavItemDefinition[] = [
   { id: "home", label: "Home", href: "/app", group: "main", availableInPhase: 1, implemented: true },
-  { id: "intelligence", label: "Intelligence", href: "/app/intelligence", group: "main", availableInPhase: 2, implemented: false, pillar: "intelligence" },
+  { id: "intelligence", label: "Intelligence", href: "/app/intelligence", group: "main", availableInPhase: 2, implemented: true, pillar: "intelligence" },
   { id: "development", label: "Development", href: "/app/development", group: "main", availableInPhase: 3, implemented: false, pillar: "development" },
   { id: "design", label: "Design", href: "/app/design", group: "main", availableInPhase: 7, implemented: false },
   { id: "animation", label: "Animation", href: "/app/animation", group: "main", availableInPhase: 8, implemented: false },

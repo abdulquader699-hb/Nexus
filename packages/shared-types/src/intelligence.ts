@@ -255,3 +255,4 @@ export const ConversationDtoSchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
 });
+export type ConversationDto = z.infer<typeof ConversationDtoSchema>;

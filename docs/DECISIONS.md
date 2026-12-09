@@ -157,3 +157,14 @@ All entries record verification date, evidence, alternatives considered, and app
   - **Personal vs Workspace vs Platform Credentials:** Migration `0003_credential_sharing_scope.sql` adds `provider_credentials.sharing_scope` (`'personal' | 'workspace'`, default `'workspace'`) enforced at PostgreSQL RLS (`nexus_app`). Workspace `member`+ users may store `personal` credentials private to their user ID; only `owner`/`admin` may create, manage, or promote credentials to `workspace` sharing. Platform-owned environment keys are indicated strictly via boolean `platformManagedAvailable` and never stored or listed as user credentials.
   - **Canonical Client Request Hashing for Turn Idempotency:** Chat completion and SSE endpoints hash the immutable client request inputs (`conversationId`, `mode`, `targetMessageId`, `content`, `attachmentIds`, `selectedModelId`, `routerMode`, `taskCategory`, `parameters`) rather than the mutable `activeLeafMessageId` history walk, so retries of an already-completed request always resolve cleanly to `idempotencyReused: true` (`200`) instead of colliding with advanced conversation state.
   - **SSE Pre-Stream Error Handling:** Streaming pulls the first gateway event before `reply.hijack()`, ensuring auth/RBAC/idempotency/concurrency errors return structured JSON HTTP status codes (`401`/`403`/`202`/`409`/`429`) while mid-stream failures emit normalized SSE `error` + single `stream_end` (`terminalStatus: "interrupted"`) and preserve partial assistant content.
+
+---
+
+### D-021: Intelligence Studio UI Stack, Write-Only Vault & Capability Honesty (Phase 2 Stage 5)
+- **Date:** 2026-12-09
+- **Status:** Verified & Implemented (`apps/web`)
+- **Decision & Invariants:**
+  - **MIT Markdown & Math Rendering:** Selected `react-markdown@10.1.0`, `remark-gfm@4.0.1`, `remark-math@6.0.0`, `rehype-katex@7.0.1`, and `katex@0.19.1` (all MIT; zero GPL/proprietary deps) paired with a lightweight zero-dependency token highlighter (`CodeBlock`) to preserve tight 16 GB RAM build/runtime footprints without heavy editor bundles.
+  - **Write-Only Browser Handling:** Secrets entered into the credential vault form are never re-populated during edits, never written to browser storage, and masked (`...last4`) strictly from Stage 4 API summaries.
+  - **Explicit Opt-In for Deterministic Test Adapter:** `test_adapter` is excluded from the provider selector unless the operator explicitly enables `"Show deterministic test adapter"` and is tagged `Test Fixture Only (Not Real AI)` across credential cards, route controls, and assistant message headers.
+  - **Targeted UI Refresh Scopes:** Credential, model, route, and limit mutations invoke targeted workspace refresh scopes (`credentials`, `models`, `routes`, `limits`) and lazy `Usage` loading rather than re-polling static catalogs on every action.

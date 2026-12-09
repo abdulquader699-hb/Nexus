@@ -35,6 +35,8 @@
 | `@modelcontextprotocol/sdk` | `1.32.2` | MIT | Permissive | Active (Anthropic/MCP) | Yes | Phase 10 MCP Hub & client | Wrap with strict allowlists and approval gates |
 | `vitest` | `5.1.2` | MIT | Permissive | Active | Yes | Unit & integration tests | Fast ESM test runner |
 | `eventsource-parser` | `4.1.3` | MIT | Permissive | Active; lightweight | Yes | SSE stream parsing (`packages/provider-adapters`) | Zero native deps; verified Phase 2 Stage 2 |
+| `react-markdown` / `remark-gfm` | `10.1.0` / `4.0.1` | MIT / MIT | Permissive | Active | Yes | XSS-safe Markdown + GFM rendering (`apps/web`) | Verified Phase 2 Stage 5; pure React AST elements |
+| `remark-math` / `rehype-katex` / `katex` | `6.0.0` / `7.0.1` / `0.19.1` | MIT / MIT / MIT | Permissive | Active | Yes | Mathematical notation rendering (`apps/web`) | Verified Phase 2 Stage 5 |
 
 ---
 
