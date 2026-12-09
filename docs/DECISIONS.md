@@ -211,3 +211,10 @@ All entries record verification date, evidence, alternatives considered, and app
 - **Date:** 2026-12-09
 - **Status:** **Approved**
 - **Decision:** `apps/companion` defaults to **Windows Native execution** (PowerShell + Windows paths + directory allowlists) with optional per-project **`Ubuntu-24.04` WSL2 execution**. Both environments enforce identical authorization, `T0–T3` risk policy, filesystem containment (`fs.realpath`), audit logging, and cancellation without allowing environment switching to bypass restrictions or requiring continuously running Docker.
+
+---
+
+### D-027 — NEXUS Deploy & Vercel Hobby Non-Commercial Boundary
+- **Date:** 2026-12-10
+- **Status:** **Approved Direction (Phase 10–11 Roadmap)**
+- **Decision:** Introduce **NEXUS Deploy** as a provider-independent deployment intelligence and orchestration layer where NEXUS owns approvals, framework/infrastructure detection, environment/configuration mapping, project-to-deployment tracking, history, and AI-assisted deployment failure diagnosis/repair while external hosting targets execute through replaceable adapters. **Vercel** is designated the preferred first hosting adapter using **user-owned Vercel accounts and credentials** (later expanding to Netlify, Render, Railway, Cloudflare, and self-hosted VPS/Docker). **Commercial Boundary:** Explicitly respect Vercel Hobby tier's personal/non-commercial terms — NEXUS must never build a commercial hosting service atop shared Hobby accounts.
