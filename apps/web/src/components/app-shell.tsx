@@ -66,6 +66,7 @@ export function AppShell({ children }: { children: React.ReactNode }): React.Rea
     health,
     selectWorkspace,
     selectProject,
+    updateSettings,
     signOut,
   } = useWorkspace();
 
@@ -223,7 +224,16 @@ export function AppShell({ children }: { children: React.ReactNode }): React.Rea
           )}
           <button
             type="button"
-            onClick={() => setSidebarCollapsed((c) => !c)}
+            onClick={() => {
+              const next = !sidebarCollapsed;
+              setSidebarCollapsed(next);
+              if (
+                activeWorkspace &&
+                (activeWorkspace.role === "owner" || activeWorkspace.role === "admin")
+              ) {
+                void updateSettings({ sidebarCollapsed: next }).catch(() => undefined);
+              }
+            }}
             aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
             className="rounded-[var(--nexus-radius-sm)] p-1 text-[var(--nexus-muted-text)] hover:bg-[var(--nexus-surface-2)] hover:text-[var(--nexus-text)] focus-visible:outline-2 focus-visible:outline-[var(--nexus-accent)]"
           >
@@ -423,7 +433,7 @@ export function AppShell({ children }: { children: React.ReactNode }): React.Rea
                   </div>
                   <div className="flex items-center justify-between">
                     <span>AI Providers</span>
-                    <Badge tone="neutral">Phase 2</Badge>
+                    <Badge tone="success">Active</Badge>
                   </div>
                   <div className="flex items-center justify-between">
                     <span>Local Companion</span>

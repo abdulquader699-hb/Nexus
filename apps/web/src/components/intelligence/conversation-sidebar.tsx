@@ -34,6 +34,7 @@ export function ConversationSidebar({
   const [editingId, setEditingId] = React.useState<string | null>(null);
   const [editTitle, setEditTitle] = React.useState("");
   const [editFolder, setEditFolder] = React.useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = React.useState<string | null>(null);
 
   const filtered = React.useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -167,15 +168,39 @@ export function ConversationSidebar({
           >
             <Pencil className="h-3 w-3" />
           </button>
-          <button
-            type="button"
-            onClick={() => void onDeleteConversation(conv.id)}
-            aria-label={`Delete ${conv.title}`}
-            title="Delete conversation"
-            className="rounded p-1 text-[var(--nexus-muted-text)] hover:bg-[var(--nexus-error)]/15 hover:text-[var(--nexus-error)]"
-          >
-            <Trash2 className="h-3 w-3" />
-          </button>
+          {confirmDeleteId === conv.id ? (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteId(null);
+                  void onDeleteConversation(conv.id);
+                }}
+                aria-label={`Confirm delete ${conv.title}`}
+                className="rounded bg-[var(--nexus-error)] px-1.5 py-0.5 text-[10px] font-medium text-white"
+              >
+                Delete
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteId(null)}
+                aria-label="Cancel delete conversation"
+                className="rounded border border-[var(--nexus-border)] px-1.5 py-0.5 text-[10px] text-[var(--nexus-muted-text)]"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteId(conv.id)}
+              aria-label={`Delete ${conv.title}`}
+              title="Delete conversation"
+              className="rounded p-1 text-[var(--nexus-muted-text)] hover:bg-[var(--nexus-error)]/15 hover:text-[var(--nexus-error)]"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          )}
         </div>
       </div>
     );

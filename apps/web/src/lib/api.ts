@@ -2,6 +2,9 @@ import type {
   ApiErrorResponse,
   ProjectDto,
   WorkspaceDto,
+  WorkspaceInvitationRole,
+  WorkspaceInvitationSummaryDto,
+  WorkspaceMemberSummaryDto,
   WorkspaceSettingsDto,
 } from "@nexus/shared-types";
 
@@ -135,4 +138,58 @@ export const nexusApi = {
     }),
   listAuditEvents: (workspaceId: string) =>
     apiFetch<{ items: AuditEventDto[] }>(`/api/v1/workspaces/${workspaceId}/audit-events`),
+
+  // Priority 2: Workspace membership, invitations, and fail-closed platform admin probe
+  listMembers: (workspaceId: string) =>
+    apiFetch<{ items: WorkspaceMemberSummaryDto[] }>(
+      `/api/v1/workspaces/${workspaceId}/members`
+    ),
+  listInvitations: (workspaceId: string) =>
+    apiFetch<{ items: WorkspaceInvitationSummaryDto[] }>(
+      `/api/v1/workspaces/${workspaceId}/invitations`
+    ),
+  createInvitation: (
+    workspaceId: string,
+    payload: { email: string; role: WorkspaceInvitationRole }
+  ) =>
+    apiFetch<{ invitation: WorkspaceInvitationSummaryDto; inviteToken: string }>(
+      `/api/v1/workspaces/${workspaceId}/invitations`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  revokeInvitation: (workspaceId: string, invitationId: string) =>
+    apiFetch<{ revoked: boolean }>(
+      `/api/v1/workspaces/${workspaceId}/invitations/${invitationId}`,
+      { method: "DELETE" }
+    ),
+  acceptInvitation: (token: string) =>
+    apiFetch<{
+      accepted: boolean;
+      workspaceId: string;
+      workspaceName: string;
+      role: WorkspaceInvitationRole;
+    }>("/api/v1/invitations/accept", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+  updateMember: (
+    workspaceId: string,
+    memberUserId: string,
+    payload: { role?: WorkspaceInvitationRole; canUsePlatformCredentials?: boolean }
+  ) =>
+    apiFetch<{ member: WorkspaceMemberSummaryDto }>(
+      `/api/v1/workspaces/${workspaceId}/members/${encodeURIComponent(memberUserId)}`,
+      { method: "PATCH", body: JSON.stringify(payload) }
+    ),
+  removeMember: (workspaceId: string, memberUserId: string) =>
+    apiFetch<{
+      removed: boolean;
+      blobsEnqueued: number;
+      personalCredentialsRemoved: number;
+      privateConversationsRemoved: number;
+    }>(
+      `/api/v1/workspaces/${workspaceId}/members/${encodeURIComponent(memberUserId)}`,
+      { method: "DELETE" }
+    ),
+  platformAdminStatus: () =>
+    apiFetch<{ authorized: boolean; userId: string }>("/api/v1/platform/admin/status"),
 };

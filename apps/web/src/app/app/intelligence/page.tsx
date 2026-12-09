@@ -23,6 +23,7 @@ import {
   type UsageSummaryResponse,
   type WorkspaceAiLimitsDto,
   type WorkspaceModelWithGovernance,
+  type WorkspacePlatformStatus,
   type WorkspaceProviderStatus,
 } from "@/lib/intelligence-api";
 
@@ -43,6 +44,8 @@ export default function IntelligenceStudioPage(): React.ReactElement {
   const [platformManagedAvailable, setPlatformManagedAvailable] = React.useState(false);
   const [providerStatuses, setProviderStatuses] = React.useState<WorkspaceProviderStatus[]>([]);
   const [models, setModels] = React.useState<WorkspaceModelWithGovernance[]>([]);
+  const [platformModels, setPlatformModels] = React.useState<GlobalModelCatalogDto[]>([]);
+  const [platformStatus, setPlatformStatus] = React.useState<WorkspacePlatformStatus | null>(null);
   const [routes, setRoutes] = React.useState<RouteRuleDto[]>([]);
   const [limits, setLimits] = React.useState<WorkspaceAiLimitsDto | null>(null);
 
@@ -114,6 +117,8 @@ export default function IntelligenceStudioPage(): React.ReactElement {
         ]);
         setProviderStatuses(wsProvRes.items);
         setModels(modRes.items);
+        setPlatformModels(modRes.platformModels ?? []);
+        setPlatformStatus(modRes.platformStatus ?? null);
         return;
       }
 
@@ -140,6 +145,8 @@ export default function IntelligenceStudioPage(): React.ReactElement {
       setPlatformManagedAvailable(credRes.platformManagedAvailable);
       setProviderStatuses(wsProvRes.items);
       setModels(modRes.items);
+      setPlatformModels(modRes.platformModels ?? []);
+      setPlatformStatus(modRes.platformStatus ?? null);
       setRoutes(routeRes.items);
       setLimits(limitsRes.limits);
     },
@@ -167,6 +174,8 @@ export default function IntelligenceStudioPage(): React.ReactElement {
         setCredentials([]);
         setProviderStatuses([]);
         setModels([]);
+        setPlatformModels([]);
+        setPlatformStatus(null);
         setRoutes([]);
         setLimits(null);
         setConversations([]);
@@ -194,6 +203,8 @@ export default function IntelligenceStudioPage(): React.ReactElement {
         setPlatformManagedAvailable(credRes.platformManagedAvailable);
         setProviderStatuses(wsProvRes.items);
         setModels(modRes.items);
+        setPlatformModels(modRes.platformModels ?? []);
+        setPlatformStatus(modRes.platformStatus ?? null);
         setRoutes(routeRes.items);
         setLimits(limitsRes.limits);
         setConversations(convRes.items);
@@ -454,6 +465,7 @@ export default function IntelligenceStudioPage(): React.ReactElement {
             allMessages={allMessages}
             attachments={convAttachments}
             models={models}
+            platformModels={platformModels}
             providerStatuses={providerStatuses}
             routes={routes}
             canUseIntelligence={canUseMemberFeatures}
@@ -475,6 +487,8 @@ export default function IntelligenceStudioPage(): React.ReactElement {
             catalog={catalog}
             credentials={credentials}
             platformManagedAvailable={platformManagedAvailable}
+            platformModels={platformModels}
+            platformStatus={platformStatus}
             models={models}
             routes={routes}
             limits={limits}

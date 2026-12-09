@@ -3,6 +3,7 @@ import type {
   CapabilityEvidenceDto,
   CapabilityName,
   ConversationDto,
+  ConversationParameters,
   CredentialSharingScope,
   DataRetentionPolicy,
   GlobalModelCatalogDto,
@@ -13,6 +14,7 @@ import type {
   RouterMode,
   TaskCategory,
   WorkspaceModelDto,
+  WorkspacePlatformPolicyDto,
 } from "@nexus/shared-types";
 import { ApiClientError, apiFetch } from "./api";
 
@@ -54,7 +56,9 @@ export interface RouteRuleDto {
 export interface RouteResolutionSelection {
   routerMode: RouterMode;
   taskCategory: TaskCategory;
-  selectedModelId: string;
+  selectedModelId: string | null;
+  platformCatalogModelId?: string | null;
+  credentialOwnership?: "workspace" | "personal" | "platform";
   providerKey: ProviderKey;
   externalModelId: string;
   routeReason: string;
@@ -63,6 +67,23 @@ export interface RouteResolutionSelection {
   candidatesEvaluated: number;
   candidatesExcluded: number;
   fallbackOrderModelIds: string[];
+}
+
+export interface WorkspacePlatformStatus {
+  allowPlatformCredentials: boolean;
+  workspaceOptOut: boolean;
+  isSuspended: boolean;
+  memberCanUse: boolean;
+  configuredProviders: ProviderKey[];
+}
+
+export interface PlatformAdminWorkspaceEntry {
+  workspaceId: string;
+  name: string;
+  slug: string;
+  lifecycleState: string;
+  createdAt: string;
+  policy: WorkspacePlatformPolicyDto;
 }
 
 export interface WorkspaceAiLimitsDto {
@@ -120,6 +141,7 @@ export interface UsageEventDto {
   id: string;
   userId: string | null;
   actorLabel?: string | null;
+  credentialOwnership?: "workspace" | "personal" | "platform";
   providerKey: ProviderKey;
   externalModelId: string;
   status: string;
@@ -222,6 +244,7 @@ export interface StreamTurnRequestPayload {
   content?: string;
   attachmentIds?: string[];
   selectedModelId?: string;
+  platformCatalogModelId?: string;
   routerMode?: RouterMode;
   taskCategory?: TaskCategory;
   allowFailedKeyRecovery?: boolean;
@@ -324,9 +347,11 @@ export const intelligenceApi = {
       localOllamaEnabled: boolean;
     }>(`/api/v1/workspaces/${workspaceId}/providers`),
   listWorkspaceModels: (workspaceId: string) =>
-    apiFetch<{ items: WorkspaceModelWithGovernance[] }>(
-      `/api/v1/workspaces/${workspaceId}/models`
-    ),
+    apiFetch<{
+      items: WorkspaceModelWithGovernance[];
+      platformModels?: GlobalModelCatalogDto[];
+      platformStatus?: WorkspacePlatformStatus;
+    }>(`/api/v1/workspaces/${workspaceId}/models`),
   syncModels: (workspaceId: string, credentialId: string) =>
     apiFetch<{ syncedCount: number }>(`/api/v1/workspaces/${workspaceId}/models/sync`, {
       method: "POST",
@@ -368,6 +393,7 @@ export const intelligenceApi = {
       routerMode?: RouterMode;
       taskCategory?: TaskCategory;
       selectedModelId?: string;
+      platformCatalogModelId?: string;
       streaming?: boolean;
       requiredCapabilities?: CapabilityName[];
       preferNemotron?: boolean;
@@ -403,6 +429,7 @@ export const intelligenceApi = {
       systemInstruction?: string;
       selectedModelId?: string;
       routerMode?: RouterMode;
+      defaultParameters?: ConversationParameters;
     }
   ) =>
     apiFetch<{ conversation: ConversationDto }>(
@@ -423,6 +450,7 @@ export const intelligenceApi = {
       systemInstruction?: string | null;
       selectedModelId?: string | null;
       routerMode?: RouterMode;
+      defaultParameters?: ConversationParameters | null;
       activeLeafMessageId?: string;
     }
   ) =>
@@ -619,5 +647,62 @@ export const intelligenceApi = {
   getUsage: (workspaceId: string, limit = 50) =>
     apiFetch<UsageSummaryResponse>(
       `/api/v1/workspaces/${workspaceId}/usage?limit=${encodeURIComponent(String(limit))}`
+    ),
+
+  exportConversation: async (
+    workspaceId: string,
+    conversationId: string,
+    format: "markdown" | "json"
+  ): Promise<{ filename: string; content: string }> => {
+    const res = await fetch(
+      `/api/v1/workspaces/${workspaceId}/conversations/${conversationId}/export?format=${format}`,
+      { credentials: "include" }
+    );
+    if (!res.ok) {
+      throw new ApiClientError(res.status, `HTTP_${res.status}`, `Export failed (${res.status})`);
+    }
+    const content = await res.text();
+    const disp = res.headers.get("content-disposition") ?? "";
+    const match = /filename="([^"]+)"/.exec(disp);
+    const filename = match?.[1] ?? `conversation-${conversationId.slice(0, 8)}.${format === "json" ? "json" : "md"}`;
+    return { filename, content };
+  },
+
+  getWorkspacePlatformPolicy: (workspaceId: string) =>
+    apiFetch<{ policy: WorkspacePlatformPolicyDto; configuredProviders: ProviderKey[] }>(
+      `/api/v1/workspaces/${workspaceId}/platform-policy`
+    ),
+  updateWorkspacePlatformOptOut: (workspaceId: string, workspaceOptOut: boolean) =>
+    apiFetch<{ policy: WorkspacePlatformPolicyDto; configuredProviders: ProviderKey[] }>(
+      `/api/v1/workspaces/${workspaceId}/platform-policy`,
+      { method: "PATCH", body: JSON.stringify({ workspaceOptOut }) }
+    ),
+  adminListWorkspaces: () =>
+    apiFetch<{ configuredProviders: ProviderKey[]; items: PlatformAdminWorkspaceEntry[] }>(
+      "/api/v1/platform/admin/workspaces"
+    ),
+  adminUpdateWorkspacePlatformPolicy: (
+    workspaceId: string,
+    payload: {
+      allowPlatformCredentials: boolean;
+      isSuspended?: boolean;
+      suspensionReason?: string | null;
+      allowedProviderKeys?: ProviderKey[] | null;
+      allowedExternalModelIds?: string[] | null;
+      dailyRequestLimit?: number;
+      monthlyRequestLimit?: number;
+      monthlyTokenLimit?: number | null;
+      monthlySpendCapUsd?: number | null;
+      perUserDailyRequestLimit?: number;
+    }
+  ) =>
+    apiFetch<{ policy: WorkspacePlatformPolicyDto }>(
+      `/api/v1/platform/admin/workspaces/${workspaceId}/platform-policy`,
+      { method: "PUT", body: JSON.stringify(payload) }
+    ),
+  adminUnsuspendWorkspacePlatformPolicy: (workspaceId: string) =>
+    apiFetch<{ unsuspended: boolean }>(
+      `/api/v1/platform/admin/workspaces/${workspaceId}/platform-policy/unsuspend`,
+      { method: "POST", body: JSON.stringify({}) }
     ),
 };

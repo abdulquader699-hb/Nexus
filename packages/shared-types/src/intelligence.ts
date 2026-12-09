@@ -167,6 +167,7 @@ export const WorkspaceModelDtoSchema = z.object({
   version: z.string().nullable(),
   availabilityState: ModelAvailabilitySchema,
   contextWindow: z.number().int().nullable(),
+  pricingMetadata: z.record(z.string(), z.unknown()).nullable().optional(),
   capabilities: z.array(CapabilityEvidenceDtoSchema),
   updatedAt: z.string(),
 });

@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Download,
   FileText,
   GitBranch,
   Image as ImageIcon,
@@ -23,7 +24,13 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { ConversationDto, RouterMode, TaskCategory } from "@nexus/shared-types";
+import type {
+  ConversationDto,
+  ConversationParameters,
+  GlobalModelCatalogDto,
+  RouterMode,
+  TaskCategory,
+} from "@nexus/shared-types";
 import { Badge, Button, Card, Input, TheThread, cn } from "@nexus/ui";
 import { ApiClientError } from "@/lib/api";
 import {
@@ -89,6 +96,7 @@ export function ChatWorkspace({
   allMessages,
   attachments,
   models,
+  platformModels = [],
   providerStatuses,
   routes,
   canUseIntelligence,
@@ -106,6 +114,7 @@ export function ChatWorkspace({
   allMessages: ConversationMessageDto[];
   attachments: AttachmentMetadataDto[];
   models: WorkspaceModelWithGovernance[];
+  platformModels?: GlobalModelCatalogDto[];
   providerStatuses: WorkspaceProviderStatus[];
   routes: RouteRuleDto[];
   canUseIntelligence: boolean;
@@ -124,6 +133,9 @@ export function ChatWorkspace({
   const [selectedModelId, setSelectedModelId] = React.useState<string | null>(
     conversation?.selectedModelId ?? null
   );
+  const [selectedPlatformCatalogModelId, setSelectedPlatformCatalogModelId] =
+    React.useState<string | null>(conversation?.defaultParameters?.platformCatalogModelId ?? null);
+  const [exportingFormat, setExportingFormat] = React.useState<"markdown" | "json" | null>(null);
   const [resolvedRoute, setResolvedRoute] = React.useState<RouteResolutionSelection | null>(null);
   const [resolvingRoute, setResolvingRoute] = React.useState(false);
   const [routeResolveError, setRouteResolveError] = React.useState<string | null>(null);
@@ -175,14 +187,29 @@ export function ChatWorkspace({
   React.useEffect(() => {
     setRouterMode(conversation?.routerMode ?? "auto");
     setSelectedModelId(conversation?.selectedModelId ?? null);
+    setSelectedPlatformCatalogModelId(
+      conversation?.defaultParameters?.platformCatalogModelId ?? null
+    );
     setSystemInstructionDraft(conversation?.systemInstruction ?? "");
     setFolderDraft(conversation?.folderName ?? "");
+    setTemperatureDraft(
+      conversation?.defaultParameters?.temperature !== undefined
+        ? String(conversation.defaultParameters.temperature)
+        : ""
+    );
+    setMaxTokensDraft(
+      conversation?.defaultParameters?.maxOutputTokens !== undefined
+        ? String(conversation.defaultParameters.maxOutputTokens)
+        : ""
+    );
+    setReasoningEffortDraft(conversation?.defaultParameters?.reasoningEffort ?? "");
   }, [
     conversation?.id,
     conversation?.routerMode,
     conversation?.selectedModelId,
     conversation?.systemInstruction,
     conversation?.folderName,
+    conversation?.defaultParameters,
   ]);
 
   React.useEffect(() => {
@@ -231,6 +258,7 @@ export function ChatWorkspace({
         routerMode,
         taskCategory,
         selectedModelId: selectedModelId ?? undefined,
+        platformCatalogModelId: selectedPlatformCatalogModelId ?? undefined,
         streaming: true,
         requiredCapabilities: [
           ...(hasStagedImage ? (["vision"] as const) : []),
@@ -257,14 +285,29 @@ export function ChatWorkspace({
     }
   }
 
-  async function handleModelChange(nextModelId: string | null) {
-    setSelectedModelId(nextModelId);
-    const nextMode: RouterMode = nextModelId ? "manual" : routerMode === "manual" ? "auto" : routerMode;
+  async function handleModelSelectionChange(selection: {
+    selectedModelId: string | null;
+    platformCatalogModelId: string | null;
+  }) {
+    setSelectedModelId(selection.selectedModelId);
+    setSelectedPlatformCatalogModelId(selection.platformCatalogModelId);
+    const hasExplicit = Boolean(selection.selectedModelId || selection.platformCatalogModelId);
+    const nextMode: RouterMode = hasExplicit ? "manual" : routerMode === "manual" ? "auto" : routerMode;
     setRouterMode(nextMode);
     if (conversation) {
+      const nextDefaultParams: ConversationParameters | null =
+        buildParameters() || selection.platformCatalogModelId
+          ? {
+              ...(buildParameters() ?? {}),
+              ...(selection.platformCatalogModelId
+                ? { platformCatalogModelId: selection.platformCatalogModelId }
+                : {}),
+            }
+          : null;
       await intelligenceApi.updateConversation(workspaceId, conversation.id, {
-        selectedModelId: nextModelId,
+        selectedModelId: selection.selectedModelId,
         routerMode: nextMode,
+        defaultParameters: nextDefaultParams,
       });
     }
   }
@@ -272,12 +315,56 @@ export function ChatWorkspace({
   async function handleSaveConversationSettings(e: React.FormEvent) {
     e.preventDefault();
     const conv = await onEnsureConversation();
+    const baseParams = buildParameters();
+    const nextDefaultParams: ConversationParameters | null =
+      baseParams || selectedPlatformCatalogModelId
+        ? {
+            ...(baseParams ?? {}),
+            ...(selectedPlatformCatalogModelId
+              ? { platformCatalogModelId: selectedPlatformCatalogModelId }
+              : {}),
+          }
+        : null;
     await intelligenceApi.updateConversation(workspaceId, conv.id, {
       systemInstruction: systemInstructionDraft.trim() || null,
       folderName: folderDraft.trim() || null,
+      defaultParameters: nextDefaultParams,
     });
     await onRefreshConversation(conv.id);
     setSettingsOpen(false);
+  }
+
+  async function handleExportConversation(format: "markdown" | "json") {
+    if (!conversation) return;
+    setExportingFormat(format);
+    setAlertBanner(null);
+    try {
+      const { filename, content } = await intelligenceApi.exportConversation(
+        workspaceId,
+        conversation.id,
+        format
+      );
+      const blob = new Blob([content], {
+        type: format === "json" ? "application/json;charset=utf-8" : "text/markdown;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      onThreadStatusChange("verified", `Exported ${format.toUpperCase()}`);
+    } catch (err) {
+      setAlertBanner({
+        tone: "error",
+        code: "EXPORT_FAILED",
+        message: err instanceof ApiClientError ? err.message : "Failed to export conversation.",
+      });
+    } finally {
+      setExportingFormat(null);
+    }
   }
 
   async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -472,6 +559,7 @@ export function ChatWorkspace({
       content: trimmed || undefined,
       attachmentIds: stagedAttachmentIds.length > 0 ? stagedAttachmentIds : undefined,
       selectedModelId: selectedModelId ?? undefined,
+      platformCatalogModelId: selectedPlatformCatalogModelId ?? undefined,
       routerMode,
       taskCategory,
       parameters: buildParameters(),
@@ -488,6 +576,7 @@ export function ChatWorkspace({
       targetMessageId,
       content: trimmed,
       selectedModelId: selectedModelId ?? undefined,
+      platformCatalogModelId: selectedPlatformCatalogModelId ?? undefined,
       routerMode,
       taskCategory,
       parameters: buildParameters(),
@@ -500,6 +589,7 @@ export function ChatWorkspace({
       mode: "regenerate",
       targetMessageId,
       selectedModelId: selectedModelId ?? undefined,
+      platformCatalogModelId: selectedPlatformCatalogModelId ?? undefined,
       routerMode,
       taskCategory,
       parameters: buildParameters(),
@@ -512,6 +602,7 @@ export function ChatWorkspace({
       mode: "send",
       content: "Continue concisely from where your previous response stopped.",
       selectedModelId: selectedModelId ?? undefined,
+      platformCatalogModelId: selectedPlatformCatalogModelId ?? undefined,
       routerMode,
       taskCategory,
       parameters: buildParameters(),
@@ -583,7 +674,38 @@ export function ChatWorkspace({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {conversation ? (
+            <>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={streaming || exportingFormat !== null}
+                onClick={() => void handleExportConversation("markdown")}
+                aria-label="Export conversation as Markdown"
+                className="h-8 px-2 text-xs"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">
+                  {exportingFormat === "markdown" ? "Exporting..." : "Export MD"}
+                </span>
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={streaming || exportingFormat !== null}
+                onClick={() => void handleExportConversation("json")}
+                aria-label="Export conversation as JSON"
+                className="h-8 px-2 text-xs"
+              >
+                <span className="hidden sm:inline">
+                  {exportingFormat === "json" ? "..." : "JSON"}
+                </span>
+              </Button>
+            </>
+          ) : null}
           {conversation?.isTemporary ? (
             <Button
               type="button"
@@ -722,18 +844,20 @@ export function ChatWorkspace({
       {/* Model & Routing Bar */}
       <ModelAndRoutingControls
         models={models}
+        platformModels={platformModels}
         providerStatuses={providerStatuses}
         routes={routes}
         routerMode={routerMode}
         taskCategory={taskCategory}
         selectedModelId={selectedModelId}
+        selectedPlatformCatalogModelId={selectedPlatformCatalogModelId}
         resolvedRoute={resolvedRoute}
         resolvingRoute={resolvingRoute}
         routeResolveError={routeResolveError}
         disabled={streaming}
         onChangeRouterMode={(m) => void handleModeChange(m)}
         onChangeTaskCategory={setTaskCategory}
-        onChangeSelectedModelId={(id) => void handleModelChange(id)}
+        onChangeModelSelection={(sel) => void handleModelSelectionChange(sel)}
         onPreviewRoute={() => void handlePreviewRoute()}
       />
 

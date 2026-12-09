@@ -2,6 +2,8 @@
 
 import * as React from "react";
 import {
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   FlaskConical,
   KeyRound,
@@ -35,6 +37,7 @@ import {
   type RouteRuleDto,
   type WorkspaceAiLimitsDto,
   type WorkspaceModelWithGovernance,
+  type WorkspacePlatformStatus,
 } from "@/lib/intelligence-api";
 import { ROUTER_MODE_OPTIONS, TASK_CATEGORY_OPTIONS } from "./model-selector";
 
@@ -46,6 +49,8 @@ export function ProvidersAndModelsPanel({
   catalog,
   credentials,
   platformManagedAvailable,
+  platformModels = [],
+  platformStatus = null,
   models,
   routes,
   limits,
@@ -59,6 +64,8 @@ export function ProvidersAndModelsPanel({
   catalog: GlobalModelCatalogDto[];
   credentials: ProviderCredentialSummaryDto[];
   platformManagedAvailable: boolean;
+  platformModels?: GlobalModelCatalogDto[];
+  platformStatus?: WorkspacePlatformStatus | null;
   models: WorkspaceModelWithGovernance[];
   routes: RouteRuleDto[];
   limits: WorkspaceAiLimitsDto | null;
@@ -67,6 +74,8 @@ export function ProvidersAndModelsPanel({
 }): React.ReactElement {
   const isAdminOrOwner = userRole === "owner" || userRole === "admin";
   const canUseMemberFeatures = userRole !== "viewer";
+
+  const [confirmDeleteCredId, setConfirmDeleteCredId] = React.useState<string | null>(null);
 
   const [includeTestAdapter, setIncludeTestAdapter] = React.useState(false);
   const [editingCredId, setEditingCredId] = React.useState<string | null>(null);
@@ -100,6 +109,10 @@ export function ProvidersAndModelsPanel({
   const [preferredModelDraft, setPreferredModelDraft] = React.useState<string>(
     activeRule?.preferredModelId ?? ""
   );
+  const [fallbackDraft, setFallbackDraft] = React.useState<string[]>(
+    activeRule?.fallbackModelIds ?? []
+  );
+  const [fallbackCandidateToAdd, setFallbackCandidateToAdd] = React.useState<string>("");
   const [savingRoute, setSavingRoute] = React.useState(false);
 
   // Workspace limits draft
@@ -120,7 +133,14 @@ export function ProvidersAndModelsPanel({
   React.useEffect(() => {
     setRouteModeDraft(activeRule?.routerMode ?? "auto");
     setPreferredModelDraft(activeRule?.preferredModelId ?? "");
-  }, [routeCategory, activeRule?.routerMode, activeRule?.preferredModelId]);
+    setFallbackDraft(activeRule?.fallbackModelIds ?? []);
+    setFallbackCandidateToAdd("");
+  }, [
+    routeCategory,
+    activeRule?.routerMode,
+    activeRule?.preferredModelId,
+    activeRule?.fallbackModelIds,
+  ]);
 
   React.useEffect(() => {
     if (limits) {
@@ -308,10 +328,10 @@ export function ProvidersAndModelsPanel({
       await intelligenceApi.saveRoute(workspaceId, routeCategory, {
         routerMode: routeModeDraft,
         preferredModelId: preferredModelDraft || null,
-        fallbackModelIds: [],
+        fallbackModelIds: fallbackDraft.filter((id) => id !== preferredModelDraft),
       });
       await onReloadAll("routes");
-      setStatusMessage(`Saved routing policy for ${routeCategory}.`);
+      setStatusMessage(`Saved routing policy and ${fallbackDraft.length} fallback(s) for ${routeCategory}.`);
     } catch (err) {
       setErrorMessage(err instanceof ApiClientError ? err.message : "Failed to save route.");
     } finally {
@@ -485,17 +505,44 @@ export function ProvidersAndModelsPanel({
                 >
                   <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  disabled={busyCredId === cred.id}
-                  onClick={() => void handleDeleteCredential(cred.id)}
-                  aria-label={`Delete ${cred.nickname}`}
-                  className="h-8 text-xs text-[var(--nexus-error)]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                </Button>
+                {confirmDeleteCredId === cred.id ? (
+                  <div className="flex items-center gap-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="danger"
+                      disabled={busyCredId === cred.id}
+                      onClick={() => {
+                        setConfirmDeleteCredId(null);
+                        void handleDeleteCredential(cred.id);
+                      }}
+                      className="h-7 px-2 text-xs"
+                    >
+                      Confirm Delete
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setConfirmDeleteCredId(null)}
+                      className="h-7 px-2 text-xs"
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    disabled={busyCredId === cred.id}
+                    onClick={() => setConfirmDeleteCredId(cred.id)}
+                    aria-label={`Delete ${cred.nickname}`}
+                    className="h-8 text-xs text-[var(--nexus-error)]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  </Button>
+                )}
               </>
             ) : (
               <span className="text-[11px] text-[var(--nexus-muted-text)]">Admin-managed</span>
@@ -549,9 +596,17 @@ export function ProvidersAndModelsPanel({
             Platform-Managed Credentials
           </div>
           <p className="mt-1.5 text-xs text-[var(--nexus-muted-text)]">
-            {platformManagedAvailable
-              ? "Server-managed platform keys are configured strictly inside backend environment storage and are never exposed or listed to users."
-              : "Not configured on this server. Connect your personal or workspace API keys below."}
+            {platformStatus
+              ? platformStatus.allowPlatformCredentials
+                ? platformStatus.workspaceOptOut
+                  ? "Enabled globally for this workspace, but opted out by workspace admin."
+                  : platformStatus.isSuspended
+                    ? "Platform allocation temporarily suspended (quota reached)."
+                    : `Authorized (${platformModels.length} eligible model(s) ready under Settings -> Platform Policy).`
+                : "Disabled by default (D-024 opt-in required by platform administrator)."
+              : platformManagedAvailable
+                ? "Server-managed platform keys are configured strictly inside backend environment storage and require D-024 workspace authorization."
+                : "Not configured on this server. Connect your personal or workspace API keys below."}
           </p>
         </Card>
         <Card className="p-4">
@@ -809,7 +864,7 @@ export function ProvidersAndModelsPanel({
                   <th className="py-2 pr-3 font-medium">Model</th>
                   <th className="py-2 pr-3 font-medium">Connection</th>
                   <th className="py-2 pr-3 font-medium">Availability</th>
-                  <th className="py-2 pr-3 font-medium">Context</th>
+                  <th className="py-2 pr-3 font-medium">Context &amp; Pricing</th>
                   <th className="py-2 pr-3 font-medium">Capabilities</th>
                   {canManageAnyModel ? <th className="py-2 text-right font-medium">Verify</th> : null}
                 </tr>
@@ -854,7 +909,29 @@ export function ProvidersAndModelsPanel({
                       )}
                     </td>
                     <td className="py-2.5 pr-3 align-top font-[family-name:var(--font-geist-mono)] text-[11px]">
-                      {m.contextWindow !== null ? `${m.contextWindow.toLocaleString()}` : "Unverified"}
+                      <div>
+                        {m.contextWindow !== null ? `${m.contextWindow.toLocaleString()} tok` : "Unverified"}
+                      </div>
+                      <div className="text-[10px] text-[var(--nexus-muted-text)]">
+                        {(() => {
+                          const p = m.pricingMetadata as
+                            | {
+                                promptPerMillionUsd?: number;
+                                completionPerMillionUsd?: number;
+                                verifiedFree?: boolean;
+                              }
+                            | null;
+                          if (!p) return "Pricing unknown";
+                          if (p.verifiedFree) return "Free (verified)";
+                          if (
+                            typeof p.promptPerMillionUsd === "number" &&
+                            typeof p.completionPerMillionUsd === "number"
+                          ) {
+                            return `$${p.promptPerMillionUsd.toFixed(2)}/$${p.completionPerMillionUsd.toFixed(2)} per 1M`;
+                          }
+                          return "Pricing unknown";
+                        })()}
+                      </div>
                     </td>
                     <td className="py-2.5 pr-3 align-top">
                       <div className="flex flex-wrap gap-1">
@@ -967,6 +1044,111 @@ export function ProvidersAndModelsPanel({
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div className="space-y-2 rounded-[var(--nexus-radius-sm)] border border-[var(--nexus-border)] bg-[var(--nexus-surface-2)]/50 p-3">
+              <div className="flex items-center justify-between">
+                <span className="font-medium">Ordered Fallback Chain ({fallbackDraft.length})</span>
+                <span className="text-[10px] text-[var(--nexus-muted-text)]">Pre-first-token safe failover</span>
+              </div>
+              {fallbackDraft.length === 0 ? (
+                <p className="text-[11px] text-[var(--nexus-muted-text)]">
+                  No explicit fallbacks configured. Gateway falls back across eligible shared models.
+                </p>
+              ) : (
+                <ul className="space-y-1">
+                  {fallbackDraft.map((fbId, idx) => {
+                    const m = workspaceSharedModels.find((item) => item.id === fbId);
+                    return (
+                      <li
+                        key={fbId}
+                        className="flex items-center justify-between gap-2 rounded border border-[var(--nexus-border)] bg-[var(--nexus-surface-1)] px-2 py-1"
+                      >
+                        <span className="truncate">
+                          {idx + 1}. {m ? `${m.providerKey} · ${m.displayName}` : fbId}
+                        </span>
+                        {isAdminOrOwner ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-label="Move fallback up"
+                              disabled={idx === 0}
+                              onClick={() => {
+                                const next = [...fallbackDraft];
+                                const tmp = next[idx - 1]!;
+                                next[idx - 1] = next[idx]!;
+                                next[idx] = tmp;
+                                setFallbackDraft(next);
+                              }}
+                              className="rounded p-0.5 text-[var(--nexus-muted-text)] hover:text-[var(--nexus-text)] disabled:opacity-40"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Move fallback down"
+                              disabled={idx === fallbackDraft.length - 1}
+                              onClick={() => {
+                                const next = [...fallbackDraft];
+                                const tmp = next[idx + 1]!;
+                                next[idx + 1] = next[idx]!;
+                                next[idx] = tmp;
+                                setFallbackDraft(next);
+                              }}
+                              className="rounded p-0.5 text-[var(--nexus-muted-text)] hover:text-[var(--nexus-text)] disabled:opacity-40"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Remove fallback"
+                              onClick={() =>
+                                setFallbackDraft((prev) => prev.filter((id) => id !== fbId))
+                              }
+                              className="rounded p-0.5 text-[var(--nexus-error)]"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {isAdminOrOwner ? (
+                <div className="flex items-center gap-2 pt-1">
+                  <select
+                    aria-label="Add fallback workspace model"
+                    value={fallbackCandidateToAdd}
+                    onChange={(e) => setFallbackCandidateToAdd(e.target.value)}
+                    className="h-8 flex-1 rounded border border-[var(--nexus-border)] bg-[var(--nexus-surface-1)] px-2 text-xs"
+                  >
+                    <option value="">Select model to append as fallback...</option>
+                    {workspaceSharedModels
+                      .filter((m) => m.id !== preferredModelDraft && !fallbackDraft.includes(m.id))
+                      .map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.providerKey} · {m.displayName}
+                        </option>
+                      ))}
+                  </select>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={!fallbackCandidateToAdd}
+                    onClick={() => {
+                      if (!fallbackCandidateToAdd) return;
+                      setFallbackDraft((prev) => [...prev, fallbackCandidateToAdd]);
+                      setFallbackCandidateToAdd("");
+                    }}
+                    className="h-8 px-2.5 text-xs"
+                  >
+                    Add
+                  </Button>
+                </div>
+              ) : null}
             </div>
 
             {isAdminOrOwner ? (

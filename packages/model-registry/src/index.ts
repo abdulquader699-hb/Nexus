@@ -139,6 +139,7 @@ export async function listWorkspaceModels(
         version: r.model.version,
         availabilityState: r.model.availabilityState as ModelAvailability,
         contextWindow: r.model.contextWindow,
+        pricingMetadata: (r.model.pricingMetadata as Record<string, unknown> | null) ?? null,
         capabilities: evidenceByModel.get(r.model.id) ?? [],
         updatedAt: r.model.updatedAt.toISOString(),
         credentialNickname: r.credentialNickname,

@@ -2,7 +2,12 @@
 
 import * as React from "react";
 import { AlertTriangle, CheckCircle2, Compass, HelpCircle, ShieldAlert, XCircle } from "lucide-react";
-import type { CapabilityEvidenceDto, RouterMode, TaskCategory } from "@nexus/shared-types";
+import type {
+  CapabilityEvidenceDto,
+  GlobalModelCatalogDto,
+  RouterMode,
+  TaskCategory,
+} from "@nexus/shared-types";
 import { Badge, Button, cn } from "@nexus/ui";
 import type {
   RouteResolutionSelection,
@@ -61,41 +66,54 @@ function CapabilityPill({ ev }: { ev: CapabilityEvidenceDto }): React.ReactEleme
 
 export function ModelAndRoutingControls({
   models,
+  platformModels = [],
   providerStatuses,
   routes,
   routerMode,
   taskCategory,
   selectedModelId,
+  selectedPlatformCatalogModelId = null,
   resolvedRoute,
   resolvingRoute,
   routeResolveError,
   disabled,
   onChangeRouterMode,
   onChangeTaskCategory,
-  onChangeSelectedModelId,
+  onChangeModelSelection,
   onPreviewRoute,
 }: {
   models: WorkspaceModelWithGovernance[];
+  platformModels?: GlobalModelCatalogDto[];
   providerStatuses: WorkspaceProviderStatus[];
   routes: RouteRuleDto[];
   routerMode: RouterMode;
   taskCategory: TaskCategory;
   selectedModelId: string | null;
+  selectedPlatformCatalogModelId?: string | null;
   resolvedRoute: RouteResolutionSelection | null;
   resolvingRoute: boolean;
   routeResolveError: string | null;
   disabled?: boolean;
   onChangeRouterMode: (mode: RouterMode) => void;
   onChangeTaskCategory: (cat: TaskCategory) => void;
-  onChangeSelectedModelId: (modelId: string | null) => void;
+  onChangeModelSelection: (selection: {
+    selectedModelId: string | null;
+    platformCatalogModelId: string | null;
+  }) => void;
   onPreviewRoute: () => void;
 }): React.ReactElement {
   const activeRouteRule = routes.find((r) => r.taskCategory === taskCategory) ?? null;
   const selectedModel = models.find((m) => m.id === selectedModelId) ?? null;
+  const selectedPlatformModel =
+    platformModels.find((m) => m.id === selectedPlatformCatalogModelId) ?? null;
   const statusByProvider = new Map(providerStatuses.map((s) => [s.providerKey, s]));
   const selectedProviderStatus = selectedModel
     ? statusByProvider.get(selectedModel.providerKey)
     : undefined;
+  const totalAvailableModels = models.length + platformModels.length;
+  const currentSelectValue = selectedPlatformCatalogModelId
+    ? `platform:${selectedPlatformCatalogModelId}`
+    : (selectedModelId ?? "");
 
   return (
     <div className="space-y-2.5 border-b border-[var(--nexus-border)] bg-[var(--nexus-surface-1)] px-3 py-2.5 sm:px-4">
@@ -153,9 +171,21 @@ export function ModelAndRoutingControls({
           <select
             id="intel-model-select"
             aria-label="Workspace model"
-            value={selectedModelId ?? ""}
-            disabled={disabled || models.length === 0}
-            onChange={(e) => onChangeSelectedModelId(e.target.value || null)}
+            value={currentSelectValue}
+            disabled={disabled || totalAvailableModels === 0}
+            onChange={(e) => {
+              const raw = e.target.value;
+              if (!raw) {
+                onChangeModelSelection({ selectedModelId: null, platformCatalogModelId: null });
+              } else if (raw.startsWith("platform:")) {
+                onChangeModelSelection({
+                  selectedModelId: null,
+                  platformCatalogModelId: raw.slice("platform:".length),
+                });
+              } else {
+                onChangeModelSelection({ selectedModelId: raw, platformCatalogModelId: null });
+              }
+            }}
             className={cn(
               "h-8 w-full min-w-0 truncate rounded-[var(--nexus-radius-sm)] border bg-[var(--nexus-surface-1)] px-2 text-xs text-[var(--nexus-text)]",
               "focus-visible:outline-2 focus-visible:outline-[var(--nexus-accent)]",
@@ -167,18 +197,31 @@ export function ModelAndRoutingControls({
             <option value="">
               {routerMode === "manual"
                 ? "Select explicit model..."
-                : models.length === 0
-                  ? "No synced workspace models"
+                : totalAvailableModels === 0
+                  ? "No synced workspace or platform models"
                   : "Gateway auto-selects from verified models"}
             </option>
-            {models.map((m) => {
-              const isPreferred = activeRouteRule?.preferredModelId === m.id;
-              return (
-                <option key={m.id} value={m.id}>
-                  {`${m.providerKey} · ${m.displayName} [${m.availabilityState}]${isPreferred ? " ★ Preferred" : ""}`}
-                </option>
-              );
-            })}
+            {models.length > 0 ? (
+              <optgroup label="Workspace & Personal Models">
+                {models.map((m) => {
+                  const isPreferred = activeRouteRule?.preferredModelId === m.id;
+                  return (
+                    <option key={m.id} value={m.id}>
+                      {`${m.providerKey} · ${m.displayName} [${m.availabilityState}]${isPreferred ? " ★ Preferred" : ""}`}
+                    </option>
+                  );
+                })}
+              </optgroup>
+            ) : null}
+            {platformModels.length > 0 ? (
+              <optgroup label="Platform-Managed Models (D-024 Quota Enforced)">
+                {platformModels.map((pm) => (
+                  <option key={`platform:${pm.id}`} value={`platform:${pm.id}`}>
+                    {`${pm.providerKey} · ${pm.displayName} [Platform]`}
+                  </option>
+                ))}
+              </optgroup>
+            ) : null}
           </select>
         </div>
 
@@ -186,7 +229,7 @@ export function ModelAndRoutingControls({
           type="button"
           variant="secondary"
           size="sm"
-          disabled={disabled || resolvingRoute || models.length === 0}
+          disabled={disabled || resolvingRoute || totalAvailableModels === 0}
           onClick={onPreviewRoute}
           className="h-8 px-2.5 text-xs"
         >
@@ -253,6 +296,18 @@ export function ModelAndRoutingControls({
               <CapabilityPill key={ev.capability} ev={ev} />
             ))}
           </div>
+        </div>
+      ) : selectedPlatformModel ? (
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <Badge tone="intelligence">{selectedPlatformModel.providerKey}</Badge>
+          <Badge tone="development">Platform-Managed (D-024)</Badge>
+          <Badge tone="success">Streaming verified</Badge>
+          <span className="font-[family-name:var(--font-geist-mono)] text-[11px] text-[var(--nexus-muted-text)]">
+            ctx:{" "}
+            {selectedPlatformModel.contextWindow !== null
+              ? `${selectedPlatformModel.contextWindow.toLocaleString()} tok`
+              : "Unverified"}
+          </span>
         </div>
       ) : null}
 

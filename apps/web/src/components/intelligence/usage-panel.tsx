@@ -88,6 +88,7 @@ export function UsagePanel({
                     <tr className="border-b border-[var(--nexus-border)] text-[var(--nexus-muted-text)]">
                       <th className="py-2 pr-3 font-medium">Time</th>
                       <th className="py-2 pr-3 font-medium">Provider / Model</th>
+                      <th className="py-2 pr-3 font-medium">Ownership</th>
                       <th className="py-2 pr-3 font-medium">Status</th>
                       <th className="py-2 pr-3 font-medium">Tokens</th>
                       <th className="py-2 pr-3 font-medium">Latency</th>
@@ -103,6 +104,19 @@ export function UsagePanel({
                         </td>
                         <td className="py-2 pr-3 font-[family-name:var(--font-geist-mono)]">
                           {ev.providerKey}:{ev.externalModelId}
+                        </td>
+                        <td className="py-2 pr-3">
+                          <Badge
+                            tone={
+                              ev.credentialOwnership === "platform"
+                                ? "development"
+                                : ev.credentialOwnership === "personal"
+                                  ? "intelligence"
+                                  : "neutral"
+                            }
+                          >
+                            {ev.credentialOwnership ?? "workspace"}
+                          </Badge>
                         </td>
                         <td className="py-2 pr-3">
                           <Badge

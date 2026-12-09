@@ -118,10 +118,10 @@ export default function DashboardPage() {
         <Card className="p-4">
           <div className="text-xs text-[var(--nexus-muted-text)]">AI Providers</div>
           <div className="mt-2">
-            <Badge tone="intelligence">Phase 2 · Not yet available</Badge>
+            <Badge tone="success">Active · Intelligence Studio</Badge>
           </div>
           <div className="mt-2 text-xs text-[var(--nexus-muted-text)]">
-            Provider gateway & encrypted vault open in Phase 2.
+            Provider gateway, encrypted vault &amp; multi-provider routing active.
           </div>
         </Card>
 
