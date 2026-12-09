@@ -374,6 +374,16 @@ export const attachmentPurgeQueue = pgTable(
     workspaceId: uuid("workspace_id").notNull(),
     attachmentId: uuid("attachment_id").notNull(),
     storageKey: text("storage_key").notNull(),
+    reason: text("reason")
+      .$type<
+        | "conversation_purge"
+        | "orphan_attachment"
+        | "user_deletion"
+        | "workspace_deletion"
+        | "restore_reconcile"
+      >()
+      .notNull()
+      .default("conversation_purge"),
     attempts: integer("attempts").notNull().default(0),
     nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
     lastError: text("last_error"),

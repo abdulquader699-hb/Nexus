@@ -2,6 +2,7 @@ import path from "node:path";
 import type { WorkspaceRole } from "@nexus/shared-types";
 
 export * from "./crypto.js";
+export * from "./deletion-ledger.js";
 export * from "./ssrf.js";
 export * from "./storage.js";
 

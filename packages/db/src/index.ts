@@ -5,5 +5,6 @@ export * from "./tenant.js";
 export * from "./stream-locks.js";
 export * from "./seed-models.js";
 export * from "./rotate-keys.js";
+export * from "./lifecycle.js";
 export * from "./migrate.js";
 export * from "./gc.js";

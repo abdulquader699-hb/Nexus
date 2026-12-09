@@ -14,6 +14,7 @@ const ApiEnvSchema = z.object({
   BETTER_AUTH_URL: z.string().url().default("http://127.0.0.1:4000"),
   WEB_ORIGIN: z.string().url().default("http://localhost:3000"),
   NEXUS_STORAGE_DIR: z.string().default("./data/attachments"),
+  NEXUS_DELETION_LEDGER_PATH: z.string().default("./data/deletion-ledger/tombstones.jsonl"),
   NEXUS_MASTER_KEY: z.string().optional(),
   NEXUS_ACTIVE_KEY_VERSION: z.string().optional(),
   NEXUS_MASTER_KEYS_JSON: z.string().optional(),
@@ -43,10 +44,13 @@ export function parseApiEnv(overrides?: Partial<Record<string, string>>): ApiEnv
   const parsed = ApiEnvSchema.parse(merged);
   return {
     ...parsed,
-    // Anchor relative NEXUS_STORAGE_DIR to repository root so subprocess cwd differences never drift
+    // Anchor relative paths to repository root so subprocess cwd differences never drift
     NEXUS_STORAGE_DIR: isAbsolute(parsed.NEXUS_STORAGE_DIR)
       ? parsed.NEXUS_STORAGE_DIR
       : resolve(REPO_ROOT, parsed.NEXUS_STORAGE_DIR),
+    NEXUS_DELETION_LEDGER_PATH: isAbsolute(parsed.NEXUS_DELETION_LEDGER_PATH)
+      ? parsed.NEXUS_DELETION_LEDGER_PATH
+      : resolve(REPO_ROOT, parsed.NEXUS_DELETION_LEDGER_PATH),
   };
 }
 

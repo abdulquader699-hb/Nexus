@@ -57,6 +57,13 @@
       "when": 1796808000000,
       "tag": "0007_p1_hardening",
       "breakpoints": false
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796811600000,
+      "tag": "0008_p1_workspace_lifecycle",
+      "breakpoints": false
     }
   ]
 }

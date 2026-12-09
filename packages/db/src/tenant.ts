@@ -25,6 +25,7 @@ export interface TenantScopeContext {
   workspaceId: string;
   userId: string;
   role: WorkspaceRole;
+  lifecycleState: "active" | "deletion_requested" | "grace_period" | "purging" | "deleted";
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -39,6 +40,7 @@ export async function withWorkspaceScope<T>(
     workspaceId: string;
     userId: string;
     minimumRole?: WorkspaceRole;
+    requireActiveWorkspace?: boolean;
   },
   fn: (ctx: TenantScopeContext) => Promise<T>
 ): Promise<T> {
@@ -48,8 +50,12 @@ export async function withWorkspaceScope<T>(
 
   return db.transaction(async (tx) => {
     const [membership] = await tx
-      .select({ role: workspaceMembers.role })
+      .select({
+        role: workspaceMembers.role,
+        lifecycleState: workspaces.lifecycleState,
+      })
       .from(workspaceMembers)
+      .innerJoin(workspaces, eq(workspaceMembers.workspaceId, workspaces.id))
       .where(
         and(
           eq(workspaceMembers.workspaceId, params.workspaceId),
@@ -63,6 +69,25 @@ export async function withWorkspaceScope<T>(
         "Workspace not found or access denied.",
         403,
         "WORKSPACE_ACCESS_DENIED"
+      );
+    }
+
+    if (
+      membership.lifecycleState === "purging" ||
+      membership.lifecycleState === "deleted"
+    ) {
+      throw new TenantAuthorizationError(
+        "Workspace has been deleted and is no longer accessible.",
+        404,
+        "WORKSPACE_NOT_FOUND"
+      );
+    }
+
+    if (params.requireActiveWorkspace && membership.lifecycleState !== "active") {
+      throw new TenantAuthorizationError(
+        "Workspace is frozen pending scheduled deletion; cancel deletion before modifying resources.",
+        409,
+        "WORKSPACE_DELETION_FROZEN"
       );
     }
 
@@ -84,6 +109,7 @@ export async function withWorkspaceScope<T>(
       workspaceId: params.workspaceId,
       userId: params.userId,
       role: membership.role,
+      lifecycleState: membership.lifecycleState,
     });
   });
 }

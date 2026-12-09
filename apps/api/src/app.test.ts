@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
+import fs from "node:fs/promises";
 import os from "node:os";
+import path from "node:path";
 import { Writable } from "node:stream";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
@@ -150,9 +152,11 @@ const dbAvailable = await isDatabaseReachable(testDbUrl);
 describe.skipIf(!dbAvailable)("NEXUS API + PostgreSQL + Better Auth + RLS + Tenant Isolation", () => {
   let app: FastifyInstance;
   let pool: Pool;
+  let tmpLedgerDir: string;
 
   beforeAll(async () => {
     await runMigrations(testDbUrl!);
+    tmpLedgerDir = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-api-ledger-"));
     const env = parseApiEnv({
       NODE_ENV: "test",
       DATABASE_URL: testDbUrl!,
@@ -160,6 +164,7 @@ describe.skipIf(!dbAvailable)("NEXUS API + PostgreSQL + Better Auth + RLS + Tena
       BETTER_AUTH_URL: "http://127.0.0.1:4000",
       WEB_ORIGIN: "http://localhost:3000",
       LOG_LEVEL: "silent",
+      NEXUS_DELETION_LEDGER_PATH: path.join(tmpLedgerDir, "tombstones.jsonl"),
     });
     pool = createDbPool(env.DATABASE_URL, { role: "nexus_app" });
     const db = createDbClient(pool);
@@ -169,6 +174,7 @@ describe.skipIf(!dbAvailable)("NEXUS API + PostgreSQL + Better Auth + RLS + Tena
   afterAll(async () => {
     await app.close();
     await pool.end();
+    await fs.rm(tmpLedgerDir, { recursive: true, force: true }).catch(() => undefined);
   });
 
   it("reports healthy database and pgvector extension availability", async () => {
@@ -384,5 +390,133 @@ describe.skipIf(!dbAvailable)("NEXUS API + PostgreSQL + Better Auth + RLS + Tena
     } finally {
       await singlePool.end();
     }
+  });
+
+  it("enforces D-025 workspace deletion freeze/cancel, sole-owner account deletion protection & re-auth", async () => {
+    const suffix = randomBytes(4).toString("hex");
+    const password = "LifecyclePassword!123";
+    const ownerEmail = `life-own-${suffix}@nexus.local`;
+    const memberEmail = `life-mem-${suffix}@nexus.local`;
+
+    const suOwner = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/sign-up/email",
+      payload: { name: "Lifecycle Owner", email: ownerEmail, password },
+    });
+    const cookieOwner = formatCookieHeader(suOwner.headers["set-cookie"]);
+    const meOwner = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { cookie: cookieOwner },
+    });
+    const ownerUserId = meOwner.json().user.id as string;
+    const ownerWsId = meOwner.json().workspaces[0].id as string;
+
+    const suMember = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/sign-up/email",
+      payload: { name: "Lifecycle Member", email: memberEmail, password },
+    });
+    const cookieMember = formatCookieHeader(suMember.headers["set-cookie"]);
+    const meMember = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { cookie: cookieMember },
+    });
+    const memberUserId = meMember.json().user.id as string;
+
+    // Wrong password rejected cleanly before touching data
+    const wrongDel = await app.inject({
+      method: "DELETE",
+      url: "/api/v1/me",
+      headers: { cookie: cookieOwner },
+      payload: { password: "WrongPassword!" },
+    });
+    expect(wrongDel.statusCode).toBe(401);
+    expect(wrongDel.json().error.code).toBe("INVALID_PASSWORD");
+
+    // Sole owner cannot delete account before transferring or deleting workspace
+    const soleOwnerDel = await app.inject({
+      method: "DELETE",
+      url: "/api/v1/me",
+      headers: { cookie: cookieOwner },
+      payload: { password },
+    });
+    expect(soleOwnerDel.statusCode).toBe(409);
+    expect(soleOwnerDel.json().error.code).toBe("SOLE_OWNER_REQUIRES_TRANSFER_OR_DELETION");
+
+    // Request workspace deletion -> write operations frozen (409) -> cancel restores writes (201)
+    const delWsReq = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${ownerWsId}/deletion`,
+      headers: { cookie: cookieOwner },
+    });
+    expect(delWsReq.statusCode).toBe(200);
+    expect(delWsReq.json().lifecycleState).toBe("grace_period");
+
+    const frozenWrite = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${ownerWsId}/projects`,
+      headers: { cookie: cookieOwner },
+      payload: { name: "Blocked During Grace" },
+    });
+    expect(frozenWrite.statusCode).toBe(409);
+    expect(frozenWrite.json().error.code).toBe("WORKSPACE_DELETION_FROZEN");
+
+    const cancelReq = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${ownerWsId}/deletion/cancel`,
+      headers: { cookie: cookieOwner },
+    });
+    expect(cancelReq.statusCode).toBe(200);
+    expect(cancelReq.json().lifecycleState).toBe("active");
+
+    const sharedProjRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${ownerWsId}/projects`,
+      headers: { cookie: cookieOwner },
+      payload: { name: "Shared After Cancel" },
+    });
+    expect(sharedProjRes.statusCode).toBe(201);
+
+    // Add memberUserId to workspace and transfer ownership so owner can safely delete account
+    await pool.query(
+      `INSERT INTO workspace_members (workspace_id, user_id, role) VALUES ($1, $2, 'admin')`,
+      [ownerWsId, memberUserId]
+    );
+    const xferRes = await app.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${ownerWsId}/ownership-transfer`,
+      headers: { cookie: cookieOwner },
+      payload: { targetUserId: memberUserId },
+    });
+    expect(xferRes.statusCode).toBe(200);
+    expect(xferRes.json().newOwnerUserId).toBe(memberUserId);
+    expect(xferRes.json().previousOwnerUserId).toBe(ownerUserId);
+
+    const okDel = await app.inject({
+      method: "DELETE",
+      url: "/api/v1/me",
+      headers: { cookie: cookieOwner },
+      payload: { password },
+    });
+    expect(okDel.statusCode).toBe(200);
+    expect(okDel.json().deleted).toBe(true);
+
+    // Former owner's session is permanently invalidated; co-owner still sees the shared project
+    const deadMe = await app.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { cookie: cookieOwner },
+    });
+    expect(deadMe.statusCode).toBe(401);
+
+    const memberProjs = await app.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${ownerWsId}/projects`,
+      headers: { cookie: cookieMember },
+    });
+    expect(memberProjs.statusCode).toBe(200);
+    expect(memberProjs.json().items[0].createdByUserId).toBeNull();
   });
 });

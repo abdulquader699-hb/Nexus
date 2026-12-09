@@ -5,25 +5,46 @@ import os from "node:os";
 import path, { resolve } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { CredentialCipher, LocalDiskAttachmentStorage } from "@nexus/security";
+import {
+  CredentialCipher,
+  FileDeletionLedger,
+  LocalDiskAttachmentStorage,
+} from "@nexus/security";
 import { createDbClient, createDbPool, type NexusDatabase } from "./client.js";
 import { runIntelligenceGarbageCollection } from "./gc.js";
 import {
   activeStreamSlots,
   attachmentPurgeQueue,
+  chatIdempotencyRecords,
   conversations,
   globalModelCatalog,
   messageAttachments,
   messages,
   modelRoutes,
+  providerCooldowns,
   providerCredentials,
   usageEvents,
   workspaceAiLimits,
   workspaceModels,
 } from "./intelligence-schema.js";
+import {
+  cancelWorkspaceDeletion,
+  deleteUserAccount,
+  requestWorkspaceDeletion,
+  transferWorkspaceOwnership,
+} from "./lifecycle.js";
 import { runMigrations } from "./migrate.js";
 import { rotateCredentialMasterKeys } from "./rotate-keys.js";
-import { projects, user, workspaceMembers } from "./schema.js";
+import {
+  auditEvents,
+  deletionTombstones,
+  projects,
+  securityAuditEvents,
+  user,
+  verification,
+  workspaceMembers,
+  workspaces,
+} from "./schema.js";
 import { seedGlobalModelCatalog } from "./seed-models.js";
 import {
   deriveAdvisoryLockKeys,
@@ -999,4 +1020,331 @@ describe.skipIf(!dbUrl)("Phase 2 Stage 1 PostgreSQL 17 Schema, FKs, RLS, Rotatio
       .where(eq(conversations.workspaceId, ws.id));
     expect(remainingConvs).toHaveLength(0);
   });
+
+  it("P1-0008: enforces 5-stage workspace deletion, 14d grace/freeze, D-025 sole-owner + hybrid user deletion, durable ledger, and retention rules under nexus_app", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-p1-lifecycle-"));
+    const storage = new LocalDiskAttachmentStorage(path.join(tmpDir, "att"));
+    const ledger = new FileDeletionLedger({
+      filePath: path.join(tmpDir, "ledger", "tombstones.jsonl"),
+      hmacSecret: "p1-lifecycle-test-hmac-secret-32b",
+    });
+
+    try {
+      const ownerId = `u-own-${randomUUID().slice(0, 8)}`;
+      const coMemberId = `u-mem-${randomUUID().slice(0, 8)}`;
+      await adminDb.insert(user).values([
+        { id: ownerId, name: "Owner SecretPII", email: `${ownerId}@example.com`, emailVerified: true },
+        { id: coMemberId, name: "Member Two", email: `${coMemberId}@example.com`, emailVerified: true },
+      ]);
+
+      const wsShared = await createWorkspaceWithDefaults(appDb, {
+        name: "Team Survival WS",
+        ownerUserId: ownerId,
+      });
+      await adminDb.insert(workspaceMembers).values({
+        workspaceId: wsShared.id,
+        userId: coMemberId,
+        role: "admin",
+      });
+
+      const wsDisposable = await createWorkspaceWithDefaults(appDb, {
+        name: "Disposable WS",
+        ownerUserId: ownerId,
+      });
+
+      // Seed shared & personal data in wsShared, plus retention fixtures
+      const sharedAttKey = `${wsShared.id}/${randomUUID()}.txt`;
+      const orphanOldKey = `${wsShared.id}/${randomUUID()}.txt`;
+      const personalAttKey = `${wsShared.id}/${randomUUID()}.txt`;
+      const dispAttKey = `${wsDisposable.id}/${randomUUID()}.txt`;
+      await storage.put({ storageKey: sharedAttKey, bytes: Buffer.from("shared"), mimeType: "text/plain" });
+      await storage.put({ storageKey: orphanOldKey, bytes: Buffer.from("orphan"), mimeType: "text/plain" });
+      await storage.put({ storageKey: personalAttKey, bytes: Buffer.from("priv"), mimeType: "text/plain" });
+      await storage.put({ storageKey: dispAttKey, bytes: Buffer.from("disp"), mimeType: "text/plain" });
+
+      const seededShared = await withWorkspaceScope(
+        appDb,
+        { workspaceId: wsShared.id, userId: ownerId, minimumRole: "owner" },
+        async ({ tx }) => {
+          const [proj] = await tx
+            .insert(projects)
+            .values({
+              workspaceId: wsShared.id,
+              name: "Shared Survivor Project",
+              slug: `surv-${randomUUID().slice(0, 6)}`,
+              createdByUserId: ownerId,
+            })
+            .returning();
+          const [wsCred] = await tx
+            .insert(providerCredentials)
+            .values({
+              workspaceId: wsShared.id,
+              createdByUserId: ownerId,
+              providerKey: "test_adapter",
+              nickname: "Team Key",
+              sharingScope: "workspace",
+              encryptedSecret: "enc-team",
+              keyVersion: 1,
+              keyFingerprint: "fp-team",
+            })
+            .returning();
+          const [persCred] = await tx
+            .insert(providerCredentials)
+            .values({
+              workspaceId: wsShared.id,
+              createdByUserId: ownerId,
+              providerKey: "test_adapter",
+              nickname: "Owner Private Key",
+              sharingScope: "personal",
+              encryptedSecret: "enc-priv",
+              keyVersion: 1,
+              keyFingerprint: "fp-priv",
+            })
+            .returning();
+          const [conv] = await tx
+            .insert(conversations)
+            .values({
+              workspaceId: wsShared.id,
+              createdByUserId: ownerId,
+              title: "Owner Private Chat",
+            })
+            .returning();
+          await tx.insert(messageAttachments).values([
+            {
+              workspaceId: wsShared.id,
+              conversationId: conv!.id,
+              uploadedByUserId: ownerId,
+              filename: "priv.txt",
+              mimeType: "text/plain",
+              byteSize: 4,
+              sha256: "a".repeat(64),
+              storageKey: personalAttKey,
+            },
+            {
+              workspaceId: wsShared.id,
+              conversationId: conv!.id,
+              messageId: null,
+              uploadedByUserId: ownerId,
+              filename: "orphan-old.txt",
+              mimeType: "text/plain",
+              byteSize: 6,
+              sha256: "b".repeat(64),
+              storageKey: orphanOldKey,
+              createdAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
+            },
+          ]);
+
+          // Old audit event (> 90d) MUST NOT be discarded by retention sweeps
+          const [oldAudit] = await tx
+            .insert(auditEvents)
+            .values({
+              workspaceId: wsShared.id,
+              userId: ownerId,
+              action: "historical.audit",
+              resourceType: "project",
+              resourceId: proj!.id,
+              createdAt: new Date(Date.now() - 120 * 24 * 60 * 60 * 1000),
+            })
+            .returning();
+
+          // Idempotency records: active in_progress >7d stays, completed >7d is purged
+          const [activeIdemp] = await tx
+            .insert(chatIdempotencyRecords)
+            .values({
+              workspaceId: wsShared.id,
+              conversationId: conv!.id,
+              userId: ownerId,
+              clientRequestId: randomUUID(),
+              payloadHash: "hash-active",
+              status: "in_progress",
+              updatedAt: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000),
+            })
+            .returning();
+          const [oldIdemp] = await tx
+            .insert(chatIdempotencyRecords)
+            .values({
+              workspaceId: wsShared.id,
+              conversationId: conv!.id,
+              userId: ownerId,
+              clientRequestId: randomUUID(),
+              payloadHash: "hash-old",
+              status: "completed",
+              updatedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000),
+            })
+            .returning();
+
+          // Expired cooldown
+          await tx.insert(providerCooldowns).values({
+            workspaceId: wsShared.id,
+            credentialId: wsCred!.id,
+            scopeKey: "expired-scope",
+            reasonCode: "429",
+            cooldownUntil: new Date(Date.now() - 60_000),
+          });
+
+          return {
+            projectId: proj!.id,
+            wsCredId: wsCred!.id,
+            persCredId: persCred!.id,
+            oldAuditId: oldAudit!.id,
+            activeIdempId: activeIdemp!.id,
+            oldIdempId: oldIdemp!.id,
+          };
+        }
+      );
+
+      // Expired verification token (>24h / past expiresAt)
+      const expVerId = `ver-${randomUUID().slice(0, 8)}`;
+      await adminDb.insert(verification).values({
+        id: expVerId,
+        identifier: "ver@example.com",
+        value: "tok",
+        expiresAt: new Date(Date.now() - 60_000),
+      });
+
+      // Seed attachment in wsDisposable before requesting deletion
+      await withWorkspaceScope(
+        appDb,
+        { workspaceId: wsDisposable.id, userId: ownerId, minimumRole: "owner" },
+        async ({ tx }) => {
+          const [c] = await tx
+            .insert(conversations)
+            .values({ workspaceId: wsDisposable.id, createdByUserId: ownerId, title: "Disp" })
+            .returning();
+          await tx.insert(messageAttachments).values({
+            workspaceId: wsDisposable.id,
+            conversationId: c!.id,
+            uploadedByUserId: ownerId,
+            filename: "disp.txt",
+            mimeType: "text/plain",
+            byteSize: 4,
+            sha256: "d".repeat(64),
+            storageKey: dispAttKey,
+          });
+        }
+      );
+
+      // 1. Workspace deletion enters 14d grace_period & freezes writes; cancellation restores active
+      const delStatus = await requestWorkspaceDeletion(appDb, {
+        workspaceId: wsDisposable.id,
+        actorUserId: ownerId,
+      });
+      expect(delStatus.lifecycleState).toBe("grace_period");
+      const diffDays =
+        (delStatus.graceExpiresAt!.getTime() - delStatus.deletionRequestedAt!.getTime()) /
+        (24 * 60 * 60 * 1000);
+      expect(Math.round(diffDays)).toBe(14);
+
+      await expect(
+        withWorkspaceScope(
+          appDb,
+          { workspaceId: wsDisposable.id, userId: ownerId, minimumRole: "member", requireActiveWorkspace: true },
+          async () => "should-not-write"
+        )
+      ).rejects.toMatchObject({ code: "WORKSPACE_DELETION_FROZEN" });
+
+      const cancelled = await cancelWorkspaceDeletion(appDb, {
+        workspaceId: wsDisposable.id,
+        actorUserId: ownerId,
+      });
+      expect(cancelled.lifecycleState).toBe("active");
+
+      // Re-request & simulate expired 14d grace period -> run GC -> workspace & its blob purged cleanly
+      await requestWorkspaceDeletion(appDb, { workspaceId: wsDisposable.id, actorUserId: ownerId });
+      await adminDb
+        .update(workspaces)
+        .set({ graceExpiresAt: new Date(Date.now() - 1000) })
+        .where(eq(workspaces.id, wsDisposable.id));
+
+      const gcRes = await runIntelligenceGarbageCollection(appPool, appDb, storage, {
+        deletionLedger: ledger,
+      });
+      expect(gcRes.workspacesPurged).toBeGreaterThanOrEqual(1);
+      expect(gcRes.orphanAttachmentsPurged).toBeGreaterThanOrEqual(1);
+      expect(gcRes.expiredIdempotencyPurged).toBeGreaterThanOrEqual(1);
+      expect(gcRes.expiredVerificationPurged).toBeGreaterThanOrEqual(1);
+      expect(gcRes.expiredCooldownsPurged).toBeGreaterThanOrEqual(1);
+
+      // Old audit event and active in_progress idempotency MUST survive GC
+      const survivingOldAudit = await adminDb
+        .select()
+        .from(auditEvents)
+        .where(eq(auditEvents.id, seededShared.oldAuditId));
+      expect(survivingOldAudit).toHaveLength(1);
+      const survivingActiveIdemp = await adminDb
+        .select()
+        .from(chatIdempotencyRecords)
+        .where(eq(chatIdempotencyRecords.id, seededShared.activeIdempId));
+      expect(survivingActiveIdemp).toHaveLength(1);
+      const goneOldIdemp = await adminDb
+        .select()
+        .from(chatIdempotencyRecords)
+        .where(eq(chatIdempotencyRecords.id, seededShared.oldIdempId));
+      expect(goneOldIdemp).toHaveLength(0);
+      await expect(fs.stat(path.join(tmpDir, "att", dispAttKey))).rejects.toThrow();
+      await expect(fs.stat(path.join(tmpDir, "att", orphanOldKey))).rejects.toThrow();
+
+      // 2. Sole owner blocked from account deletion until transferring ownership
+      await expect(
+        deleteUserAccount(appDb, { userId: ownerId, deletionLedger: ledger })
+      ).rejects.toMatchObject({ code: "SOLE_OWNER_REQUIRES_TRANSFER_OR_DELETION" });
+
+      await transferWorkspaceOwnership(appDb, {
+        workspaceId: wsShared.id,
+        currentOwnerUserId: ownerId,
+        targetUserId: coMemberId,
+      });
+
+      const delUserRes = await deleteUserAccount(appDb, {
+        userId: ownerId,
+        deletionLedger: ledger,
+      });
+      expect(delUserRes.deleted).toBe(true);
+      expect(delUserRes.personalCredentialsRemoved).toBe(1);
+      expect(delUserRes.blobsEnqueued).toBeGreaterThanOrEqual(1);
+
+      // Drain queued user attachments -> verify zero orphan blob remains for personalAttKey, sharedAttKey untouched
+      await runIntelligenceGarbageCollection(appPool, appDb, storage, {
+        deletionLedger: ledger,
+      });
+      await expect(fs.stat(path.join(tmpDir, "att", personalAttKey))).rejects.toThrow();
+      await expect(fs.stat(path.join(tmpDir, "att", sharedAttKey))).resolves.toBeTruthy();
+
+      // Shared project, workspace-shared credential & redacted audit survive with [Deleted User] / null owner
+      const [survProject] = await adminDb
+        .select()
+        .from(projects)
+        .where(eq(projects.id, seededShared.projectId));
+      expect(survProject?.createdByUserId).toBeNull();
+      const [survWsCred] = await adminDb
+        .select()
+        .from(providerCredentials)
+        .where(eq(providerCredentials.id, seededShared.wsCredId));
+      expect(survWsCred?.createdByUserId).toBeNull();
+      const gonePersCred = await adminDb
+        .select()
+        .from(providerCredentials)
+        .where(eq(providerCredentials.id, seededShared.persCredId));
+      expect(gonePersCred).toHaveLength(0);
+      const [redactedAudit] = await adminDb
+        .select()
+        .from(auditEvents)
+        .where(eq(auditEvents.id, seededShared.oldAuditId));
+      expect(redactedAudit?.userId).toBeNull();
+      expect(redactedAudit?.actorLabel).toBe("[Deleted User]");
+
+      // Verify durable ledger + DB deletion_tombstones contain zero PII & valid integrity chain
+      const ledgerEntries = await ledger.verifyAndReadAll();
+      expect(ledgerEntries.some((e) => e.entityType === "workspace" && e.entityId === wsDisposable.id)).toBe(true);
+      expect(ledgerEntries.some((e) => e.entityType === "user" && e.entityId === ownerId)).toBe(true);
+      expect(JSON.stringify(ledgerEntries)).not.toContain("SecretPII");
+
+      const secEvents = await adminDb.select().from(securityAuditEvents);
+      expect(secEvents.some((e) => e.action === "account.deleted" && e.actorLabel === "[Deleted User]")).toBe(true);
+      const dbTombs = await adminDb.select().from(deletionTombstones);
+      expect(dbTombs.some((t) => t.entityType === "user" && t.entityId === ownerId)).toBe(true);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }, 20_000);
 });

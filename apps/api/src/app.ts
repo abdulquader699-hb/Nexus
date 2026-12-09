@@ -16,6 +16,7 @@ import { z } from "zod";
 import {
   auditEvents,
   createWorkspaceWithDefaults,
+  LifecycleError,
   projects,
   runIntelligenceGarbageCollection,
   StreamConcurrencyLimitError,
@@ -40,6 +41,8 @@ import {
   type AttachmentStorage,
   AttachmentValidationError,
   type CredentialCipher,
+  DeletionLedgerError,
+  FileDeletionLedger,
   LOG_REDACT_PATHS,
   redactSensitiveObject,
   slugifyIdentifier,
@@ -64,6 +67,7 @@ import { createIntelligenceContext, HttpError } from "./intelligence/context.js"
 import { registerConversationAndUsageRoutes } from "./intelligence/conversations-routes.js";
 import { registerCredentialRoutes } from "./intelligence/credentials-routes.js";
 import { registerModelsAndRoutingRoutes } from "./intelligence/models-routes.js";
+import { registerLifecycleRoutes } from "./lifecycle-routes.js";
 
 export interface BuildAppOptions {
   env: ApiEnv;
@@ -71,6 +75,7 @@ export interface BuildAppOptions {
   pool: Pool;
   cipher?: CredentialCipher | null;
   attachmentStorage?: AttachmentStorage;
+  deletionLedger?: FileDeletionLedger;
   adapters?: AdapterRegistry;
   testFixtureResolver?: (candidate: GatewayCandidateModel) => TestAdapterFixture | undefined;
   testConnectionFixtureResolver?: (credentialId: string) => TestAdapterFixture | undefined;
@@ -98,12 +103,19 @@ export async function buildApp({
   pool,
   cipher,
   attachmentStorage,
+  deletionLedger: providedLedger,
   adapters,
   testFixtureResolver,
   testConnectionFixtureResolver,
   enableBackgroundGc = false,
   gcIntervalMs = 5 * 60_000,
 }: BuildAppOptions): Promise<FastifyInstance> {
+  const deletionLedger =
+    providedLedger ??
+    new FileDeletionLedger({
+      filePath: env.NEXUS_DELETION_LEDGER_PATH,
+      hmacSecret: env.NEXUS_MASTER_KEY ?? env.BETTER_AUTH_SECRET,
+    });
   const app = Fastify({
     logger: {
       level: env.LOG_LEVEL,
@@ -364,12 +376,27 @@ export async function buildApp({
     if (
       err instanceof TenantAuthorizationError ||
       err instanceof HttpError ||
-      err instanceof StreamConcurrencyLimitError
+      err instanceof StreamConcurrencyLimitError ||
+      err instanceof LifecycleError
     ) {
       return reply.status(err.statusCode).send({
         error: {
           code: err.code,
           message: err.message,
+          requestId: request.id,
+          ...(err instanceof LifecycleError && err.details !== undefined
+            ? { details: err.details }
+            : {}),
+        },
+      });
+    }
+
+    if (err instanceof DeletionLedgerError) {
+      request.log.error({ code: err.code }, "Deletion ledger error");
+      return reply.status(500).send({
+        error: {
+          code: err.code,
+          message: "Deletion integrity ledger error.",
           requestId: request.id,
         },
       });
@@ -516,6 +543,9 @@ export async function buildApp({
           name: workspaces.name,
           slug: workspaces.slug,
           role: workspaceMembers.role,
+          lifecycleState: workspaces.lifecycleState,
+          deletionRequestedAt: workspaces.deletionRequestedAt,
+          graceExpiresAt: workspaces.graceExpiresAt,
           createdAt: workspaces.createdAt,
           updatedAt: workspaces.updatedAt,
         })
@@ -524,17 +554,26 @@ export async function buildApp({
         .where(eq(workspaceMembers.userId, sess.user.id))
         .orderBy(workspaces.createdAt);
 
+      const visibleWorkspaces = rows.filter(
+        (r) => r.lifecycleState !== "purging" && r.lifecycleState !== "deleted"
+      );
+
       return {
         user: {
           id: sess.user.id,
           name: sess.user.name,
           email: sess.user.email,
         },
-        workspaces: rows.map((r) => ({
+        workspaces: visibleWorkspaces.map((r) => ({
           id: r.id,
           name: r.name,
           slug: r.slug,
           role: r.role,
+          lifecycleState: r.lifecycleState,
+          deletionRequestedAt: r.deletionRequestedAt
+            ? r.deletionRequestedAt.toISOString()
+            : null,
+          graceExpiresAt: r.graceExpiresAt ? r.graceExpiresAt.toISOString() : null,
           createdAt: r.createdAt.toISOString(),
           updatedAt: r.updatedAt.toISOString(),
         })),
@@ -560,6 +599,9 @@ export async function buildApp({
           name: workspaces.name,
           slug: workspaces.slug,
           role: workspaceMembers.role,
+          lifecycleState: workspaces.lifecycleState,
+          deletionRequestedAt: workspaces.deletionRequestedAt,
+          graceExpiresAt: workspaces.graceExpiresAt,
           createdAt: workspaces.createdAt,
           updatedAt: workspaces.updatedAt,
         })
@@ -568,12 +610,21 @@ export async function buildApp({
         .where(eq(workspaceMembers.userId, sess.user.id))
         .orderBy(workspaces.createdAt);
 
+      const visibleWorkspaces = rows.filter(
+        (r) => r.lifecycleState !== "purging" && r.lifecycleState !== "deleted"
+      );
+
       return {
-        items: rows.map((r) => ({
+        items: visibleWorkspaces.map((r) => ({
           id: r.id,
           name: r.name,
           slug: r.slug,
           role: r.role,
+          lifecycleState: r.lifecycleState,
+          deletionRequestedAt: r.deletionRequestedAt
+            ? r.deletionRequestedAt.toISOString()
+            : null,
+          graceExpiresAt: r.graceExpiresAt ? r.graceExpiresAt.toISOString() : null,
           createdAt: r.createdAt.toISOString(),
           updatedAt: r.updatedAt.toISOString(),
         })),
@@ -1090,6 +1141,13 @@ export async function buildApp({
   registerModelsAndRoutingRoutes(app, intelligenceCtx);
   registerAttachmentRoutes(app, intelligenceCtx);
   registerConversationAndUsageRoutes(app, intelligenceCtx);
+  registerLifecycleRoutes(app, {
+    db,
+    pool,
+    requireSession,
+    deletionLedger,
+    attachmentStorage: intelligenceCtx.attachmentStorage,
+  });
 
   // Confirm pgvector availability check helper is reachable at startup in logs
   app.addHook("onReady", async () => {
@@ -1100,7 +1158,7 @@ export async function buildApp({
     }
   });
 
-  // Lightweight periodic GC sweeper for expired temporary chats & retryable blob purges
+  // Lightweight periodic GC sweeper for expired temporary chats, retention windows, grace-period workspaces & retryable blob purges
   if (enableBackgroundGc) {
     const gcAbort = new AbortController();
     let inFlightSweep: Promise<void> | null = null;
@@ -1108,11 +1166,13 @@ export async function buildApp({
     const triggerSweep = () => {
       if (gcAbort.signal.aborted || inFlightSweep) return;
       inFlightSweep = runIntelligenceGarbageCollection(pool, db, intelligenceCtx.attachmentStorage, {
+        deletionLedger,
         signal: gcAbort.signal,
       })
         .then((summary) => {
           if (
             summary.expiredOrTerminatedPurged > 0 ||
+            summary.workspacesPurged > 0 ||
             summary.blobsDeleted > 0 ||
             summary.blobsFailed > 0
           ) {

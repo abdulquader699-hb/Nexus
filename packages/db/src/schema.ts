@@ -87,6 +87,15 @@ export const workspaces = pgTable(
     name: text("name").notNull(),
     slug: text("slug").notNull(),
     createdByUserId: text("created_by_user_id").references(() => user.id, { onDelete: "set null" }),
+    lifecycleState: text("lifecycle_state")
+      .$type<"active" | "deletion_requested" | "grace_period" | "purging" | "deleted">()
+      .notNull()
+      .default("active"),
+    deletionRequestedAt: timestamp("deletion_requested_at", { withTimezone: true }),
+    graceExpiresAt: timestamp("grace_expires_at", { withTimezone: true }),
+    deletionRequestedByUserId: text("deletion_requested_by_user_id").references(() => user.id, {
+      onDelete: "set null",
+    }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -165,4 +174,37 @@ export const auditEvents = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index("audit_events_ws_created_idx").on(table.workspaceId, table.createdAt)]
+);
+
+export const deletionTombstones = pgTable(
+  "deletion_tombstones",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    entityType: text("entity_type").$type<"user" | "workspace">().notNull(),
+    entityId: text("entity_id").notNull(),
+    entityIdHash: text("entity_id_hash").notNull(),
+    state: text("state").$type<"purging" | "purged" | "deleted">().notNull(),
+    requestedAt: timestamp("requested_at", { withTimezone: true }),
+    purgedAt: timestamp("purged_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("deletion_tombstones_type_hash_uq").on(table.entityType, table.entityIdHash),
+  ]
+);
+
+export const securityAuditEvents = pgTable(
+  "security_audit_events",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    workspaceId: uuid("workspace_id").references(() => workspaces.id, { onDelete: "set null" }),
+    actorUserId: text("actor_user_id").references(() => user.id, { onDelete: "set null" }),
+    actorUserIdHash: text("actor_user_id_hash"),
+    actorLabel: text("actor_label"),
+    action: text("action").notNull(),
+    resourceType: text("resource_type").notNull(),
+    resourceId: text("resource_id"),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("security_audit_events_created_idx").on(table.createdAt)]
 );

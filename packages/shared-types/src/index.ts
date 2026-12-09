@@ -24,11 +24,23 @@ export const HealthResponseSchema = z.object({
 export const WorkspaceRoleSchema = z.enum(["owner", "admin", "member", "viewer"]);
 export type WorkspaceRole = z.infer<typeof WorkspaceRoleSchema>;
 
+export const WorkspaceLifecycleStateSchema = z.enum([
+  "active",
+  "deletion_requested",
+  "grace_period",
+  "purging",
+  "deleted",
+]);
+export type WorkspaceLifecycleState = z.infer<typeof WorkspaceLifecycleStateSchema>;
+
 export const WorkspaceSchema = z.object({
   id: z.string().uuid(),
   name: z.string().min(1).max(80),
   slug: z.string().min(1).max(80),
   role: WorkspaceRoleSchema,
+  lifecycleState: WorkspaceLifecycleStateSchema.optional(),
+  deletionRequestedAt: z.string().nullable().optional(),
+  graceExpiresAt: z.string().nullable().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
