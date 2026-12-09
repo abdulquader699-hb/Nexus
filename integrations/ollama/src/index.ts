@@ -1,11 +1,16 @@
 import { z } from "zod";
 import {
   classifyHttpError,
+  DEFAULT_MAX_COMPLETION_JSON_BYTES,
+  DEFAULT_MAX_DISCOVERY_JSON_BYTES,
+  DEFAULT_MAX_ERROR_BODY_BYTES,
   extractRateLimitSnapshot,
   mapMessagesToOpenAi,
   normalizeFetchFailure,
   parseSseDataEvents,
   ProviderAdapterError,
+  readBoundedResponseText,
+  resolveBoundedByteLimit,
   type AdapterAuthContext,
   type AdapterCompletionRequest,
   type AdapterCompletionResponse,
@@ -134,6 +139,7 @@ export class OllamaLocalAdapter implements ProviderAdapter {
         headers: {
           ...(init.body ? { "Content-Type": "application/json" } : {}),
           ...(auth.extraHeaders ?? {}),
+          "Accept-Encoding": "identity",
         },
         body: init.body,
         redirect: "manual",
@@ -149,7 +155,14 @@ export class OllamaLocalAdapter implements ProviderAdapter {
 
   async discoverModels(auth: AdapterAuthContext, signal?: AbortSignal): Promise<DiscoveredModel[]> {
     const res = await this.isolatedFetch(auth, "/api/tags", { method: "GET", signal });
-    const text = await res.text();
+    const cap = res.ok
+      ? resolveBoundedByteLimit(
+          auth.maxResponseBytes,
+          DEFAULT_MAX_DISCOVERY_JSON_BYTES,
+          DEFAULT_MAX_DISCOVERY_JSON_BYTES
+        )
+      : DEFAULT_MAX_ERROR_BODY_BYTES;
+    const text = await readBoundedResponseText("ollama", res, cap, signal);
     if (!res.ok) {
       throw classifyHttpError("ollama", res.status, res.headers, text);
     }
@@ -157,12 +170,14 @@ export class OllamaLocalAdapter implements ProviderAdapter {
     let json: unknown;
     try {
       json = JSON.parse(text);
-    } catch {
+    } catch (parseErr) {
       throw new ProviderAdapterError({
         providerKey: "ollama",
         errorClass: "invalid_response",
+        httpStatus: res.status,
         message: "Ollama /api/tags returned non-JSON response.",
         retryablePreFirstToken: false,
+        cause: parseErr,
       });
     }
 
@@ -192,12 +207,33 @@ export class OllamaLocalAdapter implements ProviderAdapter {
     signal?: AbortSignal
   ): Promise<OllamaLoadedModelStatus[]> {
     const res = await this.isolatedFetch(auth, "/api/ps", { method: "GET", signal });
-    const text = await res.text();
+    const cap = res.ok
+      ? resolveBoundedByteLimit(
+          auth.maxResponseBytes,
+          DEFAULT_MAX_DISCOVERY_JSON_BYTES,
+          DEFAULT_MAX_DISCOVERY_JSON_BYTES
+        )
+      : DEFAULT_MAX_ERROR_BODY_BYTES;
+    const text = await readBoundedResponseText("ollama", res, cap, signal);
     if (!res.ok) {
       throw classifyHttpError("ollama", res.status, res.headers, text);
     }
 
-    const parsed = OllamaPsSchema.safeParse(JSON.parse(text));
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch (parseErr) {
+      throw new ProviderAdapterError({
+        providerKey: "ollama",
+        errorClass: "invalid_response",
+        httpStatus: res.status,
+        message: "Ollama /api/ps returned non-JSON response.",
+        retryablePreFirstToken: false,
+        cause: parseErr,
+      });
+    }
+
+    const parsed = OllamaPsSchema.safeParse(json);
     if (!parsed.success) {
       throw new ProviderAdapterError({
         providerKey: "ollama",
@@ -232,12 +268,33 @@ export class OllamaLocalAdapter implements ProviderAdapter {
       signal: req.abortSignal,
     });
 
-    const text = await res.text();
+    const cap = res.ok
+      ? resolveBoundedByteLimit(
+          auth.maxResponseBytes,
+          DEFAULT_MAX_COMPLETION_JSON_BYTES,
+          DEFAULT_MAX_COMPLETION_JSON_BYTES
+        )
+      : DEFAULT_MAX_ERROR_BODY_BYTES;
+    const text = await readBoundedResponseText("ollama", res, cap, req.abortSignal);
     if (!res.ok) {
       throw classifyHttpError("ollama", res.status, res.headers, text);
     }
 
-    const parsed = OllamaOpenAiChatSchema.safeParse(JSON.parse(text));
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch (parseErr) {
+      throw new ProviderAdapterError({
+        providerKey: "ollama",
+        errorClass: "invalid_response",
+        httpStatus: res.status,
+        message: "Ollama /v1/chat/completions returned non-JSON response.",
+        retryablePreFirstToken: false,
+        cause: parseErr,
+      });
+    }
+
+    const parsed = OllamaOpenAiChatSchema.safeParse(json);
     if (!parsed.success) {
       throw new ProviderAdapterError({
         providerKey: "ollama",
@@ -281,43 +338,54 @@ export class OllamaLocalAdapter implements ProviderAdapter {
     });
 
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
+      const text = await readBoundedResponseText(
+        "ollama",
+        res,
+        DEFAULT_MAX_ERROR_BODY_BYTES,
+        req.abortSignal
+      ).catch(() => "");
       throw classifyHttpError("ollama", res.status, res.headers, text);
     }
 
     let lastFinishReason: string | null = null;
-    for await (const rawData of parseSseDataEvents("ollama", res.body, req.abortSignal)) {
-      let json: unknown;
-      try {
-        json = JSON.parse(rawData);
-      } catch (err) {
-        throw new ProviderAdapterError({
-          providerKey: "ollama",
-          errorClass: "invalid_response",
-          message: "Ollama emitted malformed SSE JSON frame.",
-          retryablePreFirstToken: false,
-          cause: err,
-        });
+    try {
+      for await (const rawData of parseSseDataEvents("ollama", res.body, req.abortSignal, {
+        maxEventBytes: auth.maxSseEventBytes,
+      })) {
+        let json: unknown;
+        try {
+          json = JSON.parse(rawData);
+        } catch (err) {
+          throw new ProviderAdapterError({
+            providerKey: "ollama",
+            errorClass: "invalid_response",
+            message: "Ollama emitted malformed SSE JSON frame.",
+            retryablePreFirstToken: false,
+            cause: err,
+          });
+        }
+        const chunk = OllamaOpenAiStreamChunkSchema.safeParse(json);
+        if (!chunk.success) continue;
+        const choice = chunk.data.choices?.[0];
+        if (choice?.delta?.content) {
+          yield { type: "token", delta: choice.delta.content };
+        }
+        if (choice?.finish_reason) {
+          lastFinishReason = choice.finish_reason;
+        }
+        if (chunk.data.usage) {
+          yield {
+            type: "usage",
+            usage: {
+              promptTokens: chunk.data.usage.prompt_tokens ?? null,
+              completionTokens: chunk.data.usage.completion_tokens ?? null,
+              totalTokens: chunk.data.usage.total_tokens ?? null,
+            },
+          };
+        }
       }
-      const chunk = OllamaOpenAiStreamChunkSchema.safeParse(json);
-      if (!chunk.success) continue;
-      const choice = chunk.data.choices?.[0];
-      if (choice?.delta?.content) {
-        yield { type: "token", delta: choice.delta.content };
-      }
-      if (choice?.finish_reason) {
-        lastFinishReason = choice.finish_reason;
-      }
-      if (chunk.data.usage) {
-        yield {
-          type: "usage",
-          usage: {
-            promptTokens: chunk.data.usage.prompt_tokens ?? null,
-            completionTokens: chunk.data.usage.completion_tokens ?? null,
-            totalTokens: chunk.data.usage.total_tokens ?? null,
-          },
-        };
-      }
+    } finally {
+      await res.body?.cancel().catch(() => undefined);
     }
 
     yield {

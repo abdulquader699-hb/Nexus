@@ -9,6 +9,7 @@ describe("OllamaLocalAdapter contract & isolation boundary", () => {
   beforeAll(async () => {
     server = http.createServer((req, res) => {
       if (req.url === "/api/tags" && req.method === "GET") {
+        expect(req.headers["accept-encoding"]).toBe("identity");
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -22,6 +23,31 @@ describe("OllamaLocalAdapter contract & isolation boundary", () => {
             ],
           })
         );
+        return;
+      }
+      if (req.url === "/oversized/api/tags") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ models: [], pad: "A".repeat(4096) }));
+        return;
+      }
+      if (req.url === "/malformed/api/ps") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{broken-json");
+        return;
+      }
+      if (req.url === "/malformed/v1/chat/completions") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("not-json-at-all");
+        return;
+      }
+      if (req.url === "/errbody/v1/chat/completions") {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("E".repeat(80 * 1024));
+        return;
+      }
+      if (req.url === "/hugesse/v1/chat/completions") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`data: {"choices":[{"delta":{"content":"${"Z".repeat(2048)}"}}]}\n\n`);
         return;
       }
       if (req.url === "/api/ps" && req.method === "GET") {
@@ -91,5 +117,59 @@ describe("OllamaLocalAdapter contract & isolation boundary", () => {
       if (ev.type === "token") tokens.push(ev.delta);
     }
     expect(tokens.join("")).toBe("Local OK");
+  });
+
+  it("P0-05 P1: rejects oversized Ollama bodies, normalizes malformed JSON as invalid_response, and aborts oversized SSE frames", async () => {
+    const adapter = new OllamaLocalAdapter(() => ({
+      enabled: true,
+      configuredBaseUrl: baseUrl,
+      allowDockerHost: false,
+    }));
+
+    await expect(
+      adapter.discoverModels({ baseUrl: `${baseUrl}/oversized`, maxResponseBytes: 1024 })
+    ).rejects.toMatchObject({ errorClass: "invalid_response" });
+
+    await expect(
+      adapter.listLoadedModels({ baseUrl: `${baseUrl}/malformed` })
+    ).rejects.toMatchObject({ errorClass: "invalid_response" });
+
+    await expect(
+      adapter.complete(
+        {
+          externalModelId: "qwen2.5-coder:7b",
+          messages: [{ role: "user", parts: [{ type: "text", text: "ping" }] }],
+        },
+        { baseUrl: `${baseUrl}/malformed` }
+      )
+    ).rejects.toMatchObject({ errorClass: "invalid_response" });
+
+    await expect(
+      (async () => {
+        for await (const _ev of adapter.streamComplete(
+          {
+            externalModelId: "qwen2.5-coder:7b",
+            messages: [{ role: "user", parts: [{ type: "text", text: "ping" }] }],
+          },
+          { baseUrl: `${baseUrl}/errbody` }
+        )) {
+          // noop
+        }
+      })()
+    ).rejects.toMatchObject({ errorClass: "provider_outage", httpStatus: 500 });
+
+    await expect(
+      (async () => {
+        for await (const _ev of adapter.streamComplete(
+          {
+            externalModelId: "qwen2.5-coder:7b",
+            messages: [{ role: "user", parts: [{ type: "text", text: "ping" }] }],
+          },
+          { baseUrl: `${baseUrl}/hugesse`, maxSseEventBytes: 512 }
+        )) {
+          // noop
+        }
+      })()
+    ).rejects.toMatchObject({ errorClass: "invalid_response" });
   });
 });

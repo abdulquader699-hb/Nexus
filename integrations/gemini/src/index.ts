@@ -1,6 +1,8 @@
 import { z } from "zod";
 import {
   classifyHttpError,
+  DEFAULT_MAX_COMPLETION_JSON_BYTES,
+  DEFAULT_MAX_DISCOVERY_JSON_BYTES,
   DEFAULT_MAX_ERROR_BODY_BYTES,
   extractRateLimitSnapshot,
   normalizeFetchFailure,
@@ -148,19 +150,28 @@ export class GeminiNativeAdapter implements ProviderAdapter {
         retryablePreFirstToken: false,
       });
     }
-    return {
+    const customBase =
+      typeof auth.baseUrl === "string" &&
+      auth.baseUrl.trim().length > 0 &&
+      auth.baseUrl.trim().replace(/\/+$/, "") !== GEMINI_DEFAULT_BASE_URL;
+    const headers: Record<string, string> = {
       "x-goog-api-key": auth.apiKey,
       ...(jsonBody ? { "Content-Type": "application/json" } : {}),
       ...(auth.extraHeaders ?? {}),
     };
+    if (customBase) {
+      headers["Accept-Encoding"] = "identity";
+    }
+    return headers;
   }
 
   protected async fetchJson<T>(
     url: string,
     init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string; signal?: AbortSignal },
-    auth: AdapterAuthContext
+    auth: AdapterAuthContext,
+    limits?: { defaultMaxBytes?: number; hardCeilingBytes?: number }
   ): Promise<{ data: T; headers: Headers }> {
-    return performSafeExternalJson<T>("gemini", url, init, auth);
+    return performSafeExternalJson<T>("gemini", url, init, auth, limits);
   }
 
   protected async openStreamResponse(
@@ -191,7 +202,11 @@ export class GeminiNativeAdapter implements ProviderAdapter {
     const { data } = await this.fetchJson<unknown>(
       `${baseUrl}/models?pageSize=100`,
       { method: "GET", headers: this.buildHeaders(auth, false), signal },
-      auth
+      auth,
+      {
+        defaultMaxBytes: DEFAULT_MAX_DISCOVERY_JSON_BYTES,
+        hardCeilingBytes: DEFAULT_MAX_DISCOVERY_JSON_BYTES,
+      }
     );
 
     const parsed = GeminiModelListSchema.safeParse(data);
@@ -253,7 +268,11 @@ export class GeminiNativeAdapter implements ProviderAdapter {
         body: JSON.stringify(buildGeminiRequestBody(req)),
         signal: req.abortSignal,
       },
-      auth
+      auth,
+      {
+        defaultMaxBytes: DEFAULT_MAX_COMPLETION_JSON_BYTES,
+        hardCeilingBytes: DEFAULT_MAX_COMPLETION_JSON_BYTES,
+      }
     );
 
     const parsed = GeminiGenerateResponseSchema.safeParse(data);
@@ -336,7 +355,8 @@ export class GeminiNativeAdapter implements ProviderAdapter {
       for await (const rawData of parseSseDataEvents(
         "gemini",
         response.body as unknown as ReadableStream<Uint8Array> | null,
-        req.abortSignal
+        req.abortSignal,
+        { maxEventBytes: auth.maxSseEventBytes }
       )) {
         let json: unknown;
         try {

@@ -3,8 +3,27 @@ import { SsrfValidationError, withSafeExternalFetch } from "@nexus/security";
 import type { ProviderKey } from "@nexus/shared-types";
 import { ProviderAdapterError, type AdapterAuthContext } from "./types.js";
 
-export const DEFAULT_MAX_PROVIDER_JSON_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_MAX_COMPLETION_JSON_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_DISCOVERY_JSON_BYTES = 4 * 1024 * 1024;
+export const OPENROUTER_MAX_DISCOVERY_JSON_BYTES = 10 * 1024 * 1024;
+export const ABSOLUTE_MAX_PROVIDER_JSON_BYTES = 10 * 1024 * 1024;
+/** @deprecated Use DEFAULT_MAX_COMPLETION_JSON_BYTES or DEFAULT_MAX_DISCOVERY_JSON_BYTES. */
+export const DEFAULT_MAX_PROVIDER_JSON_BYTES = DEFAULT_MAX_COMPLETION_JSON_BYTES;
 export const DEFAULT_MAX_ERROR_BODY_BYTES = 64 * 1024;
+export const DEFAULT_MAX_SSE_EVENT_BYTES = 512 * 1024;
+export const ABSOLUTE_MAX_SSE_EVENT_BYTES = 1 * 1024 * 1024;
+
+export function resolveBoundedByteLimit(
+  requested: number | undefined,
+  defaultLimit: number,
+  hardCeiling = defaultLimit
+): number {
+  const effectiveCeiling = Math.max(1, hardCeiling);
+  if (typeof requested !== "number" || !Number.isFinite(requested) || requested <= 0) {
+    return Math.min(defaultLimit, effectiveCeiling);
+  }
+  return Math.min(Math.floor(requested), effectiveCeiling);
+}
 
 function parseDurationToken(raw: string): number | null {
   const trimmed = raw.trim();
@@ -291,9 +310,15 @@ export async function performSafeExternalJson<T>(
     body?: string;
     signal?: AbortSignal;
   },
-  auth: AdapterAuthContext
+  auth: AdapterAuthContext,
+  limits?: {
+    defaultMaxBytes?: number;
+    hardCeilingBytes?: number;
+  }
 ): Promise<{ data: T; headers: Headers }> {
-  const maxBytes = auth.maxResponseBytes ?? DEFAULT_MAX_PROVIDER_JSON_BYTES;
+  const defaultLimit = limits?.defaultMaxBytes ?? DEFAULT_MAX_COMPLETION_JSON_BYTES;
+  const hardCeiling = limits?.hardCeilingBytes ?? Math.min(defaultLimit, ABSOLUTE_MAX_PROVIDER_JSON_BYTES);
+  const maxBytes = resolveBoundedByteLimit(auth.maxResponseBytes, defaultLimit, hardCeiling);
   try {
     return await withSafeExternalFetch(
       url,
@@ -339,10 +364,53 @@ export async function performSafeExternalJson<T>(
   }
 }
 
+function createBoundedSseByteGuardStream(
+  providerKey: ProviderKey,
+  maxEventBytes: number
+): TransformStream<Uint8Array, Uint8Array> {
+  let currentLineBytes = 0;
+  let currentEventBytes = 0;
+  let lineHasContent = false;
+
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      for (let i = 0; i < chunk.byteLength; i++) {
+        const b = chunk[i]!;
+        currentLineBytes += 1;
+        currentEventBytes += 1;
+
+        if (currentLineBytes > maxEventBytes || currentEventBytes > maxEventBytes) {
+          controller.error(
+            new ProviderAdapterError({
+              providerKey,
+              errorClass: "invalid_response",
+              message: `${providerKey} SSE frame exceeded maximum ${maxEventBytes} bytes.`,
+              retryablePreFirstToken: false,
+            })
+          );
+          return;
+        }
+
+        if (b === 0x0a) {
+          if (!lineHasContent) {
+            currentEventBytes = 0;
+          }
+          currentLineBytes = 0;
+          lineHasContent = false;
+        } else if (b !== 0x0d) {
+          lineHasContent = true;
+        }
+      }
+      controller.enqueue(chunk);
+    },
+  });
+}
+
 export async function* parseSseDataEvents(
   providerKey: ProviderKey,
   body: ReadableStream<Uint8Array> | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { maxEventBytes?: number }
 ): AsyncIterable<string> {
   if (!body) {
     throw new ProviderAdapterError({
@@ -353,7 +421,14 @@ export async function* parseSseDataEvents(
     });
   }
 
-  const textStream = body.pipeThrough(new TextDecoderStream());
+  const maxEventBytes = resolveBoundedByteLimit(
+    options?.maxEventBytes,
+    DEFAULT_MAX_SSE_EVENT_BYTES,
+    ABSOLUTE_MAX_SSE_EVENT_BYTES
+  );
+
+  const boundedBytes = body.pipeThrough(createBoundedSseByteGuardStream(providerKey, maxEventBytes));
+  const textStream = boundedBytes.pipeThrough(new TextDecoderStream());
   const eventStream = textStream.pipeThrough(new EventSourceParserStream());
   const reader = eventStream.getReader();
 
@@ -372,9 +447,19 @@ export async function* parseSseDataEvents(
       if (done) break;
       if (!value) continue;
       if (value.data === "[DONE]") break;
+      if (Buffer.byteLength(value.data, "utf8") > maxEventBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ProviderAdapterError({
+          providerKey,
+          errorClass: "invalid_response",
+          message: `${providerKey} SSE event payload exceeded maximum ${maxEventBytes} bytes.`,
+          retryablePreFirstToken: false,
+        });
+      }
       yield value.data;
     }
   } catch (err) {
+    await reader.cancel().catch(() => undefined);
     throw normalizeFetchFailure(providerKey, err, signal);
   } finally {
     reader.releaseLock();

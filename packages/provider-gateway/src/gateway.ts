@@ -33,7 +33,11 @@ import {
 import { resolveDecryptedCredentialForCall, sanitizeGatewayErrorMessage } from "./secrets.js";
 import {
   DEFAULT_GATEWAY_RETRY_POLICY,
+  DEFAULT_MAX_STREAM_TEXT_BYTES,
+  DEFAULT_MAX_STREAM_TOOL_ARGS_BYTES,
   GatewayError,
+  HARD_MAX_STREAM_TEXT_BYTES,
+  HARD_MAX_STREAM_TOOL_ARGS_BYTES,
   type GatewayAttemptSummary,
   type GatewayCandidateModel,
   type GatewayCompletionResult,
@@ -1098,11 +1102,28 @@ export class ProviderGateway {
             decryptedSecret = cred.apiKey;
 
             timeoutSignal = AbortSignal.timeout(remainingMs);
+            const streamLimitController = new AbortController();
             const combinedSignal = this.buildCombinedAbortSignal([
               req.abortSignal,
               timeoutSignal,
               leaseManager?.signal,
+              streamLimitController.signal,
             ]);
+
+            const maxStreamTextBytes =
+              typeof req.maxStreamTextBytes === "number" &&
+              Number.isFinite(req.maxStreamTextBytes) &&
+              req.maxStreamTextBytes > 0
+                ? Math.min(Math.floor(req.maxStreamTextBytes), HARD_MAX_STREAM_TEXT_BYTES)
+                : DEFAULT_MAX_STREAM_TEXT_BYTES;
+            const maxStreamToolArgsBytes =
+              typeof req.maxStreamToolArgsBytes === "number" &&
+              Number.isFinite(req.maxStreamToolArgsBytes) &&
+              req.maxStreamToolArgsBytes > 0
+                ? Math.min(Math.floor(req.maxStreamToolArgsBytes), HARD_MAX_STREAM_TOOL_ARGS_BYTES)
+                : DEFAULT_MAX_STREAM_TOOL_ARGS_BYTES;
+            let accumulatedTextBytes = 0;
+            let accumulatedToolArgsBytes = 0;
 
             const stream = adapter.streamComplete(
               {
@@ -1147,15 +1168,40 @@ export class ProviderGateway {
               }
               if (ev.type === "token") {
                 if (ev.delta.length === 0) continue;
+                const deltaBytes = Buffer.byteLength(ev.delta, "utf8");
+                if (accumulatedTextBytes + deltaBytes > maxStreamTextBytes) {
+                  streamLimitController.abort(new Error("Streamed text output exceeded ceiling."));
+                  throw new ProviderAdapterError({
+                    providerKey: candidate.providerKey,
+                    errorClass: "invalid_response",
+                    retryablePreFirstToken: false,
+                    message: `${candidate.providerKey} streamed text exceeded maximum ${maxStreamTextBytes} bytes.`,
+                  });
+                }
                 const startEv = ensureStreamStart();
                 if (startEv) yield startEv;
                 firstTokenEmitted = true;
+                accumulatedTextBytes += deltaBytes;
                 accumulatedText += ev.delta;
                 yield { type: "text_delta", requestId, delta: ev.delta };
               } else if (ev.type === "tool_call_delta") {
+                const argDelta = ev.argumentsDelta ?? "";
+                const argBytes = Buffer.byteLength(argDelta, "utf8");
+                if (accumulatedToolArgsBytes + argBytes > maxStreamToolArgsBytes) {
+                  streamLimitController.abort(
+                    new Error("Streamed tool-call arguments exceeded ceiling.")
+                  );
+                  throw new ProviderAdapterError({
+                    providerKey: candidate.providerKey,
+                    errorClass: "invalid_response",
+                    retryablePreFirstToken: false,
+                    message: `${candidate.providerKey} streamed tool-call arguments exceeded maximum ${maxStreamToolArgsBytes} bytes.`,
+                  });
+                }
                 const startEv = ensureStreamStart();
                 if (startEv) yield startEv;
                 firstTokenEmitted = true;
+                accumulatedToolArgsBytes += argBytes;
                 const prevTool = toolCallsByIndex.get(ev.index) ?? {
                   index: ev.index,
                   argumentsText: "",

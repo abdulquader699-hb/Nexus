@@ -1187,5 +1187,98 @@ describe("ProviderGateway PG 17 integration, failover, cooldowns, streaming, slo
     expect(slowLeaseEvents.some((e) => e.type === "error" && e.error.code === "STREAM_LEASE_LOST")).toBe(
       true
     );
+
+    // P0-05 P1: Excessive streamed assistant output & inert tool-call arguments abort upstream and release slots
+    let abortObservedText = false;
+    let abortObservedTool = false;
+    class FloodingStreamAdapter extends DeterministicTestAdapter {
+      constructor(private readonly mode: "text" | "tools") {
+        super();
+      }
+      override async *streamComplete(req: Parameters<DeterministicTestAdapter["streamComplete"]>[0]) {
+        const markAbort = () => {
+          if (this.mode === "text") abortObservedText = true;
+          else abortObservedTool = true;
+        };
+        req.abortSignal?.addEventListener("abort", markAbort, { once: true });
+        if (this.mode === "text") {
+          yield { type: "token" as const, delta: "first-" };
+          yield { type: "token" as const, delta: "X".repeat(2048) };
+        } else {
+          yield {
+            type: "tool_call_delta" as const,
+            index: 0,
+            id: "call_1",
+            name: "read_file",
+            argumentsDelta: '{"a":"',
+          };
+          yield {
+            type: "tool_call_delta" as const,
+            index: 0,
+            argumentsDelta: "Y".repeat(2048),
+          };
+        }
+        yield {
+          type: "done" as const,
+          finishReason: "stop",
+          latencyMs: 5,
+          rateLimitSnapshot: {},
+        };
+      }
+    }
+
+    const gwTextCap = new ProviderGateway({
+      db,
+      cipher,
+      adapters: new AdapterRegistry([new FloodingStreamAdapter("text")]),
+    });
+    const textEvents: GatewayStreamEvent[] = [];
+    for await (const ev of gwTextCap.stream({
+      workspaceId: wsP08.id,
+      userId: ownerAId,
+      conversationId: convP08Id,
+      selectedModelId: p08Primary.workspaceModelId,
+      routerMode: "manual",
+      maxStreamTextBytes: 512,
+      messages: [{ role: "user", parts: [{ type: "text", text: "Flood text" }] }],
+    })) {
+      textEvents.push(ev);
+    }
+    expect(abortObservedText).toBe(true);
+    expect(textEvents.some((e) => e.type === "error" && e.error.errorClass === "invalid_response")).toBe(true);
+    expect(textEvents.some((e) => e.type === "stream_end" && e.terminalStatus === "interrupted")).toBe(true);
+
+    const gwToolCap = new ProviderGateway({
+      db,
+      cipher,
+      adapters: new AdapterRegistry([new FloodingStreamAdapter("tools")]),
+    });
+    const toolCapEvents: GatewayStreamEvent[] = [];
+    for await (const ev of gwToolCap.stream({
+      workspaceId: wsP08.id,
+      userId: ownerAId,
+      conversationId: convP08Id,
+      selectedModelId: p08Primary.workspaceModelId,
+      routerMode: "manual",
+      maxStreamToolArgsBytes: 512,
+      messages: [{ role: "user", parts: [{ type: "text", text: "Flood tools" }] }],
+    })) {
+      toolCapEvents.push(ev);
+    }
+    expect(abortObservedTool).toBe(true);
+    expect(toolCapEvents.some((e) => e.type === "error" && e.error.errorClass === "invalid_response")).toBe(
+      true
+    );
+    expect(toolCapEvents.some((e) => e.type === "stream_end" && e.terminalStatus === "interrupted")).toBe(
+      true
+    );
+
+    const remainingSlotsAfterFlood = await withWorkspaceScope(
+      db,
+      { workspaceId: wsP08.id, userId: ownerAId, minimumRole: "member" },
+      ({ tx }) =>
+        tx.select().from(activeStreamSlots).where(eq(activeStreamSlots.workspaceId, wsP08.id))
+    );
+    expect(remainingSlotsAfterFlood).toHaveLength(0);
   });
 });

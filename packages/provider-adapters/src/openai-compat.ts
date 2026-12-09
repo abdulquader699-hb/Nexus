@@ -3,6 +3,8 @@ import { safeExternalFetch } from "@nexus/security";
 import type { CapabilityEvidenceDto, CapabilityName, ProviderKey } from "@nexus/shared-types";
 import {
   classifyHttpError,
+  DEFAULT_MAX_COMPLETION_JSON_BYTES,
+  DEFAULT_MAX_DISCOVERY_JSON_BYTES,
   DEFAULT_MAX_ERROR_BODY_BYTES,
   extractRateLimitSnapshot,
   normalizeFetchFailure,
@@ -123,6 +125,7 @@ export interface OpenAiCompatConfig {
   defaultBaseUrl?: string;
   requireApiKey?: boolean;
   includeStreamUsage?: boolean;
+  discoveryMaxBytes?: number;
   parseModelExtras?: (
     raw: Record<string, unknown>
   ) => Partial<Pick<DiscoveredModel, "displayName" | "contextWindow" | "pricingMetadata" | "metadataCapabilities">>;
@@ -133,6 +136,7 @@ export class OpenAiCompatibleAdapter implements ProviderAdapter {
   private readonly defaultBaseUrl?: string;
   private readonly requireApiKey: boolean;
   private readonly includeStreamUsage: boolean;
+  private readonly discoveryMaxBytes: number;
   private readonly parseModelExtras?: OpenAiCompatConfig["parseModelExtras"];
 
   constructor(config: OpenAiCompatConfig) {
@@ -140,6 +144,7 @@ export class OpenAiCompatibleAdapter implements ProviderAdapter {
     this.defaultBaseUrl = config.defaultBaseUrl;
     this.requireApiKey = config.requireApiKey ?? true;
     this.includeStreamUsage = config.includeStreamUsage ?? true;
+    this.discoveryMaxBytes = config.discoveryMaxBytes ?? DEFAULT_MAX_DISCOVERY_JSON_BYTES;
     this.parseModelExtras = config.parseModelExtras;
   }
 
@@ -167,19 +172,30 @@ export class OpenAiCompatibleAdapter implements ProviderAdapter {
       });
     }
 
-    return {
+    const useIdentityEncoding =
+      this.providerKey === "openai_compat" ||
+      (typeof auth.baseUrl === "string" &&
+        auth.baseUrl.trim().length > 0 &&
+        auth.baseUrl.trim().replace(/\/+$/, "") !== this.defaultBaseUrl);
+
+    const headers: Record<string, string> = {
       ...(auth.apiKey ? { Authorization: `Bearer ${auth.apiKey}` } : {}),
       ...(jsonBody ? { "Content-Type": "application/json" } : {}),
       ...(auth.extraHeaders ?? {}),
     };
+    if (useIdentityEncoding) {
+      headers["Accept-Encoding"] = "identity";
+    }
+    return headers;
   }
 
   protected async fetchJson<T>(
     url: string,
     init: { method: "GET" | "POST"; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
-    auth: AdapterAuthContext
+    auth: AdapterAuthContext,
+    limits?: { defaultMaxBytes?: number; hardCeilingBytes?: number }
   ): Promise<{ data: T; headers: Headers }> {
-    return performSafeExternalJson<T>(this.providerKey, url, init, auth);
+    return performSafeExternalJson<T>(this.providerKey, url, init, auth, limits);
   }
 
   protected async openStreamResponse(
@@ -209,7 +225,11 @@ export class OpenAiCompatibleAdapter implements ProviderAdapter {
     const { data } = await this.fetchJson<unknown>(
       `${baseUrl}/models`,
       { method: "GET", headers: this.buildHeaders(auth, false), signal },
-      auth
+      auth,
+      {
+        defaultMaxBytes: this.discoveryMaxBytes,
+        hardCeilingBytes: this.discoveryMaxBytes,
+      }
     );
 
     const parsed = OpenAiModelsResponseSchema.safeParse(data);
@@ -275,7 +295,11 @@ export class OpenAiCompatibleAdapter implements ProviderAdapter {
         body: JSON.stringify(this.buildCompletionPayload(req, false)),
         signal: req.abortSignal,
       },
-      auth
+      auth,
+      {
+        defaultMaxBytes: DEFAULT_MAX_COMPLETION_JSON_BYTES,
+        hardCeilingBytes: DEFAULT_MAX_COMPLETION_JSON_BYTES,
+      }
     );
 
     const parsed = OpenAiChatResponseSchema.safeParse(data);
@@ -342,7 +366,8 @@ export class OpenAiCompatibleAdapter implements ProviderAdapter {
       for await (const rawData of parseSseDataEvents(
         this.providerKey,
         response.body as unknown as ReadableStream<Uint8Array> | null,
-        req.abortSignal
+        req.abortSignal,
+        { maxEventBytes: auth.maxSseEventBytes }
       )) {
         let json: unknown;
         try {

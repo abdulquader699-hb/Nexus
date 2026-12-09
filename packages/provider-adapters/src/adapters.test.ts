@@ -1,13 +1,22 @@
+import http from "node:http";
+import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
   classifyHttpError,
+  DEFAULT_MAX_COMPLETION_JSON_BYTES,
+  DEFAULT_MAX_DISCOVERY_JSON_BYTES,
+  DEFAULT_MAX_ERROR_BODY_BYTES,
+  DEFAULT_MAX_SSE_EVENT_BYTES,
   DeterministicTestAdapter,
   GenericOpenAiCompatAdapter,
   GroqAdapter,
+  OPENROUTER_MAX_DISCOVERY_JSON_BYTES,
   OpenRouterAdapter,
   parseRetryAfterSeconds,
+  parseSseDataEvents,
   ProviderAdapterError,
   readBoundedResponseText,
+  resolveBoundedByteLimit,
 } from "./index.js";
 
 describe("DeterministicTestAdapter & error normalization", () => {
@@ -170,5 +179,113 @@ describe("DeterministicTestAdapter & error normalization", () => {
     ).rejects.toMatchObject({ errorClass: "invalid_response" });
     expect(cancelledStream).toBe(true);
     expect(pullCount).toBeLessThan(4);
+  });
+
+  it("P0-05 P1: enforces split default ceilings (2 MiB completion / 4 MiB discovery / 10 MiB OpenRouter / 64 KiB error), gzip decompressed size, identity encoding on custom URLs, and bounded SSE frames", async () => {
+    expect(DEFAULT_MAX_COMPLETION_JSON_BYTES).toBe(2 * 1024 * 1024);
+    expect(DEFAULT_MAX_DISCOVERY_JSON_BYTES).toBe(4 * 1024 * 1024);
+    expect(OPENROUTER_MAX_DISCOVERY_JSON_BYTES).toBe(10 * 1024 * 1024);
+    expect(DEFAULT_MAX_ERROR_BODY_BYTES).toBe(64 * 1024);
+    expect(DEFAULT_MAX_SSE_EVENT_BYTES).toBe(512 * 1024);
+
+    // Arbitrary workspace/auth overrides cannot exceed hard security ceilings
+    expect(resolveBoundedByteLimit(500 * 1024 * 1024, DEFAULT_MAX_COMPLETION_JSON_BYTES)).toBe(
+      DEFAULT_MAX_COMPLETION_JSON_BYTES
+    );
+    expect(resolveBoundedByteLimit(1024, DEFAULT_MAX_COMPLETION_JSON_BYTES)).toBe(1024);
+
+    // Custom OpenAI-compatible & overridden endpoints force Accept-Encoding: identity even if extraHeaders tries gzip
+    const generic = new GenericOpenAiCompatAdapter() as unknown as {
+      buildHeaders: (
+        auth: { apiKey?: string; baseUrl?: string; extraHeaders?: Record<string, string> },
+        jsonBody?: boolean
+      ) => Record<string, string>;
+    };
+    const customHeaders = generic.buildHeaders(
+      {
+        apiKey: "k_test",
+        baseUrl: "https://custom.example.com/v1",
+        extraHeaders: { "Accept-Encoding": "gzip, br" },
+      },
+      true
+    );
+    expect(customHeaders["Accept-Encoding"]).toBe("identity");
+
+    // Verify OpenRouter retains 10 MiB discovery cap while Groq stays at 4 MiB
+    const capturedCaps: Array<{ url: string; ceiling?: number }> = [];
+    class SpyOpenRouter extends OpenRouterAdapter {
+      protected override async fetchJson<T>(
+        url: string,
+        _init: { method: "GET" | "POST"; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
+        _auth: Record<string, unknown>,
+        limits?: { defaultMaxBytes?: number; hardCeilingBytes?: number }
+      ): Promise<{ data: T; headers: Headers }> {
+        capturedCaps.push({ url, ceiling: limits?.hardCeilingBytes });
+        return { data: { data: [] } as T, headers: new Headers() };
+      }
+    }
+    class SpyGroq extends GroqAdapter {
+      protected override async fetchJson<T>(
+        url: string,
+        _init: { method: "GET" | "POST"; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
+        _auth: Record<string, unknown>,
+        limits?: { defaultMaxBytes?: number; hardCeilingBytes?: number }
+      ): Promise<{ data: T; headers: Headers }> {
+        capturedCaps.push({ url, ceiling: limits?.hardCeilingBytes });
+        return {
+          data: { choices: [{ message: { content: "ok" }, finish_reason: "stop" }] } as T,
+          headers: new Headers(),
+        };
+      }
+    }
+    await new SpyOpenRouter().discoverModels({ apiKey: "or_key" });
+    await new SpyGroq().complete(
+      { externalModelId: "llama", messages: [{ role: "user", parts: [{ type: "text", text: "hi" }] }] },
+      { apiKey: "gq_key" }
+    );
+    expect(capturedCaps).toEqual([
+      { url: "https://openrouter.ai/api/v1/models", ceiling: OPENROUTER_MAX_DISCOVERY_JSON_BYTES },
+      { url: "https://api.groq.com/openai/v1/chat/completions", ceiling: DEFAULT_MAX_COMPLETION_JSON_BYTES },
+    ]);
+
+    // Real gzip HTTP server: small compressed wire bytes (< 200B), huge decompressed payload (> 2 KiB cap)
+    const repeated = JSON.stringify({ payload: "A".repeat(8192) });
+    const gz = gzipSync(Buffer.from(repeated, "utf8"));
+    expect(gz.byteLength).toBeLessThan(300);
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "content-length": String(gz.byteLength),
+      });
+      res.end(gz);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = server.address() as { port: number };
+      const gzRes = await fetch(`http://127.0.0.1:${addr.port}/`);
+      await expect(
+        readBoundedResponseText("groq", gzRes, 2048)
+      ).rejects.toMatchObject({ errorClass: "invalid_response" });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // Oversized SSE frame aborts cleanly BEFORE EventSourceParserStream buffers entire frame
+    let cancelledSse = false;
+    const hugeLine = `data: {"delta":"${"X".repeat(2048)}"}\n\n`;
+    const enc = new TextEncoder();
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(enc.encode(hugeLine));
+      },
+      cancel() {
+        cancelledSse = true;
+      },
+    });
+    const iter = parseSseDataEvents("openai_compat", sseBody, undefined, { maxEventBytes: 512 });
+    const iterator = iter[Symbol.asyncIterator]();
+    await expect(iterator.next()).rejects.toMatchObject({ errorClass: "invalid_response" });
+    expect(cancelledSse).toBe(true);
   });
 });

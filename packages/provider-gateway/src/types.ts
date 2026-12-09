@@ -36,6 +36,11 @@ export interface GatewayRetryPolicy {
   totalDeadlineMs: number;
 }
 
+export const DEFAULT_MAX_STREAM_TEXT_BYTES = 1 * 1024 * 1024;
+export const HARD_MAX_STREAM_TEXT_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_STREAM_TOOL_ARGS_BYTES = 512 * 1024;
+export const HARD_MAX_STREAM_TOOL_ARGS_BYTES = 1 * 1024 * 1024;
+
 export const DEFAULT_GATEWAY_RETRY_POLICY: GatewayRetryPolicy = {
   maxAttemptsPerCandidate: 2,
   maxFailoverCandidates: 3,
@@ -276,6 +281,10 @@ export interface GatewayExecutionRequest {
   reserveSlot?: boolean;
   leaseTtlSeconds?: number;
   leaseRenewIntervalMs?: number;
+  /** Optional ceiling on accumulated streamed assistant text bytes (clamped to HARD_MAX_STREAM_TEXT_BYTES). */
+  maxStreamTextBytes?: number;
+  /** Optional ceiling on accumulated inert tool-call argument bytes (clamped to HARD_MAX_STREAM_TOOL_ARGS_BYTES). */
+  maxStreamToolArgsBytes?: number;
   retryPolicy?: Partial<GatewayRetryPolicy>;
   idempotencyPolicy?: Partial<IdempotencyPolicy>;
   abortSignal?: AbortSignal;

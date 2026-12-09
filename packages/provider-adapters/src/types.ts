@@ -85,8 +85,10 @@ export interface AdapterAuthContext {
   headersTimeoutMs?: number;
   bodyTimeoutMs?: number;
   totalTimeoutMs?: number;
-  /** Optional cap on non-streaming HTTP response bytes (defaults to 10 MiB). */
+  /** Optional cap on non-streaming HTTP response bytes (clamped to endpoint security ceiling). */
   maxResponseBytes?: number;
+  /** Optional cap on individual SSE event frame bytes (clamped to 1 MiB ceiling). */
+  maxSseEventBytes?: number;
   /** Used strictly by providerKey === "test_adapter" in automated tests. */
   testFixture?: TestAdapterFixture;
 }

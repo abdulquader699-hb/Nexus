@@ -1,4 +1,5 @@
 import type { CapabilityEvidenceDto } from "@nexus/shared-types";
+import { OPENROUTER_MAX_DISCOVERY_JSON_BYTES } from "./http.js";
 import { OpenAiCompatibleAdapter } from "./openai-compat.js";
 
 export class OpenRouterAdapter extends OpenAiCompatibleAdapter {
@@ -8,6 +9,7 @@ export class OpenRouterAdapter extends OpenAiCompatibleAdapter {
       defaultBaseUrl: "https://openrouter.ai/api/v1",
       requireApiKey: true,
       includeStreamUsage: true,
+      discoveryMaxBytes: OPENROUTER_MAX_DISCOVERY_JSON_BYTES,
       parseModelExtras: (raw) => {
         const displayName = typeof raw.name === "string" ? raw.name : undefined;
         const contextWindow =
