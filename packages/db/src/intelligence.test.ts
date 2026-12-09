@@ -337,67 +337,156 @@ describe.skipIf(!dbUrl)("Phase 2 Stage 1 PostgreSQL 17 Schema, FKs, RLS, Rotatio
     );
   });
 
-  it("rotates credential master keys in DB from k1 to k2 while preserving AAD", async () => {
+  it("P0-10: rotates workspace-shared and personal credential master keys across multiple workspaces under nexus_app RLS", async () => {
     const suffix = randomBytes(4).toString("hex");
     const userId = `rot-${suffix}`;
-    await adminDb.insert(user).values({
-      id: userId,
-      name: "Rotator",
-      email: `${userId}@nexus.local`,
-      emailVerified: false,
-    });
-    const ws = await createWorkspaceWithDefaults(appDb, {
-      name: `Rot WS ${suffix}`,
+    const memberId = `rot-mem-${suffix}`;
+    await adminDb.insert(user).values([
+      { id: userId, name: "Rotator", email: `${userId}@nexus.local`, emailVerified: false },
+      { id: memberId, name: "Rotator Member", email: `${memberId}@nexus.local`, emailVerified: false },
+    ]);
+    const ws1 = await createWorkspaceWithDefaults(appDb, {
+      name: `Rot WS1 ${suffix}`,
       ownerUserId: userId,
+    });
+    const ws2 = await createWorkspaceWithDefaults(appDb, {
+      name: `Rot WS2 ${suffix}`,
+      ownerUserId: memberId,
+    });
+    await adminDb.insert(workspaceMembers).values({
+      workspaceId: ws1.id,
+      userId: memberId,
+      role: "member",
     });
 
     const key1 = randomBytes(32);
     const key2 = randomBytes(32);
     const cipherV1 = new CredentialCipher({ activeKeyVersion: 1, keys: { 1: key1 } });
-    const credId = randomUUID();
-    const enc1 = cipherV1.encrypt("sk-rotate-secret-4321", {
-      workspaceId: ws.id,
-      credentialId: credId,
+
+    const credSharedId = randomUUID();
+    const credPersonalMemberId = randomUUID();
+    const credOtherWsId = randomUUID();
+
+    const encShared = cipherV1.encrypt("sk-rot-shared-1", {
+      workspaceId: ws1.id,
+      credentialId: credSharedId,
       providerKey: "groq",
+    });
+    const encPersonal = cipherV1.encrypt("sk-rot-personal-2", {
+      workspaceId: ws1.id,
+      credentialId: credPersonalMemberId,
+      providerKey: "nvidia",
+    });
+    const encOther = cipherV1.encrypt("sk-rot-other-ws-3", {
+      workspaceId: ws2.id,
+      credentialId: credOtherWsId,
+      providerKey: "openrouter",
     });
 
     await withWorkspaceScope(
       appDb,
-      { workspaceId: ws.id, userId, minimumRole: "owner" },
+      { workspaceId: ws1.id, userId, minimumRole: "owner" },
       async ({ tx }) => {
         await tx.insert(providerCredentials).values({
-          id: credId,
-          workspaceId: ws.id,
+          id: credSharedId,
+          workspaceId: ws1.id,
           createdByUserId: userId,
           providerKey: "groq",
-          nickname: "Groq Rot",
-          encryptedSecret: enc1.encryptedSecret,
+          nickname: "Groq Shared Rot",
+          sharingScope: "workspace",
+          encryptedSecret: encShared.encryptedSecret,
           encryptionVersion: 1,
           keyVersion: 1,
-          keyFingerprint: enc1.keyFingerprint,
+          keyFingerprint: encShared.keyFingerprint,
         });
       }
     );
 
-    const cipherV2 = new CredentialCipher({ activeKeyVersion: 2, keys: { 1: key1, 2: key2 } });
-    const summary = await rotateCredentialMasterKeys(adminDb, cipherV2, { workspaceId: ws.id });
-    expect(summary.rotated).toBe(1);
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws1.id, userId: memberId, minimumRole: "member" },
+      async ({ tx }) => {
+        await tx.insert(providerCredentials).values({
+          id: credPersonalMemberId,
+          workspaceId: ws1.id,
+          createdByUserId: memberId,
+          providerKey: "nvidia",
+          nickname: "Member Personal Rot",
+          sharingScope: "personal",
+          encryptedSecret: encPersonal.encryptedSecret,
+          encryptionVersion: 1,
+          keyVersion: 1,
+          keyFingerprint: encPersonal.keyFingerprint,
+        });
+      }
+    );
 
-    const [updated] = await adminDb
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws2.id, userId: memberId, minimumRole: "owner" },
+      async ({ tx }) => {
+        await tx.insert(providerCredentials).values({
+          id: credOtherWsId,
+          workspaceId: ws2.id,
+          createdByUserId: memberId,
+          providerKey: "openrouter",
+          nickname: "Other WS Rot",
+          sharingScope: "workspace",
+          encryptedSecret: encOther.encryptedSecret,
+          encryptionVersion: 1,
+          keyVersion: 1,
+          keyFingerprint: encOther.keyFingerprint,
+        });
+      }
+    );
+
+    // Rotate WS1 ONLY using nexus_app (NOBYPASSRLS + FORCE RLS) — must rotate both owner shared + member personal, leaving WS2 untouched
+    const cipherV2 = new CredentialCipher({ activeKeyVersion: 2, keys: { 1: key1, 2: key2 } });
+    const summaryWs1 = await rotateCredentialMasterKeys(appDb, cipherV2, { workspaceId: ws1.id });
+    expect(summaryWs1.scanned).toBe(2);
+    expect(summaryWs1.rotated).toBe(2);
+
+    // Rotate multiple workspaces under nexus_app (now ws1 is already k2 so only ws2 rotates -> rotated=1)
+    const summaryMulti = await rotateCredentialMasterKeys(appDb, cipherV2, {
+      workspaceIds: [ws1.id, ws2.id],
+    });
+    expect(summaryMulti.scanned).toBe(1);
+    expect(summaryMulti.rotated).toBe(1);
+
+    const rowsAfter = await adminDb
       .select()
       .from(providerCredentials)
-      .where(eq(providerCredentials.id, credId));
-    expect(updated!.keyVersion).toBe(2);
-    expect(updated!.encryptedSecret).toMatch(/^enc:v1:k2:/);
+      .where(eq(providerCredentials.keyVersion, 2));
+    const rotatedShared = rowsAfter.find((r) => r.id === credSharedId);
+    const rotatedPersonal = rowsAfter.find((r) => r.id === credPersonalMemberId);
+    const rotatedOther = rowsAfter.find((r) => r.id === credOtherWsId);
+
+    expect(rotatedShared?.encryptedSecret).toMatch(/^enc:v1:k2:/);
+    expect(rotatedPersonal?.encryptedSecret).toMatch(/^enc:v1:k2:/);
+    expect(rotatedOther?.encryptedSecret).toMatch(/^enc:v1:k2:/);
 
     const cipherV2Only = new CredentialCipher({ activeKeyVersion: 2, keys: { 2: key2 } });
     expect(
-      cipherV2Only.decrypt(updated!.encryptedSecret!, {
-        workspaceId: ws.id,
-        credentialId: credId,
+      cipherV2Only.decrypt(rotatedShared!.encryptedSecret!, {
+        workspaceId: ws1.id,
+        credentialId: credSharedId,
         providerKey: "groq",
       })
-    ).toBe("sk-rotate-secret-4321");
+    ).toBe("sk-rot-shared-1");
+    expect(
+      cipherV2Only.decrypt(rotatedPersonal!.encryptedSecret!, {
+        workspaceId: ws1.id,
+        credentialId: credPersonalMemberId,
+        providerKey: "nvidia",
+      })
+    ).toBe("sk-rot-personal-2");
+    expect(
+      cipherV2Only.decrypt(rotatedOther!.encryptedSecret!, {
+        workspaceId: ws2.id,
+        credentialId: credOtherWsId,
+        providerKey: "openrouter",
+      })
+    ).toBe("sk-rot-other-ws-3");
   });
 
   it("enforces two-level advisory locks for multi-user and same-user stream concurrency & lease recovery", async () => {
