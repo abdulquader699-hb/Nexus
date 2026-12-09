@@ -37,6 +37,7 @@ export interface SessionInfo {
 
 export interface IntelligenceContext {
   env: ApiEnv;
+  platformEnv: Record<string, string | undefined>;
   db: NexusDatabase;
   requireSession: (request: FastifyRequest) => Promise<SessionInfo>;
   getCipher: () => CredentialCipher;
@@ -49,6 +50,7 @@ export interface IntelligenceContext {
 
 export function createIntelligenceContext(params: {
   env: ApiEnv;
+  platformEnv?: Record<string, string | undefined>;
   db: NexusDatabase;
   requireSession: (request: FastifyRequest) => Promise<SessionInfo>;
   cipher?: CredentialCipher | null;
@@ -103,8 +105,20 @@ export function createIntelligenceContext(params: {
     params.attachmentStorage ??
     new LocalDiskAttachmentStorage(params.env.NEXUS_STORAGE_DIR);
 
+  const platformEnv: Record<string, string | undefined> = params.platformEnv ?? {
+    NEXUS_PLATFORM_NVIDIA_API_KEY:
+      params.env.NEXUS_PLATFORM_NVIDIA_API_KEY ?? process.env.NEXUS_PLATFORM_NVIDIA_API_KEY,
+    NEXUS_PLATFORM_GEMINI_API_KEY:
+      params.env.NEXUS_PLATFORM_GEMINI_API_KEY ?? process.env.NEXUS_PLATFORM_GEMINI_API_KEY,
+    NEXUS_PLATFORM_GROQ_API_KEY:
+      params.env.NEXUS_PLATFORM_GROQ_API_KEY ?? process.env.NEXUS_PLATFORM_GROQ_API_KEY,
+    NEXUS_PLATFORM_OPENROUTER_API_KEY:
+      params.env.NEXUS_PLATFORM_OPENROUTER_API_KEY ?? process.env.NEXUS_PLATFORM_OPENROUTER_API_KEY,
+  };
+
   return {
     env: params.env,
+    platformEnv,
     db: params.db,
     requireSession: params.requireSession,
     getCipher,
@@ -159,13 +173,15 @@ export async function assertWithinWorkspaceRpmLimits(
   }
 }
 
-export function isPlatformManagedCredentialConfigured(): boolean {
+export function isPlatformManagedCredentialConfigured(
+  platformEnv: Record<string, string | undefined> = process.env
+): boolean {
   // Explicitly returns only a boolean availability indicator — never exposes secrets or raw keys.
   return Boolean(
-    process.env.NEXUS_PLATFORM_NVIDIA_API_KEY ||
-      process.env.NEXUS_PLATFORM_GEMINI_API_KEY ||
-      process.env.NEXUS_PLATFORM_GROQ_API_KEY ||
-      process.env.NEXUS_PLATFORM_OPENROUTER_API_KEY
+    platformEnv.NEXUS_PLATFORM_NVIDIA_API_KEY ||
+      platformEnv.NEXUS_PLATFORM_GEMINI_API_KEY ||
+      platformEnv.NEXUS_PLATFORM_GROQ_API_KEY ||
+      platformEnv.NEXUS_PLATFORM_OPENROUTER_API_KEY
   );
 }
 

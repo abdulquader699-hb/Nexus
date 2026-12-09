@@ -23,12 +23,15 @@ import {
 import {
   ApiErrorSchema,
   ConversationDtoSchema,
+  ConversationParametersSchema,
   MessageStatusSchema,
   ProviderKeySchema,
   RouterModeSchema,
   StreamMessageRequestSchema,
+  type ConversationParameters,
   type RouterMode,
 } from "@nexus/shared-types";
+import { slugifyIdentifier } from "@nexus/security";
 import {
   assertWithinWorkspaceRpmLimits,
   HttpError,
@@ -105,6 +108,7 @@ function toConversationDto(row: typeof conversations.$inferSelect): z.infer<type
     systemInstruction: row.systemInstruction,
     selectedModelId: row.selectedModelId,
     routerMode: row.routerMode as RouterMode,
+    defaultParameters: (row.defaultParameters as ConversationParameters | null) ?? null,
     activeLeafMessageId: row.activeLeafMessageId,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -377,7 +381,9 @@ async function prepareConversationTurn(
 
   const payloadHash = computeGatewayPayloadHash({
     conversationId: params.conversationId,
-    selectedModelId: body.selectedModelId,
+    selectedModelId:
+      body.selectedModelId ??
+      (body.platformCatalogModelId ? `platform:${body.platformCatalogModelId}` : undefined),
     routerMode: body.routerMode,
     taskCategory: body.taskCategory,
     messages: [
@@ -602,6 +608,7 @@ export function registerConversationAndUsageRoutes(
             systemInstruction: z.string().trim().max(16_000).optional(),
             selectedModelId: z.string().uuid().optional(),
             routerMode: RouterModeSchema.default("auto"),
+            defaultParameters: ConversationParametersSchema.optional(),
           })
           .default({ title: "New conversation", isTemporary: false, routerMode: "auto" }),
         response: {
@@ -651,6 +658,7 @@ export function registerConversationAndUsageRoutes(
               systemInstruction: request.body.systemInstruction ?? null,
               selectedModelId: request.body.selectedModelId ?? null,
               routerMode: request.body.routerMode,
+              defaultParameters: request.body.defaultParameters ?? null,
             })
             .returning();
 
@@ -790,6 +798,7 @@ export function registerConversationAndUsageRoutes(
           systemInstruction: z.string().trim().max(16_000).nullable().optional(),
           selectedModelId: z.string().uuid().nullable().optional(),
           routerMode: RouterModeSchema.optional(),
+          defaultParameters: ConversationParametersSchema.nullable().optional(),
           activeLeafMessageId: z.string().uuid().optional(),
         }),
         response: {
@@ -879,6 +888,9 @@ export function registerConversationAndUsageRoutes(
               ...(request.body.routerMode !== undefined
                 ? { routerMode: request.body.routerMode }
                 : {}),
+              ...(request.body.defaultParameters !== undefined
+                ? { defaultParameters: request.body.defaultParameters }
+                : {}),
               ...(request.body.activeLeafMessageId !== undefined
                 ? { activeLeafMessageId: request.body.activeLeafMessageId }
                 : {}),
@@ -898,6 +910,172 @@ export function registerConversationAndUsageRoutes(
       );
 
       return { conversation: updated };
+    }
+  );
+
+  typed.get(
+    "/api/v1/workspaces/:workspaceId/conversations/:conversationId/export",
+    {
+      schema: {
+        tags: ["Intelligence - Conversations"],
+        summary: "Export a private conversation as Markdown or JSON (active branch + metadata)",
+        params: z.object({
+          workspaceId: z.string().uuid(),
+          conversationId: z.string().uuid(),
+        }),
+        querystring: z.object({
+          format: z.enum(["markdown", "json"]).default("markdown"),
+        }),
+        response: {
+          200: z.string(),
+          401: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const sess = await ctx.requireSession(request);
+      const data = await withWorkspaceScope(
+        ctx.db,
+        { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
+        async ({ tx, workspaceId, userId }) => {
+          const now = new Date();
+          const [conv] = await tx
+            .select()
+            .from(conversations)
+            .where(
+              and(
+                eq(conversations.workspaceId, workspaceId),
+                eq(conversations.createdByUserId, userId),
+                eq(conversations.id, request.params.conversationId),
+                activeConversationFilter(now)
+              )
+            )
+            .limit(1);
+
+          if (!conv) {
+            throw new HttpError(404, "CONVERSATION_NOT_FOUND", "Private conversation not found.");
+          }
+
+          const all = await tx
+            .select()
+            .from(messages)
+            .where(
+              and(
+                eq(messages.workspaceId, workspaceId),
+                eq(messages.conversationId, conv.id)
+              )
+            )
+            .orderBy(asc(messages.createdAt));
+
+          const atts = await tx
+            .select({
+              id: messageAttachments.id,
+              messageId: messageAttachments.messageId,
+              filename: messageAttachments.filename,
+              mimeType: messageAttachments.mimeType,
+              byteSize: messageAttachments.byteSize,
+              createdAt: messageAttachments.createdAt,
+            })
+            .from(messageAttachments)
+            .where(
+              and(
+                eq(messageAttachments.workspaceId, workspaceId),
+                eq(messageAttachments.conversationId, conv.id)
+              )
+            )
+            .orderBy(asc(messageAttachments.createdAt));
+
+          const activeChain = walkBranchToRoot(all, conv.activeLeafMessageId);
+          return {
+            conversation: toConversationDto(conv),
+            activeBranchMessages: activeChain.map(toMessageDto),
+            allMessages: all.map(toMessageDto),
+            attachments: atts.map((a) => ({
+              id: a.id,
+              messageId: a.messageId,
+              filename: a.filename,
+              mimeType: a.mimeType,
+              byteSize: a.byteSize,
+              createdAt: a.createdAt.toISOString(),
+            })),
+          };
+        }
+      );
+
+      const safeTitleSlug = slugifyIdentifier(data.conversation.title || "conversation").slice(0, 48) || "conversation";
+      const shortId = data.conversation.id.slice(0, 8);
+      const exportedAt = new Date().toISOString();
+
+      if (request.query.format === "json") {
+        reply.header(
+          "Content-Disposition",
+          `attachment; filename="${safeTitleSlug}-${shortId}.json"`
+        );
+        reply.header("Content-Type", "application/json; charset=utf-8");
+        return reply.send(
+          JSON.stringify(
+            {
+              format: "nexus-conversation-export-v1",
+              exportedAt,
+              conversation: data.conversation,
+              activeBranchMessages: data.activeBranchMessages,
+              allMessages: data.allMessages,
+              attachments: data.attachments,
+            },
+            null,
+            2
+          )
+        );
+      }
+
+      const mdLines: string[] = [
+        `# ${data.conversation.title}`,
+        "",
+        `- **Conversation ID:** \`${data.conversation.id}\``,
+        `- **Routing Mode:** \`${data.conversation.routerMode}\``,
+        `- **Exported At:** ${exportedAt}`,
+        ...(data.conversation.isTemporary ? [`- **Session:** Temporary (24h inactivity TTL)`] : []),
+        "",
+      ];
+
+      if (data.conversation.systemInstruction) {
+        mdLines.push("## System Instruction", "", data.conversation.systemInstruction, "");
+      }
+
+      mdLines.push("## Active Branch Messages", "");
+      if (data.activeBranchMessages.length === 0) {
+        mdLines.push("_No messages recorded in active branch._", "");
+      } else {
+        for (const msg of data.activeBranchMessages) {
+          const roleTitle = msg.role === "user" ? "User" : msg.role === "assistant" ? "Assistant" : msg.role;
+          const modelMeta =
+            msg.providerUsed && msg.modelUsed
+              ? ` (${msg.providerUsed} / \`${msg.modelUsed}\`)`
+              : "";
+          mdLines.push(`### ${roleTitle}${modelMeta} — ${msg.createdAt}`);
+          if (msg.status !== "completed") {
+            mdLines.push(`> Status: \`${msg.status}\`${msg.failureReason ? ` — ${msg.failureReason}` : ""}`);
+          }
+          mdLines.push("", msg.content || "_[Empty content]_", "");
+          const msgAtts = data.attachments.filter((a) => a.messageId === msg.id);
+          if (msgAtts.length > 0) {
+            mdLines.push("**Attachments:**");
+            for (const att of msgAtts) {
+              mdLines.push(`- ${att.filename} (\`${att.mimeType}\`, ${att.byteSize} bytes)`);
+            }
+            mdLines.push("");
+          }
+        }
+      }
+
+      reply.header(
+        "Content-Disposition",
+        `attachment; filename="${safeTitleSlug}-${shortId}.md"`
+      );
+      reply.header("Content-Type", "text/markdown; charset=utf-8");
+      return reply.send(mdLines.join("\n"));
     }
   );
 
@@ -1189,10 +1367,20 @@ export function registerConversationAndUsageRoutes(
         } | null;
       } = { outcome: null };
 
+      const persistedDefaultParams =
+        (prepared.conversation.defaultParameters as ConversationParameters | null) ?? null;
       const selectedModelId =
         request.body.selectedModelId ?? prepared.conversation.selectedModelId ?? undefined;
+      const platformCatalogModelId =
+        request.body.platformCatalogModelId ??
+        (request.body.selectedModelId ? undefined : persistedDefaultParams?.platformCatalogModelId);
       const routerMode =
         request.body.routerMode ?? (prepared.conversation.routerMode as RouterMode);
+      const effectiveTemp = request.body.parameters?.temperature ?? persistedDefaultParams?.temperature;
+      const effectiveMaxTokens =
+        request.body.parameters?.maxOutputTokens ?? persistedDefaultParams?.maxOutputTokens;
+      const effectiveReasoning =
+        request.body.parameters?.reasoningEffort ?? persistedDefaultParams?.reasoningEffort;
 
       const result = await ctx.gateway.complete({
         requestId: request.id,
@@ -1203,12 +1391,14 @@ export function registerConversationAndUsageRoutes(
         clientRequestId: request.body.clientRequestId,
         payloadHash: prepared.payloadHash,
         selectedModelId,
+        platformCatalogModelId,
+        platformEnv: ctx.platformEnv,
         routerMode,
         taskCategory: request.body.taskCategory,
         messages: prepared.adapterMessages,
-        temperature: request.body.parameters?.temperature,
-        maxOutputTokens: request.body.parameters?.maxOutputTokens,
-        reasoningEffort: request.body.parameters?.reasoningEffort,
+        temperature: effectiveTemp,
+        maxOutputTokens: effectiveMaxTokens,
+        reasoningEffort: effectiveReasoning,
         reserveSlot: true,
         idempotencyPolicy: {
           allowFailedKeyRecovery: request.body.allowFailedKeyRecovery ?? false,
@@ -1371,10 +1561,20 @@ export function registerConversationAndUsageRoutes(
       let lastErrorCode: string | null = null;
       let lastErrorMessage: string | null = null;
 
+      const persistedDefaultParams =
+        (prepared.conversation.defaultParameters as ConversationParameters | null) ?? null;
       const selectedModelId =
         request.body.selectedModelId ?? prepared.conversation.selectedModelId ?? undefined;
+      const platformCatalogModelId =
+        request.body.platformCatalogModelId ??
+        (request.body.selectedModelId ? undefined : persistedDefaultParams?.platformCatalogModelId);
       const routerMode =
         request.body.routerMode ?? (prepared.conversation.routerMode as RouterMode);
+      const effectiveTemp = request.body.parameters?.temperature ?? persistedDefaultParams?.temperature;
+      const effectiveMaxTokens =
+        request.body.parameters?.maxOutputTokens ?? persistedDefaultParams?.maxOutputTokens;
+      const effectiveReasoning =
+        request.body.parameters?.reasoningEffort ?? persistedDefaultParams?.reasoningEffort;
 
       const streamIterable = ctx.gateway.stream({
         requestId: request.id,
@@ -1385,12 +1585,14 @@ export function registerConversationAndUsageRoutes(
         clientRequestId: request.body.clientRequestId,
         payloadHash: prepared.payloadHash,
         selectedModelId,
+        platformCatalogModelId,
+        platformEnv: ctx.platformEnv,
         routerMode,
         taskCategory: request.body.taskCategory,
         messages: prepared.adapterMessages,
-        temperature: request.body.parameters?.temperature,
-        maxOutputTokens: request.body.parameters?.maxOutputTokens,
-        reasoningEffort: request.body.parameters?.reasoningEffort,
+        temperature: effectiveTemp,
+        maxOutputTokens: effectiveMaxTokens,
+        reasoningEffort: effectiveReasoning,
         reserveSlot: true,
         abortSignal: ac.signal,
         idempotencyPolicy: {
@@ -1540,6 +1742,7 @@ export function registerConversationAndUsageRoutes(
                 id: z.string().uuid(),
                 userId: z.string().nullable(),
                 actorLabel: z.string().nullable().optional(),
+                credentialOwnership: z.enum(["workspace", "personal", "platform"]).optional(),
                 providerKey: ProviderKeySchema,
                 externalModelId: z.string(),
                 status: z.string(),
@@ -1601,6 +1804,8 @@ export function registerConversationAndUsageRoutes(
               id: r.id,
               userId: r.userId,
               actorLabel: r.actorLabel ?? (r.userId ? null : "[Deleted User]"),
+              credentialOwnership:
+                (r.credentialOwnership as "workspace" | "personal" | "platform") ?? "workspace",
               providerKey: r.providerKey as z.infer<typeof ProviderKeySchema>,
               externalModelId: r.externalModelId,
               status: r.status,

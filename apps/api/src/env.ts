@@ -41,6 +41,10 @@ const ApiEnvSchema = z.object({
   NEXUS_BACKUP_HMAC_KEY: z.string().optional(),
   NEXUS_BACKUP_HMAC_KEYS_JSON: z.string().optional(),
   NEXUS_ACTIVE_BACKUP_KEY_ID: z.string().optional(),
+  NEXUS_PLATFORM_NVIDIA_API_KEY: z.string().optional(),
+  NEXUS_PLATFORM_GEMINI_API_KEY: z.string().optional(),
+  NEXUS_PLATFORM_GROQ_API_KEY: z.string().optional(),
+  NEXUS_PLATFORM_OPENROUTER_API_KEY: z.string().optional(),
 });
 
 export type ApiEnv = z.infer<typeof ApiEnvSchema>;

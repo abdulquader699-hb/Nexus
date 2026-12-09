@@ -4,13 +4,16 @@ import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import {
   auditEvents,
+  globalModelCatalog,
   modelRouteFallbacks,
   modelRoutes,
   providerCooldowns,
   providerCredentials,
   withWorkspaceScope,
   workspaceAiLimits,
+  workspaceMembers,
   workspaceModels,
+  workspacePlatformPolicies,
 } from "@nexus/db";
 import {
   listGlobalCatalog,
@@ -18,7 +21,10 @@ import {
   probeWorkspaceModel,
   syncWorkspaceModels,
 } from "@nexus/model-registry";
-import { resolveDecryptedCredentialForCall } from "@nexus/provider-gateway";
+import {
+  listConfiguredPlatformProviders,
+  resolveDecryptedCredentialForCall,
+} from "@nexus/provider-gateway";
 import { loadOllamaIsolationConfig } from "@nexus/security";
 import {
   ApiErrorSchema,
@@ -249,7 +255,7 @@ export function registerModelsAndRoutingRoutes(
 
       return {
         items,
-        platformManagedAvailable: isPlatformManagedCredentialConfigured(),
+        platformManagedAvailable: isPlatformManagedCredentialConfigured(ctx.platformEnv),
         localOllamaEnabled: loadOllamaIsolationConfig().enabled,
       };
     }
@@ -278,6 +284,16 @@ export function registerModelsAndRoutingRoutes(
                 globalCatalog: GlobalModelCatalogDtoSchema.nullable(),
               })
             ),
+            platformModels: z.array(GlobalModelCatalogDtoSchema).optional(),
+            platformStatus: z
+              .object({
+                allowPlatformCredentials: z.boolean(),
+                workspaceOptOut: z.boolean(),
+                isSuspended: z.boolean(),
+                memberCanUse: z.boolean(),
+                configuredProviders: z.array(ProviderKeySchema),
+              })
+              .optional(),
           }),
           401: ApiErrorSchema,
           403: ApiErrorSchema,
@@ -292,7 +308,121 @@ export function registerModelsAndRoutingRoutes(
         providerKey: request.query.providerKey,
         capability: request.query.capability,
       });
-      return { items };
+
+      const configuredProviders = listConfiguredPlatformProviders(ctx.platformEnv);
+      const platformData = await withWorkspaceScope(
+        ctx.db,
+        { workspaceId: request.params.workspaceId, userId: sess.user.id, minimumRole: "member" },
+        async ({ tx, workspaceId, userId }) => {
+          const [pol] = await tx
+            .select()
+            .from(workspacePlatformPolicies)
+            .where(eq(workspacePlatformPolicies.workspaceId, workspaceId))
+            .limit(1);
+          const [mem] = await tx
+            .select({ canUse: workspaceMembers.canUsePlatformCredentials })
+            .from(workspaceMembers)
+            .where(
+              and(
+                eq(workspaceMembers.workspaceId, workspaceId),
+                eq(workspaceMembers.userId, userId)
+              )
+            )
+            .limit(1);
+
+          const allowPlatformCredentials = pol?.allowPlatformCredentials ?? false;
+          const workspaceOptOut = pol?.workspaceOptOut ?? false;
+          const isSuspended = pol?.isSuspended ?? false;
+          const memberCanUse = mem?.canUse ?? true;
+
+          if (
+            !allowPlatformCredentials ||
+            workspaceOptOut ||
+            isSuspended ||
+            !memberCanUse ||
+            configuredProviders.length === 0
+          ) {
+            return {
+              platformModels: [],
+              platformStatus: {
+                allowPlatformCredentials,
+                workspaceOptOut,
+                isSuspended,
+                memberCanUse,
+                configuredProviders,
+              },
+            };
+          }
+
+          const allowedProviders = pol?.allowedProviderKeys
+            ? configuredProviders.filter((pk) => pol.allowedProviderKeys!.includes(pk))
+            : configuredProviders;
+          const filteredProviders = request.query.providerKey
+            ? allowedProviders.filter((pk) => pk === request.query.providerKey)
+            : allowedProviders;
+
+          if (filteredProviders.length === 0) {
+            return {
+              platformModels: [],
+              platformStatus: {
+                allowPlatformCredentials,
+                workspaceOptOut,
+                isSuspended,
+                memberCanUse,
+                configuredProviders,
+              },
+            };
+          }
+
+          const catRows = await tx
+            .select()
+            .from(globalModelCatalog)
+            .where(inArray(globalModelCatalog.providerKey, filteredProviders));
+
+          const eligible = catRows.filter((row) =>
+            pol?.allowedExternalModelIds
+              ? pol.allowedExternalModelIds.includes(row.externalModelId)
+              : true
+          );
+
+          return {
+            platformModels: eligible.map((r) => ({
+              id: r.id,
+              providerKey: r.providerKey as ProviderKey,
+              externalModelId: r.externalModelId,
+              displayName: r.displayName,
+              version: r.version,
+              modelLicenseType: r.modelLicenseType as z.infer<
+                typeof GlobalModelCatalogDtoSchema
+              >["modelLicenseType"],
+              licenseName: r.licenseName,
+              commercialUseAllowed: r.commercialUseAllowed,
+              inferenceHosting: r.inferenceHosting as z.infer<
+                typeof GlobalModelCatalogDtoSchema
+              >["inferenceHosting"],
+              defaultBillingClassification: r.defaultBillingClassification as z.infer<
+                typeof GlobalModelCatalogDtoSchema
+              >["defaultBillingClassification"],
+              defaultRetentionPolicy: r.defaultRetentionPolicy as z.infer<
+                typeof GlobalModelCatalogDtoSchema
+              >["defaultRetentionPolicy"],
+              officialLimitsUrl: r.officialLimitsUrl,
+              termsVerifiedAt: r.termsVerifiedAt ? r.termsVerifiedAt.toISOString() : null,
+              termsEvidenceSource: r.termsEvidenceSource,
+              contextWindow: r.contextWindow,
+            })),
+            platformStatus: {
+              allowPlatformCredentials,
+              workspaceOptOut,
+              isSuspended,
+              memberCanUse,
+              configuredProviders,
+            },
+          };
+        }
+      );
+
+      return { items, ...platformData };
     }
   );
 
@@ -785,6 +915,7 @@ export function registerModelsAndRoutingRoutes(
           routerMode: RouterModeSchema.optional(),
           taskCategory: TaskCategorySchema.optional(),
           selectedModelId: z.string().uuid().optional(),
+          platformCatalogModelId: z.string().uuid().optional(),
           streaming: z.boolean().default(true),
           requiredCapabilities: z.array(CapabilityNameSchema).optional(),
           preferNemotron: z.boolean().optional(),
@@ -795,6 +926,8 @@ export function registerModelsAndRoutingRoutes(
               routerMode: RouterModeSchema,
               taskCategory: TaskCategorySchema,
               selectedModelId: z.string().uuid().nullable(),
+              platformCatalogModelId: z.string().uuid().nullable().optional(),
+              credentialOwnership: z.enum(["workspace", "personal", "platform"]).optional(),
               providerKey: ProviderKeySchema,
               externalModelId: z.string(),
               routeReason: z.string(),
@@ -821,6 +954,8 @@ export function registerModelsAndRoutingRoutes(
         routerMode: request.body.routerMode,
         taskCategory: request.body.taskCategory,
         selectedModelId: request.body.selectedModelId,
+        platformCatalogModelId: request.body.platformCatalogModelId,
+        platformEnv: ctx.platformEnv,
         requiredCapabilities: request.body.requiredCapabilities,
         preferences:
           request.body.preferNemotron !== undefined
@@ -833,6 +968,8 @@ export function registerModelsAndRoutingRoutes(
           routerMode: res.selection.routerMode,
           taskCategory: res.selection.taskCategory,
           selectedModelId: res.selection.selectedModelId,
+          platformCatalogModelId: res.selection.platformCatalogModelId ?? null,
+          credentialOwnership: res.selection.credentialOwnership ?? "workspace",
           providerKey: res.selection.providerKey,
           externalModelId: res.selection.externalModelId,
           routeReason: res.selection.routeReason,

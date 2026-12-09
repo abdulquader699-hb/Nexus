@@ -18,8 +18,8 @@ import {
   workspaceMembers,
   type NexusDatabase,
 } from "@nexus/db";
-import type { TestAdapterFixture } from "@nexus/provider-adapters";
-import type { GatewayCandidateModel } from "@nexus/provider-gateway";
+import type { ProviderAdapter, TestAdapterFixture } from "@nexus/provider-adapters";
+import { createDefaultAdapterRegistry, type GatewayCandidateModel } from "@nexus/provider-gateway";
 import { CredentialCipher, LocalDiskAttachmentStorage } from "@nexus/security";
 import { buildApp } from "./app.js";
 import { loadRootEnvFile, parseApiEnv } from "./env.js";
@@ -1123,4 +1123,656 @@ describe("Stage 4 Fastify Intelligence API Routes, Security, SSE, Attachments & 
     });
     expect(getExpired.statusCode).toBe(404);
   }, 15_000);
+});
+
+describe("Priority 2 API: Membership, Conversation Export, and D-024 Platform Policies", () => {
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl) {
+    throw new Error("DATABASE_URL must be configured to run Priority 2 API tests.");
+  }
+
+  let pool: Pool;
+  let adminPool: Pool;
+  let db: NexusDatabase;
+  let adminDb: NexusDatabase;
+  let p2App: FastifyInstance;
+  let tempStorageDir: string;
+  let capturedPlatformKey: string | null = null;
+  const p2MasterKeyHex = randomBytes(32).toString("hex");
+  const p2Cipher = new CredentialCipher({
+    activeKeyVersion: 1,
+    keys: { 1: Buffer.from(p2MasterKeyHex, "hex") },
+  });
+
+  beforeAll(async () => {
+    await runMigrations(dbUrl);
+    adminPool = createDbPool(dbUrl);
+    adminDb = createDbClient(adminPool);
+    await seedGlobalModelCatalog(adminDb);
+
+    pool = createDbPool(dbUrl, { role: "nexus_app", max: 12 });
+    db = createDbClient(pool);
+    tempStorageDir = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-p2-att-"));
+
+    // Bootstrap temporary app to register platAdmin and obtain immutable userId for allowlist
+    const bootstrapEnv = parseApiEnv({
+      NODE_ENV: "test",
+      DATABASE_URL: dbUrl,
+      BETTER_AUTH_SECRET: process.env.BETTER_AUTH_SECRET ?? randomBytes(32).toString("hex"),
+      BETTER_AUTH_URL: "http://127.0.0.1:4000",
+      WEB_ORIGIN: "http://localhost:3000",
+      LOG_LEVEL: "silent",
+      NEXUS_STORAGE_DIR: tempStorageDir,
+    });
+    const bootstrapApp = await buildApp({ env: bootstrapEnv, db, pool });
+    const wrapCsrfInject = (instance: FastifyInstance) => {
+      const orig = instance.inject.bind(instance);
+      (instance as unknown as { inject: (opts: string | InjectOptions) => unknown }).inject = (
+        opts: string | InjectOptions
+      ) => {
+        if (typeof opts === "object" && opts !== null) {
+          const m = String(opts.method ?? "GET").toUpperCase();
+          if (m === "POST" || m === "PUT" || m === "PATCH" || m === "DELETE") {
+            return orig({
+              ...opts,
+              headers: { "x-nexus-csrf": "1", ...(opts.headers ?? {}) },
+            });
+          }
+        }
+        return orig(opts);
+      };
+    };
+    wrapCsrfInject(bootstrapApp);
+    let platAdminId = "";
+    const platEmail = `p2_platadmin_${randomUUID().slice(0, 8)}@example.test`;
+    const platPassword = "P2!PlatAdminPassword9";
+    try {
+      const su = await bootstrapApp.inject({
+        method: "POST",
+        url: "/api/v1/auth/sign-up/email",
+        payload: { name: "P2 PlatAdmin", email: platEmail, password: platPassword },
+      });
+      expect(su.statusCode).toBe(200);
+      const cookie = formatCookieHeader(su.headers["set-cookie"]);
+      const me = await bootstrapApp.inject({
+        method: "GET",
+        url: "/api/v1/me",
+        headers: { cookie },
+      });
+      platAdminId = me.json().user.id as string;
+      await adminPool.query(`UPDATE "user" SET platform_role = 'platform_admin' WHERE id = $1`, [
+        platAdminId,
+      ]);
+    } finally {
+      await bootstrapApp.close();
+    }
+
+    const adapters = createDefaultAdapterRegistry();
+    const nvidiaStub: ProviderAdapter = {
+      providerKey: "nvidia",
+      discoverModels: async () => [],
+      probeCapabilities: async (req) => ({
+        providerKey: "nvidia",
+        externalModelId: req.externalModelId,
+        evidence: [],
+      }),
+      complete: async (req, auth) => {
+        capturedPlatformKey = auth.apiKey ?? null;
+        return {
+          providerKey: "nvidia",
+          externalModelId: req.externalModelId,
+          content: "Platform-managed reply OK",
+          finishReason: "stop",
+          usage: { promptTokens: 12, completionTokens: 6, totalTokens: 18 },
+          latencyMs: 11,
+          rawRateLimitSnapshot: {},
+        };
+      },
+      streamComplete: async function* (req, auth) {
+        capturedPlatformKey = auth.apiKey ?? null;
+        yield { type: "token", delta: "Platform " };
+        yield { type: "token", delta: "SSE OK" };
+        yield { type: "usage", usage: { promptTokens: 10, completionTokens: 4, totalTokens: 14 } };
+        yield { type: "done", finishReason: "stop", latencyMs: 9, rateLimitSnapshot: {} };
+      },
+    };
+    adapters.register(nvidiaStub);
+
+    const p2Env = parseApiEnv({
+      NODE_ENV: "test",
+      DATABASE_URL: dbUrl,
+      BETTER_AUTH_SECRET: process.env.BETTER_AUTH_SECRET ?? randomBytes(32).toString("hex"),
+      BETTER_AUTH_URL: "http://127.0.0.1:4000",
+      WEB_ORIGIN: "http://localhost:3000",
+      LOG_LEVEL: "silent",
+      NEXUS_STORAGE_DIR: tempStorageDir,
+      NEXUS_PLATFORM_ADMIN_USER_IDS: platAdminId,
+      NEXUS_DELETION_LEDGER_PATH: path.join(tempStorageDir, "tombstones.jsonl"),
+    });
+
+    p2App = await buildApp({
+      env: p2Env,
+      platformEnv: { NEXUS_PLATFORM_NVIDIA_API_KEY: "plat-nv-secret-do-not-expose" },
+      db,
+      pool,
+      cipher: p2Cipher,
+      adapters,
+      testConnectionFixtureResolver: () => ({
+        scenario: "success",
+        models: [
+          {
+            providerKey: "test_adapter",
+            externalModelId: "p2-shared-model",
+            displayName: "P2 Shared Model",
+            version: "1.0",
+            contextWindow: 16384,
+            pricingMetadata: null,
+            metadataCapabilities: [],
+          },
+        ],
+      }),
+      testFixtureResolver: () => ({
+        scenario: "success",
+        responseText: "P2 test adapter reply",
+      }),
+    });
+    wrapCsrfInject(p2App);
+
+    // Store login creds for platAdmin on global test state via header test below
+    (p2App as unknown as { __platEmail: string; __platPassword: string }).__platEmail = platEmail;
+    (p2App as unknown as { __platEmail: string; __platPassword: string }).__platPassword = platPassword;
+  });
+
+  afterAll(async () => {
+    await p2App?.close();
+    await pool?.end();
+    await adminPool?.end();
+    await fs.rm(tempStorageDir, { recursive: true, force: true }).catch(() => undefined);
+  });
+
+  async function registerP2User(label: string) {
+    const email = `p2_${label}_${randomUUID().slice(0, 8)}@example.test`;
+    const password = "P2!StrongPassword9";
+    const res = await p2App.inject({
+      method: "POST",
+      url: "/api/v1/auth/sign-up/email",
+      payload: { name: `P2 ${label}`, email, password },
+    });
+    expect(res.statusCode).toBe(200);
+    const cookie = formatCookieHeader(res.headers["set-cookie"]);
+    const me = await p2App.inject({
+      method: "GET",
+      url: "/api/v1/me",
+      headers: { cookie },
+    });
+    expect(me.statusCode).toBe(200);
+    const body = me.json();
+    return {
+      cookie,
+      email,
+      userId: body.user.id as string,
+      workspaceId: body.workspaces[0].id as string,
+    };
+  }
+
+  it("enforces invitations, role updates, and member removal personal cleanup under FORCE RLS", async () => {
+    const owner = await registerP2User("owner");
+    const invitee = await registerP2User("invitee");
+    const wrongUser = await registerP2User("wrong");
+    const wsId = owner.workspaceId;
+
+    // 1. Add a shared workspace credential (survives member removal)
+    const sharedCredRes = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/credentials`,
+      headers: { cookie: owner.cookie },
+      payload: {
+        providerKey: "test_adapter",
+        sharingScope: "workspace",
+        nickname: "P2 Workspace Shared",
+        apiKey: "test-shared-secret",
+      },
+    });
+    expect(sharedCredRes.statusCode).toBe(201);
+
+    // 2. Non-member cannot create invitations
+    const outsiderInvite = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/invitations`,
+      headers: { cookie: wrongUser.cookie },
+      payload: { email: invitee.email, role: "member" },
+    });
+    expect(outsiderInvite.statusCode).toBe(403);
+
+    // 3. Owner creates an invitation (raw token returned once; DB stores SHA-256 hash only)
+    const invCreate = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/invitations`,
+      headers: { cookie: owner.cookie },
+      payload: { email: invitee.email, role: "member" },
+    });
+    expect(invCreate.statusCode).toBe(201);
+    const invId = invCreate.json().invitation.id as string;
+    const rawToken = invCreate.json().inviteToken as string;
+    expect(rawToken.length).toBeGreaterThan(20);
+
+    const dbInvRow = await adminPool.query<{ token_hash: string }>(
+      `SELECT token_hash FROM workspace_invitations WHERE id = $1`,
+      [invId]
+    );
+    expect(dbInvRow.rows[0]?.token_hash).toBeTruthy();
+    expect(dbInvRow.rows[0]?.token_hash).not.toBe(rawToken);
+
+    // 4. Wrong email user cannot accept invite (blocked by FORCE RLS + email check)
+    const wrongAccept = await p2App.inject({
+      method: "POST",
+      url: "/api/v1/invitations/accept",
+      headers: { cookie: wrongUser.cookie },
+      payload: { token: rawToken },
+    });
+    expect(wrongAccept.statusCode).toBe(403);
+
+    // 5. Invitee accepts token, becomes member, and replay fails with 409
+    const acceptOk = await p2App.inject({
+      method: "POST",
+      url: "/api/v1/invitations/accept",
+      headers: { cookie: invitee.cookie },
+      payload: { token: rawToken },
+    });
+    expect(acceptOk.statusCode).toBe(200);
+    expect(acceptOk.json().workspaceId).toBe(wsId);
+    expect(acceptOk.json().role).toBe("member");
+
+    const replayAccept = await p2App.inject({
+      method: "POST",
+      url: "/api/v1/invitations/accept",
+      headers: { cookie: invitee.cookie },
+      payload: { token: rawToken },
+    });
+    expect(replayAccept.statusCode).toBe(409);
+
+    // 6. Owner promotes invitee to admin & checks revocation on a second invite
+    const patchAdmin = await p2App.inject({
+      method: "PATCH",
+      url: `/api/v1/workspaces/${wsId}/members/${invitee.userId}`,
+      headers: { cookie: owner.cookie },
+      payload: { role: "admin", canUsePlatformCredentials: false },
+    });
+    expect(patchAdmin.statusCode).toBe(200);
+    expect(patchAdmin.json().member.role).toBe("admin");
+    expect(patchAdmin.json().member.canUsePlatformCredentials).toBe(false);
+
+    // Invitee (now admin) CANNOT invite another admin (only owner can)
+    const adminInviteAdmin = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/invitations`,
+      headers: { cookie: invitee.cookie },
+      payload: { email: wrongUser.email, role: "admin" },
+    });
+    expect(adminInviteAdmin.statusCode).toBe(403);
+
+    // Owner creates and revokes an invite for wrongUser; revoked token fails to accept
+    const revInviteCreate = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/invitations`,
+      headers: { cookie: owner.cookie },
+      payload: { email: wrongUser.email, role: "viewer" },
+    });
+    expect(revInviteCreate.statusCode).toBe(201);
+    const revId = revInviteCreate.json().invitation.id as string;
+    const revToken = revInviteCreate.json().inviteToken as string;
+
+    const revDelete = await p2App.inject({
+      method: "DELETE",
+      url: `/api/v1/workspaces/${wsId}/invitations/${revId}`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(revDelete.statusCode).toBe(200);
+
+    const revAccept = await p2App.inject({
+      method: "POST",
+      url: "/api/v1/invitations/accept",
+      headers: { cookie: wrongUser.cookie },
+      payload: { token: revToken },
+    });
+    expect(revAccept.statusCode).toBe(409);
+
+    // 7. Invitee creates a personal credential & private conversation inside wsId
+    const persCredRes = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/credentials`,
+      headers: { cookie: invitee.cookie },
+      payload: {
+        providerKey: "test_adapter",
+        sharingScope: "personal",
+        nickname: "Invitee Personal Key",
+        apiKey: "test-personal-secret",
+      },
+    });
+    expect(persCredRes.statusCode).toBe(201);
+
+    const privConvRes = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/conversations`,
+      headers: { cookie: invitee.cookie },
+      payload: { title: "Invitee Private Thread" },
+    });
+    expect(privConvRes.statusCode).toBe(201);
+
+    // 8. Owner removes invitee -> personal cred & private thread cleaned up; shared cred & owner membership stay
+    const delMember = await p2App.inject({
+      method: "DELETE",
+      url: `/api/v1/workspaces/${wsId}/members/${invitee.userId}`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(delMember.statusCode).toBe(200);
+    expect(delMember.json().removed).toBe(true);
+    expect(delMember.json().personalCredentialsRemoved).toBe(1);
+    expect(delMember.json().privateConversationsRemoved).toBe(1);
+
+    // Invitee is blocked from workspace endpoints after removal
+    const postRemoveGet = await p2App.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${wsId}/members`,
+      headers: { cookie: invitee.cookie },
+    });
+    expect(postRemoveGet.statusCode).toBe(403);
+
+    // Owner's shared credential remains untouched
+    const credsAfter = await p2App.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${wsId}/credentials`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(credsAfter.statusCode).toBe(200);
+    expect(credsAfter.json().items.length).toBe(1);
+  });
+
+  it("exports private conversations in Markdown and JSON, persists defaultParameters, and enforces D-024 platform policies & quotas", async () => {
+    const owner = await registerP2User("p2owner");
+    const colleague = await registerP2User("colleague");
+    const wsId = owner.workspaceId;
+
+    // Invite colleague so we verify private export isolation across workspace admins/members
+    const inv = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/invitations`,
+      headers: { cookie: owner.cookie },
+      payload: { email: colleague.email, role: "admin" },
+    });
+    expect(inv.statusCode).toBe(201);
+    const acc = await p2App.inject({
+      method: "POST",
+      url: "/api/v1/invitations/accept",
+      headers: { cookie: colleague.cookie },
+      payload: { token: inv.json().inviteToken },
+    });
+    expect(acc.statusCode).toBe(200);
+
+    // Add test_adapter credential + sync model for local conversation export test
+    const credRes = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/credentials`,
+      headers: { cookie: owner.cookie },
+      payload: {
+        providerKey: "test_adapter",
+        sharingScope: "workspace",
+        nickname: "Export Test Adapter",
+        apiKey: "test-key",
+      },
+    });
+    expect(credRes.statusCode).toBe(201);
+    const credId = credRes.json().credential.id as string;
+
+    await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/models/sync`,
+      headers: { cookie: owner.cookie },
+      payload: { credentialId: credId },
+    });
+    const listModelsBefore = await p2App.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${wsId}/models`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(listModelsBefore.statusCode).toBe(200);
+    // D-024 default: allowPlatformCredentials = false -> NO platformModels exposed!
+    expect(listModelsBefore.json().platformModels).toEqual([]);
+    expect(listModelsBefore.json().platformStatus.allowPlatformCredentials).toBe(false);
+    const testModelId = listModelsBefore.json().items[0].id as string;
+    const probeTest = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/models/${testModelId}/probe`,
+      headers: { cookie: owner.cookie },
+      payload: { capabilities: ["streaming"] },
+    });
+    expect(probeTest.statusCode).toBe(200);
+
+    // Create private conversation with defaultParameters & run a completion turn
+    const convCreate = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/conversations`,
+      headers: { cookie: owner.cookie },
+      payload: {
+        title: "Architecture Notes",
+        selectedModelId: testModelId,
+        routerMode: "manual",
+        defaultParameters: { temperature: 0.25, maxOutputTokens: 512 },
+      },
+    });
+    expect(convCreate.statusCode).toBe(201);
+    expect(convCreate.json().conversation.defaultParameters).toEqual({
+      temperature: 0.25,
+      maxOutputTokens: 512,
+    });
+    const convId = convCreate.json().conversation.id as string;
+
+    const turnRes = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/conversations/${convId}/messages`,
+      headers: { cookie: owner.cookie },
+      payload: {
+        clientRequestId: randomUUID(),
+        mode: "send",
+        content: "Summarize workspace isolation.",
+        selectedModelId: testModelId,
+        routerMode: "manual",
+      },
+    });
+    expect(turnRes.statusCode).toBe(200);
+
+    // Export Markdown & JSON
+    const exportMd = await p2App.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${wsId}/conversations/${convId}/export?format=markdown`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(exportMd.statusCode).toBe(200);
+    expect(exportMd.headers["content-type"]).toContain("text/markdown");
+    expect(exportMd.headers["content-disposition"]).toContain(".md");
+    expect(exportMd.body).toContain("Summarize workspace isolation.");
+    expect(exportMd.body).toContain("P2 test adapter reply");
+
+    const exportJson = await p2App.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${wsId}/conversations/${convId}/export?format=json`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(exportJson.statusCode).toBe(200);
+    expect(exportJson.headers["content-type"]).toContain("application/json");
+    const parsedExport = JSON.parse(exportJson.body);
+    expect(parsedExport.format).toBe("nexus-conversation-export-v1");
+    expect(parsedExport.activeBranchMessages).toHaveLength(2);
+
+    // Workspace admin colleague CANNOT export owner's private conversation
+    const colExport = await p2App.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${wsId}/conversations/${convId}/export?format=json`,
+      headers: { cookie: colleague.cookie },
+    });
+    expect(colExport.statusCode).toBe(404);
+
+    // D-024: Workspace owner/admin CANNOT call platform admin routes (403)
+    const ownerPlatAdminAttempt = await p2App.inject({
+      method: "PUT",
+      url: `/api/v1/platform/admin/workspaces/${wsId}/platform-policy`,
+      headers: { cookie: owner.cookie },
+      payload: { allowPlatformCredentials: true, dailyRequestLimit: 10 },
+    });
+    expect(ownerPlatAdminAttempt.statusCode).toBe(403);
+
+    // Sign in as platform_admin and verify platform admin grant + quota enforcement + opt-out
+    const credHolder = p2App as unknown as { __platEmail: string; __platPassword: string };
+    const platLogin = await p2App.inject({
+      method: "POST",
+      url: "/api/v1/auth/sign-in/email",
+      payload: { email: credHolder.__platEmail, password: credHolder.__platPassword },
+    });
+    expect(platLogin.statusCode).toBe(200);
+    const platCookie = formatCookieHeader(platLogin.headers["set-cookie"]);
+
+    // Find NVIDIA catalog model seeded in global_model_catalog
+    const catalogRes = await p2App.inject({
+      method: "GET",
+      url: "/api/v1/catalog/models?providerKey=nvidia",
+      headers: { cookie: owner.cookie },
+    });
+    expect(catalogRes.statusCode).toBe(200);
+    const nvidiaCat = catalogRes.json().items[0] as { id: string; externalModelId: string };
+    expect(nvidiaCat).toBeDefined();
+
+    // Platform admin enables NVIDIA platform credentials for wsId with dailyRequestLimit: 1
+    const platGrant = await p2App.inject({
+      method: "PUT",
+      url: `/api/v1/platform/admin/workspaces/${wsId}/platform-policy`,
+      headers: { cookie: platCookie },
+      payload: {
+        allowPlatformCredentials: true,
+        allowedProviderKeys: ["nvidia"],
+        allowedExternalModelIds: [nvidiaCat.externalModelId],
+        dailyRequestLimit: 1,
+        monthlyRequestLimit: 10,
+        perUserDailyRequestLimit: 5,
+      },
+    });
+    expect(platGrant.statusCode).toBe(200);
+    expect(platGrant.json().policy.allowPlatformCredentials).toBe(true);
+    // Secret must NEVER appear anywhere in policy or workspace listing responses
+    expect(JSON.stringify(platGrant.json())).not.toContain("plat-nv-secret-do-not-expose");
+
+    // Workspace models now surface eligible platformModels
+    const listModelsAfter = await p2App.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${wsId}/models`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(listModelsAfter.statusCode).toBe(200);
+    expect(listModelsAfter.json().platformModels.length).toBe(1);
+    expect(listModelsAfter.json().platformModels[0].id).toBe(nvidiaCat.id);
+    expect(JSON.stringify(listModelsAfter.json())).not.toContain("plat-nv-secret-do-not-expose");
+
+    // Preview route resolution selects platform ownership without a workspace provider_credentials row
+    const resolveRes = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/routes/resolve`,
+      headers: { cookie: owner.cookie },
+      payload: {
+        routerMode: "manual",
+        platformCatalogModelId: nvidiaCat.id,
+      },
+    });
+    expect(resolveRes.statusCode).toBe(200);
+    expect(resolveRes.json().selection.credentialOwnership).toBe("platform");
+    expect(resolveRes.json().selection.providerKey).toBe("nvidia");
+
+    // Execute 1st platform turn -> succeeds, gateway decrypted/passed server env key without returning it
+    const platConvRes = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/conversations`,
+      headers: { cookie: owner.cookie },
+      payload: {
+        title: "Platform Model Run",
+        routerMode: "manual",
+        defaultParameters: { platformCatalogModelId: nvidiaCat.id },
+      },
+    });
+    expect(platConvRes.statusCode).toBe(201);
+    const platConvId = platConvRes.json().conversation.id as string;
+
+    const platTurn1 = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/conversations/${platConvId}/messages`,
+      headers: { cookie: owner.cookie },
+      payload: {
+        clientRequestId: randomUUID(),
+        mode: "send",
+        content: "Run via platform allocation",
+        routerMode: "manual",
+      },
+    });
+    expect(platTurn1.statusCode).toBe(200);
+    expect(platTurn1.json().content).toBe("Platform-managed reply OK");
+    expect(capturedPlatformKey).toBe("plat-nv-secret-do-not-expose");
+
+    // Usage endpoint reflects credentialOwnership: "platform"
+    const usageRes = await p2App.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${wsId}/usage`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(usageRes.statusCode).toBe(200);
+    const platformUsageItem = usageRes.json().items.find(
+      (u: { credentialOwnership?: string }) => u.credentialOwnership === "platform"
+    );
+    expect(platformUsageItem).toBeDefined();
+
+    // 2nd platform turn hits dailyRequestLimit = 1 -> auto-suspends workspace with 429
+    const platTurn2 = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/conversations/${platConvId}/messages`,
+      headers: { cookie: owner.cookie },
+      payload: {
+        clientRequestId: randomUUID(),
+        mode: "send",
+        content: "Exceed platform quota",
+        platformCatalogModelId: nvidiaCat.id,
+        routerMode: "manual",
+      },
+    });
+    expect(platTurn2.statusCode).toBe(429);
+
+    const polAfterSuspend = await p2App.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${wsId}/platform-policy`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(polAfterSuspend.statusCode).toBe(200);
+    expect(polAfterSuspend.json().policy.isSuspended).toBe(true);
+
+    // Platform admin lifts suspension -> workspace admin opts out -> platformModels immediately disappear
+    const unsuspendRes = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/platform/admin/workspaces/${wsId}/platform-policy/unsuspend`,
+      headers: { cookie: platCookie },
+      payload: {},
+    });
+    expect(unsuspendRes.statusCode).toBe(200);
+
+    const optOutRes = await p2App.inject({
+      method: "PATCH",
+      url: `/api/v1/workspaces/${wsId}/platform-policy`,
+      headers: { cookie: owner.cookie },
+      payload: { workspaceOptOut: true },
+    });
+    expect(optOutRes.statusCode).toBe(200);
+    expect(optOutRes.json().policy.workspaceOptOut).toBe(true);
+
+    const modelsAfterOptOut = await p2App.inject({
+      method: "GET",
+      url: `/api/v1/workspaces/${wsId}/models`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(modelsAfterOptOut.statusCode).toBe(200);
+    expect(modelsAfterOptOut.json().platformModels).toEqual([]);
+  }, 20_000);
 });

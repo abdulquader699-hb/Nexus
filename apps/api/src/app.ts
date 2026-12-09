@@ -69,10 +69,13 @@ import { registerConversationAndUsageRoutes } from "./intelligence/conversations
 import { registerCredentialRoutes } from "./intelligence/credentials-routes.js";
 import { registerModelsAndRoutingRoutes } from "./intelligence/models-routes.js";
 import { registerLifecycleRoutes } from "./lifecycle-routes.js";
+import { registerMembershipRoutes } from "./membership-routes.js";
 import { assertPlatformAdminAndAudit, parsePlatformAdminAllowlist } from "./platform-admin.js";
+import { registerPlatformPolicyRoutes } from "./platform-policy-routes.js";
 
 export interface BuildAppOptions {
   env: ApiEnv;
+  platformEnv?: Record<string, string | undefined>;
   db: NexusDatabase;
   pool: Pool;
   cipher?: CredentialCipher | null;
@@ -101,6 +104,7 @@ function toWebHeaders(rawHeaders: FastifyRequest["headers"]): Headers {
 
 export async function buildApp({
   env,
+  platformEnv,
   db,
   pool,
   cipher,
@@ -1285,6 +1289,7 @@ export async function buildApp({
 
   const intelligenceCtx = createIntelligenceContext({
     env,
+    platformEnv,
     db,
     requireSession,
     cipher,
@@ -1298,6 +1303,13 @@ export async function buildApp({
   registerModelsAndRoutingRoutes(app, intelligenceCtx);
   registerAttachmentRoutes(app, intelligenceCtx);
   registerConversationAndUsageRoutes(app, intelligenceCtx);
+  registerMembershipRoutes(app, { db, requireSession });
+  registerPlatformPolicyRoutes(app, {
+    db,
+    requireSession,
+    platformAdminAllowlist,
+    platformEnv: intelligenceCtx.platformEnv,
+  });
   registerLifecycleRoutes(app, {
     db,
     requireSession,
