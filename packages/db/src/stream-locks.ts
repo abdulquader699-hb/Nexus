@@ -107,6 +107,54 @@ export async function reserveStreamSlot(
   );
 }
 
+export async function assertStreamSlotCapacity(
+  db: NexusDatabase,
+  params: { workspaceId: string; userId: string }
+): Promise<void> {
+  const { workspaceLock, userLock } = deriveAdvisoryLockKeys(params.workspaceId, params.userId);
+  await withWorkspaceScope(
+    db,
+    { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
+    async ({ tx, workspaceId, userId }) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${workspaceLock[0]}::int4, ${workspaceLock[1]}::int4)`);
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(${userLock[0]}::int4, ${userLock[1]}::int4)`);
+
+      await tx.execute(
+        sql`DELETE FROM active_stream_slots WHERE workspace_id = ${workspaceId}::uuid AND expires_at <= now()`
+      );
+
+      const [limits] = await tx
+        .select()
+        .from(workspaceAiLimits)
+        .where(eq(workspaceAiLimits.workspaceId, workspaceId))
+        .limit(1);
+
+      const maxWs = limits?.maxConcurrentStreamsPerWorkspace ?? 5;
+      const maxUsr = limits?.maxConcurrentStreamsPerUser ?? 2;
+
+      const wsCountRes = await tx.execute(
+        sql`SELECT count(*)::int AS cnt FROM active_stream_slots WHERE workspace_id = ${workspaceId}::uuid`
+      );
+      const wsCount = Number((wsCountRes.rows[0] as { cnt?: number } | undefined)?.cnt ?? 0);
+      if (wsCount >= maxWs) {
+        throw new StreamConcurrencyLimitError(
+          `Workspace concurrent stream limit reached (${wsCount}/${maxWs}).`
+        );
+      }
+
+      const usrCountRes = await tx.execute(
+        sql`SELECT count(*)::int AS cnt FROM active_stream_slots WHERE workspace_id = ${workspaceId}::uuid AND user_id = ${userId}`
+      );
+      const usrCount = Number((usrCountRes.rows[0] as { cnt?: number } | undefined)?.cnt ?? 0);
+      if (usrCount >= maxUsr) {
+        throw new StreamConcurrencyLimitError(
+          `User concurrent stream limit reached (${usrCount}/${maxUsr}).`
+        );
+      }
+    }
+  );
+}
+
 export async function renewStreamSlot(
   db: NexusDatabase,
   params: { workspaceId: string; userId: string; slotId: string; leaseTtlSeconds?: number }

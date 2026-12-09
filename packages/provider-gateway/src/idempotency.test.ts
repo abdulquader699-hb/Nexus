@@ -391,6 +391,7 @@ describe("ProviderGateway PG 17 Idempotency, Concurrency Race & Crash Recovery",
       messages: crashMessages,
     });
 
+    const protectedSlotId = randomUUID();
     await withWorkspaceScope(
       db,
       { workspaceId: wsId, userId: ownerId, minimumRole: "member" },
@@ -402,13 +403,15 @@ describe("ProviderGateway PG 17 Idempotency, Concurrency Race & Crash Recovery",
           clientRequestId: crashKey,
           payloadHash: crashHash,
           status: "in_progress",
+          streamSlotId: protectedSlotId,
           updatedAt: new Date(Date.now() - 300_000), // 5 minutes stale
         });
         await tx.insert(activeStreamSlots).values({
+          id: protectedSlotId,
           workspaceId: wsId,
           userId: ownerId,
           conversationId: convId,
-          expiresAt: new Date(Date.now() + 60_000), // Active lease protects it!
+          expiresAt: new Date(Date.now() + 60_000), // Own active lease protects it!
         });
       }
     );
@@ -423,16 +426,22 @@ describe("ProviderGateway PG 17 Idempotency, Concurrency Race & Crash Recovery",
     });
     expect(protectedResult.kind).toBe("in_progress");
 
-    // Once active slot is gone (crash / lease expired), stale record recovers cleanly and executes once
+    // P0-09: Once own slot is gone, a sibling request's active slot in the SAME conversation must NOT block crash recovery
+    const siblingSlotId = randomUUID();
     await withWorkspaceScope(
       db,
       { workspaceId: wsId, userId: ownerId, minimumRole: "member" },
       async ({ tx }) => {
         await tx
           .delete(activeStreamSlots)
-          .where(
-            and(eq(activeStreamSlots.workspaceId, wsId), eq(activeStreamSlots.conversationId, convId))
-          );
+          .where(eq(activeStreamSlots.id, protectedSlotId));
+        await tx.insert(activeStreamSlots).values({
+          id: siblingSlotId,
+          workspaceId: wsId,
+          userId: ownerId,
+          conversationId: convId,
+          expiresAt: new Date(Date.now() + 60_000),
+        });
       }
     );
 
@@ -453,6 +462,14 @@ describe("ProviderGateway PG 17 Idempotency, Concurrency Race & Crash Recovery",
     });
     expect(callsCrash).toBe(1);
     expect(crashedRecovered.content).toBe("Recovered after crash");
+
+    await withWorkspaceScope(
+      db,
+      { workspaceId: wsId, userId: ownerId, minimumRole: "member" },
+      async ({ tx }) => {
+        await tx.delete(activeStreamSlots).where(eq(activeStreamSlots.id, siblingSlotId));
+      }
+    );
 
     // Cross-user private conversation protection prevents another workspace member from touching convId idempotency
     await expect(

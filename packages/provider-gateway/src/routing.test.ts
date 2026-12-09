@@ -310,4 +310,77 @@ describe("ProviderGateway routing, capability filtering, pricing, and retry unit
     expect(sanitized).not.toContain("AIzaFakeSecret");
     expect(sanitized).toContain("[REDACTED]");
   });
+
+  it("P0-07: produces a strict total order without NaN when comparing multiple unmeasured/unpriced models in fast & cost_optimised modes", () => {
+    const unmeasuredPref = makeCandidate({
+      workspaceModelId: "30000000-0000-0000-0000-000000000001",
+      providerKey: "nvidia",
+      externalModelId: "unmeasured-preferred",
+      credentialPriority: 100,
+      capabilities: [cap("streaming", "supported", null)],
+      pricingMetadata: null,
+    });
+    const unmeasuredOther = makeCandidate({
+      workspaceModelId: "30000000-0000-0000-0000-000000000002",
+      providerKey: "groq",
+      externalModelId: "unmeasured-other",
+      credentialPriority: 10,
+      capabilities: [cap("streaming", "supported", null)],
+      pricingMetadata: null,
+    });
+    const unmeasuredZzz = makeCandidate({
+      workspaceModelId: "30000000-0000-0000-0000-000000000003",
+      providerKey: "openrouter",
+      externalModelId: "unmeasured-zzz",
+      credentialPriority: 10,
+      capabilities: [cap("streaming", "supported", null)],
+      pricingMetadata: null,
+    });
+
+    const stateForward = makeState([unmeasuredZzz, unmeasuredOther, unmeasuredPref]);
+    const stateReverse = makeState([unmeasuredPref, unmeasuredOther, unmeasuredZzz]);
+    const prefs = { preferProviderKey: "nvidia" as const };
+
+    const fastFwd = selectRoutingCandidates({
+      state: stateForward,
+      routerMode: "fast",
+      requiredCapabilities: ["streaming"],
+      preferences: prefs,
+    });
+    const fastRev = selectRoutingCandidates({
+      state: stateReverse,
+      routerMode: "fast",
+      requiredCapabilities: ["streaming"],
+      preferences: prefs,
+    });
+    expect(fastFwd.orderedCandidates.map((c) => c.workspaceModelId)).toEqual([
+      unmeasuredPref.workspaceModelId,
+      unmeasuredOther.workspaceModelId,
+      unmeasuredZzz.workspaceModelId,
+    ]);
+    expect(fastRev.orderedCandidates.map((c) => c.workspaceModelId)).toEqual(
+      fastFwd.orderedCandidates.map((c) => c.workspaceModelId)
+    );
+
+    const costFwd = selectRoutingCandidates({
+      state: stateForward,
+      routerMode: "cost_optimised",
+      requiredCapabilities: ["streaming"],
+      preferences: prefs,
+    });
+    const costRev = selectRoutingCandidates({
+      state: stateReverse,
+      routerMode: "cost_optimised",
+      requiredCapabilities: ["streaming"],
+      preferences: prefs,
+    });
+    expect(costFwd.orderedCandidates.map((c) => c.workspaceModelId)).toEqual([
+      unmeasuredPref.workspaceModelId,
+      unmeasuredOther.workspaceModelId,
+      unmeasuredZzz.workspaceModelId,
+    ]);
+    expect(costRev.orderedCandidates.map((c) => c.workspaceModelId)).toEqual(
+      costFwd.orderedCandidates.map((c) => c.workspaceModelId)
+    );
+  });
 });

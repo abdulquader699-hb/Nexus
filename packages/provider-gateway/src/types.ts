@@ -58,7 +58,8 @@ export interface GatewayErrorInfo {
     | "validation_error"
     | "idempotency_conflict"
     | "idempotency_in_progress"
-    | "idempotency_failed";
+    | "idempotency_failed"
+    | "persistence_error";
   httpStatus: number | null;
   retryAfterSeconds: number | null;
   rateLimitScope: RateLimitScope;
@@ -189,11 +190,18 @@ export interface GatewayCandidateModel {
   globalCatalog: GlobalModelCatalogDto | null;
 }
 
+export interface GatewayInertToolCall {
+  index: number;
+  id?: string;
+  name?: string;
+  argumentsText: string;
+}
+
 export interface GatewayRouteSelection {
   routerMode: RouterMode;
   taskCategory: TaskCategory;
-  selectedModelId: string;
-  credentialId: string;
+  selectedModelId: string | null;
+  credentialId: string | null;
   providerKey: ProviderKey;
   externalModelId: string;
   routeReason: string;
@@ -238,6 +246,8 @@ export interface GatewayPersistOnCompleteInput {
   usage: GatewayNormalizedUsage;
   latencyMs: number;
   routeSelection: GatewayRouteSelection;
+  /** Inert tool calls emitted by provider; Phase 2 never executes tools. */
+  toolCalls?: GatewayInertToolCall[];
 }
 
 export interface GatewayPersistOnCompleteResult {
@@ -281,8 +291,8 @@ export interface GatewayCompletionResult {
   requestId: string;
   providerKey: ProviderKey;
   externalModelId: string;
-  credentialId: string;
-  workspaceModelId: string;
+  credentialId: string | null;
+  workspaceModelId: string | null;
   content: string;
   finishReason: string | null;
   usage: GatewayNormalizedUsage;
@@ -292,6 +302,8 @@ export interface GatewayCompletionResult {
   idempotencyReused?: boolean;
   persistedUserMessageId?: string | null;
   persistedAssistantMessageId?: string | null;
+  /** Inert tool calls emitted during execution; never executed in Phase 2. */
+  toolCalls?: GatewayInertToolCall[];
 }
 
 export type GatewayStreamEvent =
@@ -300,8 +312,8 @@ export type GatewayStreamEvent =
       requestId: string;
       providerKey: ProviderKey;
       externalModelId: string;
-      workspaceModelId: string;
-      credentialId: string;
+      workspaceModelId: string | null;
+      credentialId: string | null;
       routeSelection: GatewayRouteSelection;
       slotId: string | null;
     }

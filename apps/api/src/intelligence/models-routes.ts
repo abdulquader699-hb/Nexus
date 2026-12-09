@@ -794,7 +794,7 @@ export function registerModelsAndRoutingRoutes(
             selection: z.object({
               routerMode: RouterModeSchema,
               taskCategory: TaskCategorySchema,
-              selectedModelId: z.string().uuid(),
+              selectedModelId: z.string().uuid().nullable(),
               providerKey: ProviderKeySchema,
               externalModelId: z.string(),
               routeReason: z.string(),

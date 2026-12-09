@@ -169,8 +169,8 @@ export type StreamSseEvent =
       requestId: string;
       providerKey: ProviderKey;
       externalModelId: string;
-      workspaceModelId: string;
-      credentialId: string;
+      workspaceModelId: string | null;
+      credentialId: string | null;
       routeSelection: {
         routerMode: RouterMode;
         taskCategory: TaskCategory;

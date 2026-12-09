@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  assertStreamSlotCapacity,
   releaseStreamSlot,
   renewStreamSlot,
   reserveStreamSlot,
@@ -11,6 +12,7 @@ import type { CapabilityName, RouterMode, TaskCategory } from "@nexus/shared-typ
 import { createDefaultAdapterRegistry, type AdapterRegistry } from "./adapter-registry.js";
 import {
   assertOwnedConversation,
+  attachStreamSlotToIdempotency,
   computeGatewayPayloadHash,
   extractReusedUsage,
   finalizeIdempotentExecution,
@@ -36,6 +38,7 @@ import {
   type GatewayCandidateModel,
   type GatewayCompletionResult,
   type GatewayExecutionRequest,
+  type GatewayInertToolCall,
   type GatewayRetryPolicy,
   type GatewayRouteSelection,
   type GatewayStreamEvent,
@@ -130,8 +133,26 @@ export class ProviderGateway {
     err: unknown,
     abortSignal?: AbortSignal,
     timeoutSignal?: AbortSignal,
-    secretFragments: ReadonlyArray<string | undefined | null> = []
+    secretFragments: ReadonlyArray<string | undefined | null> = [],
+    leaseSignal?: AbortSignal
   ): ProviderAdapterError {
+    if (leaseSignal?.aborted) {
+      return new ProviderAdapterError({
+        providerKey: candidate.providerKey,
+        errorClass: "timeout",
+        httpStatus: 409,
+        retryablePreFirstToken: false,
+        message: "Execution slot lease expired or was reclaimed.",
+        cause: new GatewayError({
+          code: "STREAM_LEASE_LOST",
+          errorClass: "timeout",
+          httpStatus: 409,
+          providerKey: candidate.providerKey,
+          message: "Execution slot lease expired or was reclaimed.",
+          cause: err,
+        }),
+      });
+    }
     if (timeoutSignal?.aborted && !abortSignal?.aborted) {
       return new ProviderAdapterError({
         providerKey: candidate.providerKey,
@@ -268,6 +289,59 @@ export class ProviderGateway {
     return { policy: state.policy, orderedCandidates, selection };
   }
 
+  private startSlotLeaseManager(params: {
+    workspaceId: string;
+    userId: string;
+    slotId: string;
+    leaseTtlSeconds?: number;
+    leaseRenewIntervalMs?: number;
+  }): { signal: AbortSignal; stop: () => void } {
+    const leaseAc = new AbortController();
+    const intervalMs = params.leaseRenewIntervalMs ?? 15_000;
+    let stopped = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
+    if (intervalMs > 0) {
+      timer = setInterval(() => {
+        if (stopped || leaseAc.signal.aborted) return;
+        void renewStreamSlot(this.db, {
+          workspaceId: params.workspaceId,
+          userId: params.userId,
+          slotId: params.slotId,
+          leaseTtlSeconds: params.leaseTtlSeconds,
+        })
+          .then((renewed) => {
+            if (!stopped && !renewed && !leaseAc.signal.aborted) {
+              leaseAc.abort(new Error("Execution slot lease lost"));
+            }
+          })
+          .catch(() => {
+            if (!stopped && !leaseAc.signal.aborted) {
+              leaseAc.abort(new Error("Execution slot lease renewal failed"));
+            }
+          });
+      }, intervalMs);
+    }
+
+    return {
+      signal: leaseAc.signal,
+      stop: () => {
+        stopped = true;
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+      },
+    };
+  }
+
+  private buildCombinedAbortSignal(signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
+    const active = signals.filter((s): s is AbortSignal => Boolean(s));
+    if (active.length === 0) return undefined;
+    if (active.length === 1) return active[0];
+    return AbortSignal.any(active);
+  }
+
   async complete(req: GatewayExecutionRequest): Promise<GatewayCompletionResult> {
     const requestId = req.requestId ?? randomUUID();
     const policy = this.mergeRetryPolicy(req.retryPolicy);
@@ -284,6 +358,7 @@ export class ProviderGateway {
 
     // 1. Validate conversation ownership & idempotency if conversation context is provided
     let idempotencyActive = false;
+    let idempotencyRecordId: string | null = null;
     if (req.conversationId && req.clientRequestId) {
       const idemp = await resolveOrAwaitIdempotency(this.db, {
         workspaceId: req.workspaceId,
@@ -306,12 +381,15 @@ export class ProviderGateway {
           },
           null
         );
+        const resolvedModelId =
+          idemp.assistantMessage?.resolvedWorkspaceModelId ?? req.selectedModelId ?? null;
+        const resolvedCredId = idemp.assistantMessage?.resolvedCredentialId ?? null;
         return {
           requestId,
           providerKey,
           externalModelId: idemp.assistantMessage?.modelUsed ?? "cached",
-          credentialId: "00000000-0000-0000-0000-000000000000",
-          workspaceModelId: req.selectedModelId ?? "00000000-0000-0000-0000-000000000000",
+          credentialId: resolvedCredId,
+          workspaceModelId: resolvedModelId,
           content: idemp.assistantMessage?.content ?? "",
           finishReason: idemp.status,
           usage: normalizedUsage,
@@ -319,8 +397,8 @@ export class ProviderGateway {
           routeSelection: {
             routerMode: req.routerMode ?? "auto",
             taskCategory: req.taskCategory ?? "general",
-            selectedModelId: req.selectedModelId ?? "00000000-0000-0000-0000-000000000000",
-            credentialId: "00000000-0000-0000-0000-000000000000",
+            selectedModelId: resolvedModelId,
+            credentialId: resolvedCredId,
             providerKey,
             externalModelId: idemp.assistantMessage?.modelUsed ?? "cached",
             routeReason: idemp.assistantMessage?.routeReason ?? "idempotency_cache_hit",
@@ -333,9 +411,11 @@ export class ProviderGateway {
           attempts: [],
           idempotencyReused: true,
           persistedAssistantMessageId: idemp.assistantMessage?.id ?? null,
+          toolCalls: idemp.assistantMessage?.inertToolCalls,
         };
       }
       idempotencyActive = true;
+      idempotencyRecordId = idemp.recordId;
     } else if (req.conversationId) {
       await assertOwnedConversation(this.db, {
         workspaceId: req.workspaceId,
@@ -344,7 +424,16 @@ export class ProviderGateway {
       });
     }
 
-    // 2. Optional stream-slot concurrency reservation
+    // 2. Enforce stream-slot concurrency & lease renewal
+    if (req.reserveSlot && !req.conversationId) {
+      throw new GatewayError({
+        code: "CONVERSATION_REQUIRED_FOR_SLOT",
+        errorClass: "validation_error",
+        httpStatus: 400,
+        message: "conversationId is required when reserveSlot is requested.",
+      });
+    }
+
     let slotId: string | null = null;
     if (req.reserveSlot && req.conversationId) {
       const slot = await reserveStreamSlot(this.db, {
@@ -354,7 +443,30 @@ export class ProviderGateway {
         leaseTtlSeconds: req.leaseTtlSeconds,
       });
       slotId = slot.slotId;
+      if (idempotencyActive && idempotencyRecordId) {
+        await attachStreamSlotToIdempotency(this.db, {
+          workspaceId: req.workspaceId,
+          userId: req.userId,
+          recordId: idempotencyRecordId,
+          streamSlotId: slotId,
+        });
+      }
+    } else if (!req.conversationId) {
+      await assertStreamSlotCapacity(this.db, {
+        workspaceId: req.workspaceId,
+        userId: req.userId,
+      });
     }
+
+    const leaseManager = slotId
+      ? this.startSlotLeaseManager({
+          workspaceId: req.workspaceId,
+          userId: req.userId,
+          slotId,
+          leaseTtlSeconds: req.leaseTtlSeconds,
+          leaseRenewIntervalMs: req.leaseRenewIntervalMs,
+        })
+      : null;
 
     const attempts: GatewayAttemptSummary[] = [];
     try {
@@ -399,6 +511,11 @@ export class ProviderGateway {
           const startedMs = this.now().getTime();
           let decryptedSecret: string | undefined;
           let timeoutSignal: AbortSignal | undefined;
+          let upstreamResult: {
+            response: Awaited<ReturnType<ReturnType<AdapterRegistry["get"]>["complete"]>>;
+            latencyMs: number;
+          } | null = null;
+
           try {
             const cred = await resolveDecryptedCredentialForCall(this.db, this.getCipher(), {
               workspaceId: req.workspaceId,
@@ -409,9 +526,11 @@ export class ProviderGateway {
             decryptedSecret = cred.apiKey;
 
             timeoutSignal = AbortSignal.timeout(remainingMs);
-            const combinedSignal = req.abortSignal
-              ? AbortSignal.any([req.abortSignal, timeoutSignal])
-              : timeoutSignal;
+            const combinedSignal = this.buildCombinedAbortSignal([
+              req.abortSignal,
+              timeoutSignal,
+              leaseManager?.signal,
+            ]);
 
             const response = await adapter.complete(
               {
@@ -435,38 +554,185 @@ export class ProviderGateway {
             );
             // Release local reference promptly once call finishes
             decryptedSecret = undefined;
-
+            if (leaseManager?.signal.aborted) {
+              throw new Error("Execution slot lease lost");
+            }
+            upstreamResult = {
+              response,
+              latencyMs: Math.max(0, this.now().getTime() - startedMs),
+            };
+          } catch (rawErr) {
+            const secretFragments = [decryptedSecret];
+            decryptedSecret = undefined;
+            const normErr = this.normalizeUnknownError(
+              candidate,
+              rawErr,
+              req.abortSignal,
+              timeoutSignal,
+              secretFragments,
+              leaseManager?.signal
+            );
+            lastError = normErr;
             const latencyMs = Math.max(0, this.now().getTime() - startedMs);
+
             attempts.push({
               attemptIndex: attempts.length + 1,
               workspaceModelId: candidate.workspaceModelId,
               credentialId: candidate.credentialId,
               providerKey: candidate.providerKey,
               externalModelId: candidate.externalModelId,
-              outcome: "succeeded",
+              outcome: normErr.errorClass === "cancelled" ? "cancelled" : "failed",
+              errorClass: normErr.errorClass,
+              httpStatus: normErr.httpStatus,
+              retryAfterSeconds: normErr.retryAfterSeconds,
+              rateLimitScope: normErr.rateLimitScope,
               latencyMs,
-              firstTokenEmitted: true,
+              firstTokenEmitted: false,
             });
 
+            if (normErr.errorClass !== "cancelled" && !leaseManager?.signal.aborted) {
+              await recordCredentialErrorAndCooldown(this.db, {
+                workspaceId: req.workspaceId,
+                userId: req.userId,
+                credentialId: candidate.credentialId,
+                providerKey: candidate.providerKey,
+                externalModelId: candidate.externalModelId,
+                err: normErr,
+                defaultCooldownSeconds: policy.defaultCooldownSeconds,
+                secretFragments,
+                now: this.now(),
+              });
+
+              await recordUsageEvent(this.db, {
+                workspaceId: req.workspaceId,
+                userId: req.userId,
+                projectId: req.projectId,
+                credentialId: candidate.credentialId,
+                workspaceModelId: candidate.workspaceModelId,
+                providerKey: candidate.providerKey,
+                externalModelId: candidate.externalModelId,
+                status: "failed",
+                httpStatus: normErr.httpStatus,
+                latencyMs,
+                usage: normalizeUsageAndCost(null, candidate.pricingMetadata, "not_reported"),
+                routeReason: `${selection.routeReason}; error=${normErr.errorClass}`,
+              });
+            }
+
+            if (leaseManager?.signal.aborted) {
+              if (idempotencyActive && req.conversationId && req.clientRequestId) {
+                await finalizeIdempotentExecution(this.db, {
+                  workspaceId: req.workspaceId,
+                  userId: req.userId,
+                  conversationId: req.conversationId,
+                  clientRequestId: req.clientRequestId,
+                  status: "interrupted",
+                });
+                idempotencyActive = false;
+              }
+              throw this.buildGatewayError(normErr, attempts, "Execution slot lease lost.");
+            }
+
+            const decision = decideRetryOrFailover({
+              err: normErr,
+              firstTokenEmitted: false,
+              attemptForCandidate: attempt,
+              allowFailover,
+              hasNextCandidate: candIdx < candidatePool.length - 1,
+              remainingDeadlineMs: deadlineAt - this.now().getTime(),
+              policy,
+              rng: this.rng,
+            });
+
+            if (decision.action === "retry_same") {
+              try {
+                await this.sleepFn(decision.delayMs, req.abortSignal);
+                continue;
+              } catch (sleepErr) {
+                const cancelErr = this.normalizeUnknownError(
+                  candidate,
+                  sleepErr,
+                  req.abortSignal,
+                  undefined,
+                  secretFragments,
+                  leaseManager?.signal
+                );
+                if (idempotencyActive && req.conversationId && req.clientRequestId) {
+                  await finalizeIdempotentExecution(this.db, {
+                    workspaceId: req.workspaceId,
+                    userId: req.userId,
+                    conversationId: req.conversationId,
+                    clientRequestId: req.clientRequestId,
+                    status: "cancelled",
+                  });
+                  idempotencyActive = false;
+                }
+                throw new GatewayError({
+                  code: "PROVIDER_CANCELLED",
+                  errorClass: "cancelled",
+                  httpStatus: 499,
+                  providerKey: candidate.providerKey,
+                  attempts,
+                  message: cancelErr.message,
+                  cause: cancelErr,
+                });
+              }
+            }
+            if (decision.action === "failover_next") {
+              break;
+            }
+
+            if (idempotencyActive && req.conversationId && req.clientRequestId) {
+              await finalizeIdempotentExecution(this.db, {
+                workspaceId: req.workspaceId,
+                userId: req.userId,
+                conversationId: req.conversationId,
+                clientRequestId: req.clientRequestId,
+                status: normErr.errorClass === "cancelled" ? "cancelled" : "failed",
+              });
+              idempotencyActive = false;
+            }
+
+            throw this.buildGatewayError(
+              normErr,
+              attempts,
+              "Provider failed before completing response."
+            );
+          }
+
+          // P0-08: Post-completion persistence runs strictly outside the provider retry/cooldown catch
+          const { response, latencyMs } = upstreamResult;
+          attempts.push({
+            attemptIndex: attempts.length + 1,
+            workspaceModelId: candidate.workspaceModelId,
+            credentialId: candidate.credentialId,
+            providerKey: candidate.providerKey,
+            externalModelId: candidate.externalModelId,
+            outcome: "succeeded",
+            latencyMs,
+            firstTokenEmitted: true,
+          });
+
+          const usage = normalizeUsageAndCost(response.usage, candidate.pricingMetadata);
+          const effectiveSelection: GatewayRouteSelection = {
+            ...selection,
+            selectedModelId: candidate.workspaceModelId,
+            credentialId: candidate.credentialId,
+            providerKey: candidate.providerKey,
+            externalModelId: candidate.externalModelId,
+            routeReason:
+              candIdx === 0
+                ? selection.routeReason
+                : `${selection.routeReason}; failover(${candIdx})=${candidate.providerKey}:${candidate.externalModelId}`,
+          };
+
+          try {
             await recordCredentialSuccess(this.db, {
               workspaceId: req.workspaceId,
               userId: req.userId,
               credentialId: candidate.credentialId,
               rateLimitSnapshot: response.rawRateLimitSnapshot,
             });
-
-            const usage = normalizeUsageAndCost(response.usage, candidate.pricingMetadata);
-            const effectiveSelection: GatewayRouteSelection = {
-              ...selection,
-              selectedModelId: candidate.workspaceModelId,
-              credentialId: candidate.credentialId,
-              providerKey: candidate.providerKey,
-              externalModelId: candidate.externalModelId,
-              routeReason:
-                candIdx === 0
-                  ? selection.routeReason
-                  : `${selection.routeReason}; failover(${candIdx})=${candidate.providerKey}:${candidate.externalModelId}`,
-            };
 
             await recordUsageEvent(this.db, {
               workspaceId: req.workspaceId,
@@ -528,127 +794,29 @@ export class ProviderGateway {
               persistedUserMessageId: persistedLinks.userMessageId ?? null,
               persistedAssistantMessageId: persistedLinks.assistantMessageId ?? null,
             };
-          } catch (rawErr) {
-            const secretFragments = [decryptedSecret];
-            decryptedSecret = undefined;
-            const normErr = this.normalizeUnknownError(
-              candidate,
-              rawErr,
-              req.abortSignal,
-              timeoutSignal,
-              secretFragments
-            );
-            lastError = normErr;
-            const latencyMs = Math.max(0, this.now().getTime() - startedMs);
-
-            attempts.push({
-              attemptIndex: attempts.length + 1,
-              workspaceModelId: candidate.workspaceModelId,
-              credentialId: candidate.credentialId,
-              providerKey: candidate.providerKey,
-              externalModelId: candidate.externalModelId,
-              outcome: normErr.errorClass === "cancelled" ? "cancelled" : "failed",
-              errorClass: normErr.errorClass,
-              httpStatus: normErr.httpStatus,
-              retryAfterSeconds: normErr.retryAfterSeconds,
-              rateLimitScope: normErr.rateLimitScope,
-              latencyMs,
-              firstTokenEmitted: false,
-            });
-
-            if (normErr.errorClass !== "cancelled") {
-              await recordCredentialErrorAndCooldown(this.db, {
-                workspaceId: req.workspaceId,
-                userId: req.userId,
-                credentialId: candidate.credentialId,
-                providerKey: candidate.providerKey,
-                externalModelId: candidate.externalModelId,
-                err: normErr,
-                defaultCooldownSeconds: policy.defaultCooldownSeconds,
-                secretFragments,
-                now: this.now(),
-              });
-
-              await recordUsageEvent(this.db, {
-                workspaceId: req.workspaceId,
-                userId: req.userId,
-                projectId: req.projectId,
-                credentialId: candidate.credentialId,
-                workspaceModelId: candidate.workspaceModelId,
-                providerKey: candidate.providerKey,
-                externalModelId: candidate.externalModelId,
-                status: "failed",
-                httpStatus: normErr.httpStatus,
-                latencyMs,
-                usage: normalizeUsageAndCost(null, candidate.pricingMetadata, "not_reported"),
-                routeReason: `${selection.routeReason}; error=${normErr.errorClass}`,
-              });
-            }
-
-            const decision = decideRetryOrFailover({
-              err: normErr,
-              firstTokenEmitted: false,
-              attemptForCandidate: attempt,
-              allowFailover,
-              hasNextCandidate: candIdx < candidatePool.length - 1,
-              remainingDeadlineMs: deadlineAt - this.now().getTime(),
-              policy,
-              rng: this.rng,
-            });
-
-            if (decision.action === "retry_same") {
-              try {
-                await this.sleepFn(decision.delayMs, req.abortSignal);
-                continue;
-              } catch (sleepErr) {
-                const cancelErr = this.normalizeUnknownError(
-                  candidate,
-                  sleepErr,
-                  req.abortSignal,
-                  undefined,
-                  secretFragments
-                );
-                if (idempotencyActive && req.conversationId && req.clientRequestId) {
-                  await finalizeIdempotentExecution(this.db, {
-                    workspaceId: req.workspaceId,
-                    userId: req.userId,
-                    conversationId: req.conversationId,
-                    clientRequestId: req.clientRequestId,
-                    status: "cancelled",
-                  });
-                  idempotencyActive = false;
-                }
-                throw new GatewayError({
-                  code: "PROVIDER_CANCELLED",
-                  errorClass: "cancelled",
-                  httpStatus: 499,
-                  providerKey: candidate.providerKey,
-                  attempts,
-                  message: cancelErr.message,
-                  cause: cancelErr,
-                });
-              }
-            }
-            if (decision.action === "failover_next") {
-              break;
-            }
-
+          } catch (persistErr) {
             if (idempotencyActive && req.conversationId && req.clientRequestId) {
               await finalizeIdempotentExecution(this.db, {
                 workspaceId: req.workspaceId,
                 userId: req.userId,
                 conversationId: req.conversationId,
                 clientRequestId: req.clientRequestId,
-                status: normErr.errorClass === "cancelled" ? "cancelled" : "failed",
-              });
+                status: "failed",
+              }).catch(() => undefined);
               idempotencyActive = false;
             }
-
-            throw this.buildGatewayError(
-              normErr,
+            throw new GatewayError({
+              code: "PERSISTENCE_ERROR",
+              errorClass: "persistence_error",
+              httpStatus: 500,
+              providerKey: candidate.providerKey,
               attempts,
-              "Provider failed before completing response."
-            );
+              message:
+                persistErr instanceof Error
+                  ? `Provider completed, but persisting conversation state failed: ${persistErr.message}`
+                  : "Provider completed, but persisting conversation state failed.",
+              cause: persistErr,
+            });
           }
         }
       }
@@ -680,6 +848,9 @@ export class ProviderGateway {
       }
       throw err;
     } finally {
+      if (leaseManager) {
+        leaseManager.stop();
+      }
       if (slotId) {
         await releaseStreamSlot(this.db, {
           workspaceId: req.workspaceId,
@@ -703,6 +874,7 @@ export class ProviderGateway {
     }
 
     let idempotencyActive = false;
+    let idempotencyRecordId: string | null = null;
     if (req.conversationId && req.clientRequestId) {
       const idemp = await resolveOrAwaitIdempotency(this.db, {
         workspaceId: req.workspaceId,
@@ -717,12 +889,14 @@ export class ProviderGateway {
       if (idemp.kind === "reused") {
         const reusedUsage = extractReusedUsage(idemp.assistantMessage?.tokenUsage ?? null);
         const providerKey = reusedUsage.providerKey ?? "test_adapter";
-        const modelId = req.selectedModelId ?? "00000000-0000-0000-0000-000000000000";
+        const modelId =
+          idemp.assistantMessage?.resolvedWorkspaceModelId ?? req.selectedModelId ?? null;
+        const resolvedCredId = idemp.assistantMessage?.resolvedCredentialId ?? null;
         const routeSelection: GatewayRouteSelection = {
           routerMode: req.routerMode ?? "auto",
           taskCategory: req.taskCategory ?? "general",
           selectedModelId: modelId,
-          credentialId: "00000000-0000-0000-0000-000000000000",
+          credentialId: resolvedCredId,
           providerKey,
           externalModelId: idemp.assistantMessage?.modelUsed ?? "cached",
           routeReason: idemp.assistantMessage?.routeReason ?? "idempotency_cache_hit",
@@ -738,10 +912,20 @@ export class ProviderGateway {
           providerKey,
           externalModelId: routeSelection.externalModelId,
           workspaceModelId: modelId,
-          credentialId: routeSelection.credentialId,
+          credentialId: resolvedCredId,
           routeSelection,
           slotId: null,
         };
+        for (const tc of idemp.assistantMessage?.inertToolCalls ?? []) {
+          yield {
+            type: "tool_call_delta",
+            requestId,
+            index: tc.index,
+            ...(tc.id ? { id: tc.id } : {}),
+            ...(tc.name ? { name: tc.name } : {}),
+            ...(tc.argumentsText ? { argumentsDelta: tc.argumentsText } : {}),
+          };
+        }
         if (idemp.assistantMessage?.content) {
           yield { type: "text_delta", requestId, delta: idemp.assistantMessage.content };
         }
@@ -755,11 +939,21 @@ export class ProviderGateway {
         return;
       }
       idempotencyActive = true;
+      idempotencyRecordId = idemp.recordId;
     } else if (req.conversationId) {
       await assertOwnedConversation(this.db, {
         workspaceId: req.workspaceId,
         userId: req.userId,
         conversationId: req.conversationId,
+      });
+    }
+
+    if (req.reserveSlot === true && !req.conversationId) {
+      throw new GatewayError({
+        code: "CONVERSATION_REQUIRED_FOR_SLOT",
+        errorClass: "validation_error",
+        httpStatus: 400,
+        message: "conversationId is required when reserveSlot is requested.",
       });
     }
 
@@ -772,23 +966,30 @@ export class ProviderGateway {
         leaseTtlSeconds: req.leaseTtlSeconds,
       });
       slotId = reserved.slotId;
+      if (idempotencyActive && idempotencyRecordId) {
+        await attachStreamSlotToIdempotency(this.db, {
+          workspaceId: req.workspaceId,
+          userId: req.userId,
+          recordId: idempotencyRecordId,
+          streamSlotId: slotId,
+        });
+      }
+    } else if (!req.conversationId) {
+      await assertStreamSlotCapacity(this.db, {
+        workspaceId: req.workspaceId,
+        userId: req.userId,
+      });
     }
 
-    let renewTimer: ReturnType<typeof setInterval> | null = null;
-    if (slotId) {
-      const intervalMs = req.leaseRenewIntervalMs ?? 15_000;
-      if (intervalMs > 0) {
-        const activeSlotId = slotId;
-        renewTimer = setInterval(() => {
-          void renewStreamSlot(this.db, {
-            workspaceId: req.workspaceId,
-            userId: req.userId,
-            slotId: activeSlotId,
-            leaseTtlSeconds: req.leaseTtlSeconds,
-          }).catch(() => undefined);
-        }, intervalMs);
-      }
-    }
+    const leaseManager = slotId
+      ? this.startSlotLeaseManager({
+          workspaceId: req.workspaceId,
+          userId: req.userId,
+          slotId,
+          leaseTtlSeconds: req.leaseTtlSeconds,
+          leaseRenewIntervalMs: req.leaseRenewIntervalMs,
+        })
+      : null;
 
     let terminalRecorded = false;
     let activeCandidateForCleanup: GatewayCandidateModel | null = null;
@@ -879,10 +1080,13 @@ export class ProviderGateway {
           let streamStartEmitted = false;
           let providerDoneEmitted = false;
           let accumulatedText = "";
+          const toolCallsByIndex = new Map<number, GatewayInertToolCall>();
           let lastUsage: AdapterTokenUsage | null = null;
           let rateLimitSnapshot: Record<string, string | number | null> = {};
           let decryptedSecret: string | undefined;
           let timeoutSignal: AbortSignal | undefined;
+          let upstreamStreamCompleted = false;
+          let upstreamLatencyMs = 0;
 
           try {
             const cred = await resolveDecryptedCredentialForCall(this.db, this.getCipher(), {
@@ -894,9 +1098,11 @@ export class ProviderGateway {
             decryptedSecret = cred.apiKey;
 
             timeoutSignal = AbortSignal.timeout(remainingMs);
-            const combinedSignal = req.abortSignal
-              ? AbortSignal.any([req.abortSignal, timeoutSignal])
-              : timeoutSignal;
+            const combinedSignal = this.buildCombinedAbortSignal([
+              req.abortSignal,
+              timeoutSignal,
+              leaseManager?.signal,
+            ]);
 
             const stream = adapter.streamComplete(
               {
@@ -936,6 +1142,9 @@ export class ProviderGateway {
             };
 
             for await (const ev of stream) {
+              if (leaseManager?.signal.aborted) {
+                throw new Error("Execution slot lease lost");
+              }
               if (ev.type === "token") {
                 if (ev.delta.length === 0) continue;
                 const startEv = ensureStreamStart();
@@ -947,6 +1156,14 @@ export class ProviderGateway {
                 const startEv = ensureStreamStart();
                 if (startEv) yield startEv;
                 firstTokenEmitted = true;
+                const prevTool = toolCallsByIndex.get(ev.index) ?? {
+                  index: ev.index,
+                  argumentsText: "",
+                };
+                if (ev.id) prevTool.id = ev.id;
+                if (ev.name) prevTool.name = ev.name;
+                if (ev.argumentsDelta) prevTool.argumentsText += ev.argumentsDelta;
+                toolCallsByIndex.set(ev.index, prevTool);
                 yield {
                   type: "tool_call_delta",
                   requestId,
@@ -984,6 +1201,10 @@ export class ProviderGateway {
               }
             }
 
+            if (leaseManager?.signal.aborted) {
+              throw new Error("Execution slot lease lost");
+            }
+
             if (!providerDoneEmitted) {
               if (!firstTokenEmitted) {
                 throw new ProviderAdapterError({
@@ -1001,74 +1222,8 @@ export class ProviderGateway {
               });
             }
 
-            const totalLatencyMs = Math.max(0, this.now().getTime() - startedMs);
-            attempts.push({
-              attemptIndex: attempts.length + 1,
-              workspaceModelId: candidate.workspaceModelId,
-              credentialId: candidate.credentialId,
-              providerKey: candidate.providerKey,
-              externalModelId: candidate.externalModelId,
-              outcome: "succeeded",
-              latencyMs: totalLatencyMs,
-              firstTokenEmitted: true,
-            });
-
-            await recordCredentialSuccess(this.db, {
-              workspaceId: req.workspaceId,
-              userId: req.userId,
-              credentialId: candidate.credentialId,
-              rateLimitSnapshot,
-            });
-
-            const finalUsage = normalizeUsageAndCost(lastUsage, candidate.pricingMetadata);
-            await recordUsageEvent(this.db, {
-              workspaceId: req.workspaceId,
-              userId: req.userId,
-              projectId: req.projectId,
-              credentialId: candidate.credentialId,
-              workspaceModelId: candidate.workspaceModelId,
-              providerKey: candidate.providerKey,
-              externalModelId: candidate.externalModelId,
-              status: "completed",
-              httpStatus: 200,
-              latencyMs: totalLatencyMs,
-              usage: finalUsage,
-              routeReason: effectiveSelection.routeReason,
-            });
-
-            let persistedLinks: { userMessageId?: string; assistantMessageId?: string } = {};
-            if (req.onBeforeFinalizeCompleted) {
-              const hookRes = await req.onBeforeFinalizeCompleted({
-                requestId,
-                providerKey: candidate.providerKey,
-                externalModelId: candidate.externalModelId,
-                workspaceModelId: candidate.workspaceModelId,
-                content: accumulatedText,
-                usage: finalUsage,
-                latencyMs: totalLatencyMs,
-                routeSelection: effectiveSelection,
-              });
-              if (hookRes) {
-                persistedLinks = hookRes;
-              }
-            }
-
-            if (idempotencyActive && req.conversationId && req.clientRequestId) {
-              await finalizeIdempotentExecution(this.db, {
-                workspaceId: req.workspaceId,
-                userId: req.userId,
-                conversationId: req.conversationId,
-                clientRequestId: req.clientRequestId,
-                status: "completed",
-                userMessageId: persistedLinks.userMessageId,
-                assistantMessageId: persistedLinks.assistantMessageId,
-              });
-              idempotencyActive = false;
-            }
-
-            terminalRecorded = true;
-            yield { type: "stream_end", requestId, terminalStatus: "completed", attempts };
-            return;
+            upstreamLatencyMs = Math.max(0, this.now().getTime() - startedMs);
+            upstreamStreamCompleted = true;
           } catch (rawErr) {
             const secretFragments = [decryptedSecret];
             decryptedSecret = undefined;
@@ -1077,7 +1232,8 @@ export class ProviderGateway {
               rawErr,
               req.abortSignal,
               timeoutSignal,
-              secretFragments
+              secretFragments,
+              leaseManager?.signal
             );
             lastError = normErr;
             const latencyMs = Math.max(0, this.now().getTime() - startedMs);
@@ -1097,7 +1253,7 @@ export class ProviderGateway {
               firstTokenEmitted,
             });
 
-            if (normErr.errorClass !== "cancelled") {
+            if (normErr.errorClass !== "cancelled" && !leaseManager?.signal.aborted) {
               await recordCredentialErrorAndCooldown(this.db, {
                 workspaceId: req.workspaceId,
                 userId: req.userId,
@@ -1136,6 +1292,7 @@ export class ProviderGateway {
                   clientRequestId: req.clientRequestId,
                   status: cancelStatus,
                 });
+                idempotencyActive = false;
               }
 
               terminalRecorded = true;
@@ -1144,61 +1301,65 @@ export class ProviderGateway {
               return;
             }
 
-            const decision = decideRetryOrFailover({
-              err: normErr,
-              firstTokenEmitted,
-              attemptForCandidate: attempt,
-              allowFailover,
-              hasNextCandidate: candIdx < candidatePool.length - 1,
-              remainingDeadlineMs: deadlineAt - this.now().getTime(),
-              policy,
-              rng: this.rng,
-            });
-
-            if (decision.action === "retry_same") {
-              try {
-                await this.sleepFn(decision.delayMs, req.abortSignal);
-                continue;
-              } catch (sleepErr) {
-                const cancelErr = this.normalizeUnknownError(
-                  candidate,
-                  sleepErr,
-                  req.abortSignal,
-                  undefined,
-                  secretFragments
-                );
-                if (idempotencyActive && req.conversationId && req.clientRequestId) {
-                  await finalizeIdempotentExecution(this.db, {
-                    workspaceId: req.workspaceId,
-                    userId: req.userId,
-                    conversationId: req.conversationId,
-                    clientRequestId: req.clientRequestId,
-                    status: "cancelled",
-                  });
-                }
-                terminalRecorded = true;
-                yield { type: "cancelled", requestId, reason: cancelErr.message };
-                yield { type: "stream_end", requestId, terminalStatus: "cancelled", attempts };
-                return;
-              }
-            }
-
-            if (decision.action === "failover_next") {
-              await recordUsageEvent(this.db, {
-                workspaceId: req.workspaceId,
-                userId: req.userId,
-                projectId: req.projectId,
-                credentialId: candidate.credentialId,
-                workspaceModelId: candidate.workspaceModelId,
-                providerKey: candidate.providerKey,
-                externalModelId: candidate.externalModelId,
-                status: "failed",
-                httpStatus: normErr.httpStatus,
-                latencyMs,
-                usage: normalizeUsageAndCost(null, candidate.pricingMetadata, "not_reported"),
-                routeReason: `${effectiveSelection.routeReason}; failover_pre_token=${normErr.errorClass}`,
+            if (!leaseManager?.signal.aborted) {
+              const decision = decideRetryOrFailover({
+                err: normErr,
+                firstTokenEmitted,
+                attemptForCandidate: attempt,
+                allowFailover,
+                hasNextCandidate: candIdx < candidatePool.length - 1,
+                remainingDeadlineMs: deadlineAt - this.now().getTime(),
+                policy,
+                rng: this.rng,
               });
-              break;
+
+              if (decision.action === "retry_same") {
+                try {
+                  await this.sleepFn(decision.delayMs, req.abortSignal);
+                  continue;
+                } catch (sleepErr) {
+                  const cancelErr = this.normalizeUnknownError(
+                    candidate,
+                    sleepErr,
+                    req.abortSignal,
+                    undefined,
+                    secretFragments,
+                    leaseManager?.signal
+                  );
+                  if (idempotencyActive && req.conversationId && req.clientRequestId) {
+                    await finalizeIdempotentExecution(this.db, {
+                      workspaceId: req.workspaceId,
+                      userId: req.userId,
+                      conversationId: req.conversationId,
+                      clientRequestId: req.clientRequestId,
+                      status: "cancelled",
+                    });
+                    idempotencyActive = false;
+                  }
+                  terminalRecorded = true;
+                  yield { type: "cancelled", requestId, reason: cancelErr.message };
+                  yield { type: "stream_end", requestId, terminalStatus: "cancelled", attempts };
+                  return;
+                }
+              }
+
+              if (decision.action === "failover_next") {
+                await recordUsageEvent(this.db, {
+                  workspaceId: req.workspaceId,
+                  userId: req.userId,
+                  projectId: req.projectId,
+                  credentialId: candidate.credentialId,
+                  workspaceModelId: candidate.workspaceModelId,
+                  providerKey: candidate.providerKey,
+                  externalModelId: candidate.externalModelId,
+                  status: "failed",
+                  httpStatus: normErr.httpStatus,
+                  latencyMs,
+                  usage: normalizeUsageAndCost(null, candidate.pricingMetadata, "not_reported"),
+                  routeReason: `${effectiveSelection.routeReason}; failover_pre_token=${normErr.errorClass}`,
+                });
+                break;
+              }
             }
 
             const termStatus = firstTokenEmitted ? "interrupted" : "failed";
@@ -1225,17 +1386,125 @@ export class ProviderGateway {
                 clientRequestId: req.clientRequestId,
                 status: termStatus,
               });
+              idempotencyActive = false;
             }
 
             const gwErr = this.buildGatewayError(
               normErr,
               attempts,
-              "Provider stream failed."
+              leaseManager?.signal.aborted
+                ? "Execution slot lease lost during stream."
+                : "Provider stream failed."
             );
             terminalRecorded = true;
             yield { type: "error", requestId, error: gwErr.toInfo() };
             yield { type: "stream_end", requestId, terminalStatus: termStatus, attempts };
             return;
+          }
+
+          if (upstreamStreamCompleted) {
+            // P0-08: Post-completion persistence runs strictly outside the upstream retry/cooldown catch
+            attempts.push({
+              attemptIndex: attempts.length + 1,
+              workspaceModelId: candidate.workspaceModelId,
+              credentialId: candidate.credentialId,
+              providerKey: candidate.providerKey,
+              externalModelId: candidate.externalModelId,
+              outcome: "succeeded",
+              latencyMs: upstreamLatencyMs,
+              firstTokenEmitted: true,
+            });
+
+            const finalUsage = normalizeUsageAndCost(lastUsage, candidate.pricingMetadata);
+            const collectedToolCalls = Array.from(toolCallsByIndex.values()).sort(
+              (a, b) => a.index - b.index
+            );
+
+            try {
+              await recordCredentialSuccess(this.db, {
+                workspaceId: req.workspaceId,
+                userId: req.userId,
+                credentialId: candidate.credentialId,
+                rateLimitSnapshot,
+              });
+
+              await recordUsageEvent(this.db, {
+                workspaceId: req.workspaceId,
+                userId: req.userId,
+                projectId: req.projectId,
+                credentialId: candidate.credentialId,
+                workspaceModelId: candidate.workspaceModelId,
+                providerKey: candidate.providerKey,
+                externalModelId: candidate.externalModelId,
+                status: "completed",
+                httpStatus: 200,
+                latencyMs: upstreamLatencyMs,
+                usage: finalUsage,
+                routeReason: effectiveSelection.routeReason,
+              });
+
+              let persistedLinks: { userMessageId?: string; assistantMessageId?: string } = {};
+              if (req.onBeforeFinalizeCompleted) {
+                const hookRes = await req.onBeforeFinalizeCompleted({
+                  requestId,
+                  providerKey: candidate.providerKey,
+                  externalModelId: candidate.externalModelId,
+                  workspaceModelId: candidate.workspaceModelId,
+                  content: accumulatedText,
+                  usage: finalUsage,
+                  latencyMs: upstreamLatencyMs,
+                  routeSelection: effectiveSelection,
+                  toolCalls: collectedToolCalls,
+                });
+                if (hookRes) {
+                  persistedLinks = hookRes;
+                }
+              }
+
+              if (idempotencyActive && req.conversationId && req.clientRequestId) {
+                await finalizeIdempotentExecution(this.db, {
+                  workspaceId: req.workspaceId,
+                  userId: req.userId,
+                  conversationId: req.conversationId,
+                  clientRequestId: req.clientRequestId,
+                  status: "completed",
+                  userMessageId: persistedLinks.userMessageId,
+                  assistantMessageId: persistedLinks.assistantMessageId,
+                });
+                idempotencyActive = false;
+              }
+
+              terminalRecorded = true;
+              yield { type: "stream_end", requestId, terminalStatus: "completed", attempts };
+              return;
+            } catch (persistErr) {
+              if (idempotencyActive && req.conversationId && req.clientRequestId) {
+                await finalizeIdempotentExecution(this.db, {
+                  workspaceId: req.workspaceId,
+                  userId: req.userId,
+                  conversationId: req.conversationId,
+                  clientRequestId: req.clientRequestId,
+                  status: "failed",
+                }).catch(() => undefined);
+                idempotencyActive = false;
+              }
+              const gwErr = new GatewayError({
+                code: "PERSISTENCE_ERROR",
+                errorClass: "persistence_error",
+                httpStatus: 500,
+                providerKey: candidate.providerKey,
+                attempts,
+                message:
+                  persistErr instanceof Error
+                    ? `Provider completed, but persisting conversation state failed: ${persistErr.message}`
+                    : "Provider completed, but persisting conversation state failed.",
+                cause: persistErr,
+              });
+              terminalRecorded = true;
+              yield { type: "error", requestId, error: gwErr.toInfo() };
+              yield { type: "stream_end", requestId, terminalStatus: "failed", attempts };
+              return;
+            }
           }
         }
       }
@@ -1261,8 +1530,8 @@ export class ProviderGateway {
       yield { type: "error", requestId, error: gwErr.toInfo() };
       yield { type: "stream_end", requestId, terminalStatus: "failed", attempts };
     } finally {
-      if (renewTimer) {
-        clearInterval(renewTimer);
+      if (leaseManager) {
+        leaseManager.stop();
       }
 
       // Always record terminal cleanup if caller broke early out of the async iterator

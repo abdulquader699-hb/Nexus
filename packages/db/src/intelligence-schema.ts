@@ -313,6 +313,7 @@ export const chatIdempotencyRecords = pgTable(
     clientRequestId: uuid("client_request_id").notNull(),
     payloadHash: text("payload_hash").notNull(),
     status: text("status").notNull(),
+    streamSlotId: uuid("stream_slot_id"),
     userMessageId: uuid("user_message_id"),
     assistantMessageId: uuid("assistant_message_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

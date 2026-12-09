@@ -606,8 +606,8 @@ export function selectRoutingCandidates(params: {
         ];
       case "fast":
         return [
-          latency !== null ? 1 : 0,
-          latency !== null ? -latency : Number.NEGATIVE_INFINITY,
+          latency !== null && Number.isFinite(latency) ? 1 : 0,
+          latency !== null && Number.isFinite(latency) ? -latency : -1_000_000_000,
           isRoutePreferred,
           providerPrefScore,
           fallbackBonus,
@@ -633,8 +633,10 @@ export function selectRoutingCandidates(params: {
         ];
       case "cost_optimised":
         return [
-          costInfo.pricingKnown ? 1 : 0,
-          costInfo.pricingKnown ? -costInfo.blendedPerMillionUsd : Number.NEGATIVE_INFINITY,
+          costInfo.pricingKnown && Number.isFinite(costInfo.blendedPerMillionUsd) ? 1 : 0,
+          costInfo.pricingKnown && Number.isFinite(costInfo.blendedPerMillionUsd)
+            ? -costInfo.blendedPerMillionUsd
+            : -1_000_000_000,
           isRoutePreferred,
           providerPrefScore,
           fallbackBonus,
@@ -660,8 +662,11 @@ export function selectRoutingCandidates(params: {
     const sb = scoreTuple(b);
     const len = Math.max(sa.length, sb.length);
     for (let i = 0; i < len; i++) {
-      const diff = (sb[i] ?? 0) - (sa[i] ?? 0);
-      if (diff !== 0) return diff;
+      const rawA = sa[i] ?? 0;
+      const rawB = sb[i] ?? 0;
+      const va = Number.isFinite(rawA) ? rawA : -1_000_000_000;
+      const vb = Number.isFinite(rawB) ? rawB : -1_000_000_000;
+      if (va !== vb) return vb > va ? 1 : -1;
     }
     return a.workspaceModelId.localeCompare(b.workspaceModelId);
   });

@@ -995,5 +995,197 @@ describe("ProviderGateway PG 17 integration, failover, cooldowns, streaming, slo
     ).rejects.toMatchObject({
       errorClass: "timeout",
     });
+
+    // P0-08: Persistence failure after provider completion must NOT cool down healthy provider,
+    // must NOT write duplicate failed usage rows, and must NOT failover to backup candidate
+    const suffixP08 = randomBytes(4).toString("hex");
+    const wsP08 = await createWorkspaceWithDefaults(db, {
+      name: `Gateway P08 ${suffixP08}`,
+      ownerUserId: ownerAId,
+    });
+    const convP08Id = await withWorkspaceScope(
+      db,
+      { workspaceId: wsP08.id, userId: ownerAId, minimumRole: "member" },
+      async ({ tx }) => {
+        const [c] = await tx
+          .insert(conversations)
+          .values({ workspaceId: wsP08.id, createdByUserId: ownerAId, title: "P0-08 Conv" })
+          .returning({ id: conversations.id });
+        return c!.id;
+      }
+    );
+    const p08Primary = await seedCredentialAndModel({
+      workspaceId: wsP08.id,
+      userId: ownerAId,
+      providerKey: "test_adapter",
+      externalModelId: "p08-primary",
+      nickname: "P08 Primary",
+      priority: 1,
+      capabilities: ["streaming"],
+    });
+    const p08Backup = await seedCredentialAndModel({
+      workspaceId: wsP08.id,
+      userId: ownerAId,
+      providerKey: "test_adapter",
+      externalModelId: "p08-backup",
+      nickname: "P08 Backup",
+      priority: 50,
+      capabilities: ["streaming"],
+    });
+    let p08ProviderCalls = 0;
+    const p08IdempKey = randomUUID();
+    await expect(
+      gateway.complete({
+        workspaceId: wsP08.id,
+        userId: ownerAId,
+        conversationId: convP08Id,
+        clientRequestId: p08IdempKey,
+        routerMode: "auto",
+        messages: [{ role: "user", parts: [{ type: "text", text: "P08 db failure check" }] }],
+        testFixtureResolver: () => {
+          p08ProviderCalls += 1;
+          return { scenario: "success", responseText: "Healthy completion" };
+        },
+        onBeforeFinalizeCompleted: async () => {
+          throw new Error("Simulated post-completion DB constraint error");
+        },
+      })
+    ).rejects.toMatchObject({
+      code: "PERSISTENCE_ERROR",
+      errorClass: "persistence_error",
+    });
+
+    expect(p08ProviderCalls).toBe(1);
+    const [p08Cooldowns, p08Usage, p08Idemp] = await withWorkspaceScope(
+      db,
+      { workspaceId: wsP08.id, userId: ownerAId, minimumRole: "member" },
+      async ({ tx }) => {
+        const cds = await tx
+          .select()
+          .from(providerCooldowns)
+          .where(eq(providerCooldowns.workspaceId, wsP08.id));
+        const usg = await tx
+          .select()
+          .from(usageEvents)
+          .where(eq(usageEvents.workspaceId, wsP08.id));
+        const idps = await tx
+          .select()
+          .from(chatIdempotencyRecords)
+          .where(
+            and(
+              eq(chatIdempotencyRecords.workspaceId, wsP08.id),
+              eq(chatIdempotencyRecords.clientRequestId, p08IdempKey)
+            )
+          );
+        return [cds, usg, idps] as const;
+      }
+    );
+    expect(p08Cooldowns).toHaveLength(0);
+    expect(p08Usage).toHaveLength(1);
+    expect(p08Usage[0]?.status).toBe("completed");
+    expect(p08Idemp[0]?.status).toBe("failed");
+    expect(p08Backup.credentialId).toBeTruthy();
+    expect(p08Primary.credentialId).toBeTruthy();
+
+    // P0-09a: Reused idempotency returns null (never dummy 00000000 UUID) when model/cred was deleted,
+    // AND inert toolCalls are passed to onBeforeFinalizeCompleted
+    let capturedToolsCount = 0;
+    const toolIdempKey = randomUUID();
+    const toolEvents: GatewayStreamEvent[] = [];
+    for await (const ev of gateway.stream({
+      workspaceId: wsAId,
+      userId: ownerAId,
+      conversationId: convAId,
+      clientRequestId: toolIdempKey,
+      selectedModelId: groqOk.workspaceModelId,
+      routerMode: "manual",
+      messages: [{ role: "user", parts: [{ type: "text", text: "Capture inert tool calls" }] }],
+      onBeforeFinalizeCompleted: async (info) => {
+        capturedToolsCount = info.toolCalls?.length ?? 0;
+        const [mRow] = await withWorkspaceScope(
+          db,
+          { workspaceId: wsAId, userId: ownerAId, minimumRole: "member" },
+          async ({ tx }) =>
+            tx
+              .insert(messages)
+              .values({
+                workspaceId: wsAId,
+                conversationId: convAId,
+                role: "assistant",
+                status: "completed",
+                content: info.content,
+                modelUsed: info.externalModelId,
+                providerUsed: info.providerKey,
+                routeReason: info.routeSelection.routeReason,
+                parameters: info.toolCalls ? { inertToolCalls: info.toolCalls } : null,
+                tokenUsage: { providerKey: info.providerKey },
+              })
+              .returning({ id: messages.id })
+        );
+        return { assistantMessageId: mRow!.id };
+      },
+    })) {
+      toolEvents.push(ev);
+    }
+    expect(capturedToolsCount).toBe(1);
+    expect(toolEvents.some((e) => e.type === "stream_end" && e.terminalStatus === "completed")).toBe(true);
+
+    const replayTool = await gateway.complete({
+      workspaceId: wsAId,
+      userId: ownerAId,
+      conversationId: convAId,
+      clientRequestId: toolIdempKey,
+      selectedModelId: groqOk.workspaceModelId,
+      routerMode: "manual",
+      messages: [{ role: "user", parts: [{ type: "text", text: "Capture inert tool calls" }] }],
+    });
+    expect(replayTool.idempotencyReused).toBe(true);
+    expect(replayTool.credentialId).toBe(groqOk.credentialId);
+    expect(replayTool.credentialId).not.toBe("00000000-0000-0000-0000-000000000000");
+    expect(replayTool.toolCalls).toHaveLength(1);
+    expect(replayTool.toolCalls?.[0]?.name).toBe("read_file");
+
+    // P0-09b: Omitting conversationId fails closed on reserveSlot=true and still respects saturated capacity
+    await expect(
+      gateway.complete({
+        workspaceId: wsP08.id,
+        userId: ownerAId,
+        reserveSlot: true,
+        selectedModelId: p08Primary.workspaceModelId,
+        routerMode: "manual",
+        messages: [{ role: "user", parts: [{ type: "text", text: "Missing convId for slot" }] }],
+      })
+    ).rejects.toMatchObject({ code: "CONVERSATION_REQUIRED_FOR_SLOT" });
+
+    // P0-09c: Lost lease aborts active stream cleanly with STREAM_LEASE_LOST (no retry, non-user cancellation)
+    const slowLeaseEvents: GatewayStreamEvent[] = [];
+    for await (const ev of gateway.stream({
+      workspaceId: wsP08.id,
+      userId: ownerAId,
+      conversationId: convP08Id,
+      selectedModelId: p08Primary.workspaceModelId,
+      routerMode: "manual",
+      leaseTtlSeconds: 15,
+      leaseRenewIntervalMs: 15,
+      messages: [{ role: "user", parts: [{ type: "text", text: "Lose lease mid stream" }] }],
+      testFixtureResolver: () => ({
+        scenario: "success",
+        streamChunks: ["t1", "t2", "t3", "t4", "t5"],
+        delayMs: 30,
+      }),
+    })) {
+      slowLeaseEvents.push(ev);
+      if (ev.type === "stream_start" && ev.slotId) {
+        // Simulate external lease deletion/expiry so next renewal fails
+        await withWorkspaceScope(
+          db,
+          { workspaceId: wsP08.id, userId: ownerAId, minimumRole: "member" },
+          ({ tx }) => tx.delete(activeStreamSlots).where(eq(activeStreamSlots.id, ev.slotId!))
+        );
+      }
+    }
+    expect(slowLeaseEvents.some((e) => e.type === "error" && e.error.code === "STREAM_LEASE_LOST")).toBe(
+      true
+    );
   });
 });

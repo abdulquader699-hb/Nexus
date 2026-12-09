@@ -6,6 +6,7 @@ import {
   conversations,
   messages,
   withWorkspaceScope,
+  workspaceModels,
   type NexusDatabase,
 } from "@nexus/db";
 import type { AdapterMessage } from "@nexus/provider-adapters";
@@ -17,6 +18,7 @@ import {
   GatewayIdempotencyConflictError,
   GatewayIdempotencyFailedError,
   GatewayIdempotencyInProgressError,
+  type GatewayInertToolCall,
   type IdempotencyPolicy,
 } from "./types.js";
 
@@ -78,7 +80,11 @@ export interface StoredAssistantMessageSnapshot {
   providerUsed: string | null;
   routeReason: string | null;
   tokenUsage: Record<string, unknown> | null;
+  parameters: Record<string, unknown> | null;
   latencyMs: number | null;
+  resolvedWorkspaceModelId: string | null;
+  resolvedCredentialId: string | null;
+  inertToolCalls: GatewayInertToolCall[];
 }
 
 export type BeginIdempotencyResult =
@@ -243,23 +249,28 @@ export async function beginIdempotentExecution(
       if (existing.status === "in_progress") {
         const ageMs = now.getTime() - existing.updatedAt.getTime();
         if (ageMs >= staleInProgressMs) {
-          const liveSlots = await tx
-            .select({ id: activeStreamSlots.id })
-            .from(activeStreamSlots)
-            .where(
-              and(
-                eq(activeStreamSlots.workspaceId, workspaceId),
-                eq(activeStreamSlots.userId, userId),
-                eq(activeStreamSlots.conversationId, params.conversationId),
-                gt(activeStreamSlots.expiresAt, now)
+          // Only block stale crash recovery if THIS record's own active stream slot is still live.
+          // A sibling request's slot in the same conversation must not block reclaiming this key.
+          let ownSlotStillLive = false;
+          if (existing.streamSlotId) {
+            const liveSlots = await tx
+              .select({ id: activeStreamSlots.id })
+              .from(activeStreamSlots)
+              .where(
+                and(
+                  eq(activeStreamSlots.workspaceId, workspaceId),
+                  eq(activeStreamSlots.id, existing.streamSlotId),
+                  gt(activeStreamSlots.expiresAt, now)
+                )
               )
-            )
-            .limit(1);
+              .limit(1);
+            ownSlotStillLive = liveSlots.length > 0;
+          }
 
-          if (liveSlots.length === 0) {
+          if (!ownSlotStillLive) {
             await tx
               .update(chatIdempotencyRecords)
-              .set({ status: "in_progress", updatedAt: now })
+              .set({ status: "in_progress", streamSlotId: null, updatedAt: now })
               .where(eq(chatIdempotencyRecords.id, existing.id));
             return {
               kind: "proceed",
@@ -285,7 +296,7 @@ export async function beginIdempotentExecution(
         if (allowFailedKeyRecovery && !existing.assistantMessageId) {
           await tx
             .update(chatIdempotencyRecords)
-            .set({ status: "in_progress", updatedAt: now })
+            .set({ status: "in_progress", streamSlotId: null, updatedAt: now })
             .where(eq(chatIdempotencyRecords.id, existing.id));
           return {
             kind: "proceed",
@@ -310,6 +321,7 @@ export async function beginIdempotentExecution(
             providerUsed: messages.providerUsed,
             routeReason: messages.routeReason,
             tokenUsage: messages.tokenUsage,
+            parameters: messages.parameters,
             latencyMs: messages.latencyMs,
           })
           .from(messages)
@@ -322,7 +334,36 @@ export async function beginIdempotentExecution(
           )
           .limit(1);
         if (msg) {
-          assistantMessage = msg;
+          let resolvedWorkspaceModelId: string | null = null;
+          let resolvedCredentialId: string | null = null;
+          if (msg.providerUsed && msg.modelUsed) {
+            const [wm] = await tx
+              .select({ id: workspaceModels.id, credentialId: workspaceModels.credentialId })
+              .from(workspaceModels)
+              .where(
+                and(
+                  eq(workspaceModels.workspaceId, workspaceId),
+                  eq(workspaceModels.providerKey, msg.providerUsed),
+                  eq(workspaceModels.externalModelId, msg.modelUsed)
+                )
+              )
+              .limit(1);
+            if (wm) {
+              resolvedWorkspaceModelId = wm.id;
+              resolvedCredentialId = wm.credentialId;
+            }
+          }
+          const rawParams = msg.parameters as Record<string, unknown> | null;
+          const rawTools = Array.isArray(rawParams?.inertToolCalls)
+            ? (rawParams.inertToolCalls as GatewayInertToolCall[])
+            : [];
+          assistantMessage = {
+            ...msg,
+            parameters: rawParams,
+            resolvedWorkspaceModelId,
+            resolvedCredentialId,
+            inertToolCalls: rawTools,
+          };
         }
       }
 
@@ -332,6 +373,32 @@ export async function beginIdempotentExecution(
         status: "completed",
         assistantMessage,
       };
+    }
+  );
+}
+
+export async function attachStreamSlotToIdempotency(
+  db: NexusDatabase,
+  params: {
+    workspaceId: string;
+    userId: string;
+    recordId: string;
+    streamSlotId: string;
+  }
+): Promise<void> {
+  await withWorkspaceScope(
+    db,
+    { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
+    async ({ tx, workspaceId }) => {
+      await tx
+        .update(chatIdempotencyRecords)
+        .set({ streamSlotId: params.streamSlotId, updatedAt: new Date() })
+        .where(
+          and(
+            eq(chatIdempotencyRecords.workspaceId, workspaceId),
+            eq(chatIdempotencyRecords.id, params.recordId)
+          )
+        );
     }
   );
 }
@@ -438,6 +505,7 @@ export async function finalizeIdempotentExecution(
         .update(chatIdempotencyRecords)
         .set({
           status: params.status,
+          streamSlotId: null,
           ...(params.userMessageId ? { userMessageId: params.userMessageId } : {}),
           ...(params.assistantMessageId ? { assistantMessageId: params.assistantMessageId } : {}),
           updatedAt: new Date(),

@@ -401,6 +401,7 @@ async function persistTurnOutcome(
     failureCode?: string | null;
     failureReason?: string | null;
     parameters?: Record<string, unknown>;
+    toolCalls?: Array<{ index: number; id?: string; name?: string; argumentsText: string }>;
   }
 ): Promise<{
   userMessage: z.infer<typeof MessageDtoSchema> | null;
@@ -477,6 +478,10 @@ async function persistTurnOutcome(
         : [];
 
       const assistantMsgId = randomUUID();
+      const persistedParameters =
+        params.toolCalls && params.toolCalls.length > 0
+          ? { ...(params.parameters ?? {}), inertToolCalls: params.toolCalls }
+          : (params.parameters ?? null);
       const [insertedAssistant] = await tx
         .insert(messages)
         .values({
@@ -491,7 +496,7 @@ async function persistTurnOutcome(
           modelUsed: params.externalModelId,
           providerUsed: params.providerKey,
           routeReason: params.routeReason,
-          parameters: params.parameters ?? null,
+          parameters: persistedParameters,
           tokenUsage: params.usage
             ? {
                 promptTokens: params.usage.promptTokens,
@@ -1004,6 +1009,7 @@ export function registerConversationAndUsageRoutes(
             usage: info.usage,
             latencyMs: info.latencyMs,
             parameters: request.body.parameters,
+            toolCalls: info.toolCalls,
           });
           persistedHolder.outcome = outcome;
           return {
@@ -1134,6 +1140,10 @@ export function registerConversationAndUsageRoutes(
 
       let completedPersisted = false;
       let streamedText = "";
+      const streamedToolCalls = new Map<
+        number,
+        { index: number; id?: string; name?: string; argumentsText: string }
+      >();
       let lastUsage: GatewayNormalizedUsage | undefined;
       let activeProviderKey: string | null = null;
       let activeExternalModelId: string | null = null;
@@ -1169,7 +1179,6 @@ export function registerConversationAndUsageRoutes(
         },
         testFixtureResolver: ctx.testFixtureResolver,
         onBeforeFinalizeCompleted: async (info) => {
-          completedPersisted = true;
           const saved = await persistTurnOutcome(ctx, {
             workspaceId: request.params.workspaceId,
             userId: sess.user.id,
@@ -1183,7 +1192,9 @@ export function registerConversationAndUsageRoutes(
             usage: info.usage,
             latencyMs: info.latencyMs,
             parameters: request.body.parameters,
+            toolCalls: info.toolCalls,
           });
+          completedPersisted = true;
           return {
             userMessageId: saved.userMessage?.id,
             assistantMessageId: saved.assistantMessage.id,
@@ -1213,6 +1224,15 @@ export function registerConversationAndUsageRoutes(
             activeRouteReason = ev.routeSelection.routeReason;
           } else if (ev.type === "text_delta") {
             streamedText += ev.delta;
+          } else if (ev.type === "tool_call_delta") {
+            const prev = streamedToolCalls.get(ev.index) ?? {
+              index: ev.index,
+              argumentsText: "",
+            };
+            if (ev.id) prev.id = ev.id;
+            if (ev.name) prev.name = ev.name;
+            if (ev.argumentsDelta) prev.argumentsText += ev.argumentsDelta;
+            streamedToolCalls.set(ev.index, prev);
           } else if (ev.type === "usage") {
             lastUsage = ev.usage;
           } else if (ev.type === "provider_done") {
@@ -1227,8 +1247,13 @@ export function registerConversationAndUsageRoutes(
             if (
               !completedPersisted &&
               ev.terminalStatus !== "completed" &&
-              (streamedText.length > 0 || prepared.shouldInsertUserMessage)
+              (streamedText.length > 0 ||
+                streamedToolCalls.size > 0 ||
+                prepared.shouldInsertUserMessage)
             ) {
+              const inertTools = Array.from(streamedToolCalls.values()).sort(
+                (a, b) => a.index - b.index
+              );
               await persistTurnOutcome(ctx, {
                 workspaceId: request.params.workspaceId,
                 userId: sess.user.id,
@@ -1244,6 +1269,7 @@ export function registerConversationAndUsageRoutes(
                 failureCode: lastErrorCode,
                 failureReason: lastErrorMessage,
                 parameters: request.body.parameters,
+                toolCalls: inertTools,
               }).catch(() => undefined);
             }
           }
