@@ -12,7 +12,9 @@
 | `next` | `16.5.1` | MIT | Permissive; free commercial use | Active (Vercel); medium-heavy build | Yes | Core web app (`apps/web`) | Requires TS >=6/7; verify Turbopack + Tailwind v4 |
 | `react` / `react-dom` | `19.3.1` | MIT | Permissive | Active (Meta) | Yes | Core UI runtime | Compatible with R3F `9.8.2` (`>=19 <19.4`) |
 | `typescript` | `6.0.3` (latest `7.0.2`) | Apache-2.0 | Permissive | Active (Microsoft) | Yes | Language & typecheck | **Pin `6.0.3`** initially because `typescript-eslint@8.75.0` caps at `<6.1.0` |
-| `fastify` | `5.12.8` | MIT | Permissive | Active; low overhead | Yes | Core API (`apps/api`) | Pair with `@fastify/cors`, `@fastify/rate-limit`, `@fastify/websocket`, `@fastify/swagger` |
+| `fastify` | `5.12.8` | MIT | Permissive | Active; low overhead | Yes | Core API (`apps/api`) | Pair with `@fastify/cors`, `@fastify/rate-limit`, `@fastify/websocket@11.3.8`, `@fastify/swagger` |
+| `ws` / `@types/ws` | `8.23.2` / `8.18.2` | MIT / MIT | Permissive | Active; lightweight | Yes | `apps/companion` outbound WSS & `apps/api` tests | Verified Stage 3.1 on Node `v24.15.0` |
+| `node-pty` | `1.1.0` | MIT | Permissive | Active; ships `node-addon-api` prebuilds | Yes (Win11 ConPTY prebuilds) | `apps/companion` PTY foundation | Verified Stage 3.1 prebuild load + `powershell.exe` spawn on Node `v24.15.0` (ABI `137`) without MSVC Build Tools |
 | `zod` | `4.6.7` | MIT | Permissive | Active; lightweight | Yes | Shared schemas & validation | Compatible with `fastify-type-provider-zod@7.0.0`, `drizzle-zod@0.8.3`, MCP SDK `1.32.2` |
 | `drizzle-orm` / `drizzle-kit` | `0.45.4` / `0.31.11` | Apache-2.0 / MIT | Permissive | Active; zero native deps | Yes | Database ORM & migrations | Requires `moduleResolution: "bundler"` or `"nodenext"` |
 | `pg` | `8.23.1` | MIT | Permissive | Active; pure JS + optional native | Yes | PostgreSQL driver | Works natively on Windows |

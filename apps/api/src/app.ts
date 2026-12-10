@@ -5,6 +5,7 @@ import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import swagger from "@fastify/swagger";
 import swaggerUi from "@fastify/swagger-ui";
+import websocket from "@fastify/websocket";
 import {
   jsonSchemaTransform,
   serializerCompiler,
@@ -71,6 +72,8 @@ import { registerCredentialRoutes } from "./intelligence/credentials-routes.js";
 import { registerModelsAndRoutingRoutes } from "./intelligence/models-routes.js";
 import { registerLifecycleRoutes } from "./lifecycle-routes.js";
 import { registerMembershipRoutes } from "./membership-routes.js";
+import { CompanionHub } from "./companion-hub.js";
+import { registerCompanionRoutes } from "./companion-routes.js";
 import {
   assertPlatformAdminAndAudit,
   isPlatformAdminAuthorized,
@@ -191,6 +194,10 @@ export async function buildApp({
   await app.register(rateLimit, {
     max: 120,
     timeWindow: "1 minute",
+  });
+
+  await app.register(websocket, {
+    options: { maxPayload: 2 * 1024 * 1024 },
   });
 
   await app.register(swagger, {
@@ -1317,6 +1324,8 @@ export async function buildApp({
     testConnectionFixtureResolver,
   });
 
+  const companionHub = new CompanionHub(db);
+
   registerCredentialRoutes(app, intelligenceCtx);
   registerModelsAndRoutingRoutes(app, intelligenceCtx);
   registerAttachmentRoutes(app, intelligenceCtx);
@@ -1324,7 +1333,18 @@ export async function buildApp({
   registerMembershipRoutes(app, {
     db,
     attachmentStorage: intelligenceCtx.attachmentStorage,
+    onMemberRemoved: (workspaceId, targetUserId) => {
+      companionHub.disconnectUserDevicesInWorkspace(workspaceId, targetUserId);
+    },
     requireSession,
+  });
+  registerCompanionRoutes(app, {
+    db,
+    requireSession,
+    hub: companionHub,
+  });
+  app.addHook("onClose", async () => {
+    companionHub.closeAll();
   });
   registerPlatformPolicyRoutes(app, {
     db,

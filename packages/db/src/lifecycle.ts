@@ -5,6 +5,7 @@ import {
   type FileDeletionLedger,
 } from "@nexus/security";
 import type { NexusDatabase } from "./client.js";
+import { companionDevices, companionPairings } from "./companion-schema.js";
 import {
   attachmentPurgeQueue,
   conversations,
@@ -344,6 +345,24 @@ export async function removeWorkspaceMember(
         )
       )
       .returning({ id: providerCredentials.id });
+
+    // Clean personal Companion pairings & devices owned by removed member in this workspace
+    await tx
+      .delete(companionPairings)
+      .where(
+        and(
+          eq(companionPairings.workspaceId, params.workspaceId),
+          eq(companionPairings.userId, params.targetUserId)
+        )
+      );
+    await tx
+      .delete(companionDevices)
+      .where(
+        and(
+          eq(companionDevices.workspaceId, params.workspaceId),
+          eq(companionDevices.userId, params.targetUserId)
+        )
+      );
 
     // Remove membership row and log audit under actorUserId scope
     await tx.delete(workspaceMembers).where(eq(workspaceMembers.id, target.id));

@@ -95,7 +95,7 @@ describe("shared-types schemas", () => {
     expect(phaseMap.home).toEqual({ phase: 1, implemented: true });
     expect(phaseMap.intelligence).toEqual({ phase: 2, implemented: true });
     expect(phaseMap.development).toEqual({ phase: 3, implemented: false });
-    expect(phaseMap.companion).toEqual({ phase: 3, implemented: false });
+    expect(phaseMap.companion).toEqual({ phase: 3, implemented: true });
     expect(phaseMap.agents).toEqual({ phase: 4, implemented: false });
     expect(phaseMap.knowledge).toEqual({ phase: 5, implemented: false });
     expect(phaseMap.library).toEqual({ phase: 5, implemented: false });

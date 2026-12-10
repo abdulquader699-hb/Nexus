@@ -5,6 +5,8 @@ packages:
 allowBuilds:
   esbuild: true
   sharp: true
+  node-pty: false
 minimumReleaseAgeExclude:
   - "@fastify/swagger@9.9.6"
   - lucide-react@1.89.0
+  - ws@8.23.2

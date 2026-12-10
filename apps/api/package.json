@@ -17,8 +17,10 @@
     "@fastify/rate-limit": "11.3.0",
     "@fastify/swagger": "9.9.6",
     "@fastify/swagger-ui": "6.1.5",
+    "@fastify/websocket": "11.3.8",
     "@nexus/db": "workspace:*",
     "@nexus/design-tokens": "workspace:*",
+    "@nexus/execution-policy": "workspace:*",
     "@nexus/model-registry": "workspace:*",
     "@nexus/provider-adapters": "workspace:*",
     "@nexus/provider-gateway": "workspace:*",
@@ -32,10 +34,13 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@nexus/companion": "workspace:*",
     "@types/node": "24.10.1",
     "@types/pg": "^8.11.11",
+    "@types/ws": "8.18.2",
     "tsx": "4.23.15",
     "typescript": "6.0.3",
-    "vitest": "5.1.2"
+    "vitest": "5.1.2",
+    "ws": "8.23.2"
   }
 }

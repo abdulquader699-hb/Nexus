@@ -86,11 +86,27 @@ export const CompanionDeviceSummarySchema = z.object({
   osPlatform: z.enum(["win32", "linux", "darwin"]),
   keyFingerprint: z.string(),
   status: CompanionDeviceStatusSchema,
+  isConnected: z.boolean().optional(),
   lastSeenAt: z.string().nullable(),
   revokedAt: z.string().nullable(),
   createdAt: z.string(),
 });
 export type CompanionDeviceSummaryDto = z.infer<typeof CompanionDeviceSummarySchema>;
+
+export const CompanionPairingSummarySchema = z.object({
+  id: z.string().uuid(),
+  workspaceId: z.string().uuid(),
+  userId: z.string(),
+  sasCode: z.string(),
+  deviceName: z.string().nullable(),
+  osPlatform: z.enum(["win32", "linux", "darwin"]).nullable(),
+  keyFingerprint: z.string().nullable(),
+  status: z.enum(["pending", "awaiting_confirm", "confirmed", "expired", "revoked"]),
+  expiresAt: z.string(),
+  confirmedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type CompanionPairingSummaryDto = z.infer<typeof CompanionPairingSummarySchema>;
 
 export const ProjectLocalBindingSummarySchema = z.object({
   id: z.string().uuid(),

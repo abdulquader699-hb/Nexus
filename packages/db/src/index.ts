@@ -1,5 +1,6 @@
 export * from "./schema.js";
 export * from "./intelligence-schema.js";
+export * from "./companion-schema.js";
 export * from "./client.js";
 export * from "./tenant.js";
 export * from "./stream-locks.js";

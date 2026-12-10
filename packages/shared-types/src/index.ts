@@ -146,7 +146,7 @@ export const NEXUS_NAV_ITEMS: readonly NavItemDefinition[] = [
   { id: "analytics", label: "Analytics", href: "/app/analytics", group: "main", availableInPhase: 10, implemented: false },
   { id: "settings", label: "Settings", href: "/app/settings", group: "bottom", availableInPhase: 1, implemented: true },
   { id: "help", label: "Help & Docs", href: "/app/help", group: "bottom", availableInPhase: 1, implemented: true },
-  { id: "companion", label: "Companion", href: "/app/companion", group: "bottom", availableInPhase: 3, implemented: false },
+  { id: "companion", label: "Companion", href: "/app/companion", group: "bottom", availableInPhase: 3, implemented: true },
 ];
 
 export const WorkspaceMemberSummarySchema = z.object({

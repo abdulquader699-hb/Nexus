@@ -87,6 +87,13 @@ export default defineConfig({
           include: ["src/**/*.test.ts"],
         },
       },
+      {
+        test: {
+          name: "companion",
+          root: "./apps/companion",
+          include: ["src/**/*.test.ts"],
+        },
+      },
     ],
   },
 });

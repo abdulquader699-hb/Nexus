@@ -47,12 +47,13 @@ export function registerMembershipRoutes(
   deps: {
     db: NexusDatabase;
     attachmentStorage: AttachmentStorage;
+    onMemberRemoved?: (workspaceId: string, targetUserId: string) => void;
     requireSession: (
       request: FastifyRequest
     ) => Promise<{ user: { id: string; name: string; email: string } }>;
   }
 ): void {
-  const { db, attachmentStorage, requireSession } = deps;
+  const { db, attachmentStorage, onMemberRemoved, requireSession } = deps;
   const typed = app.withTypeProvider<ZodTypeProvider>();
 
   typed.get(
@@ -683,6 +684,7 @@ export function registerMembershipRoutes(
           () => undefined
         );
       }
+      onMemberRemoved?.(request.params.workspaceId, request.params.memberUserId);
       return result;
     }
   );
