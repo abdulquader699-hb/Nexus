@@ -1446,15 +1446,86 @@ describe("ProviderGateway PG 17 integration, failover, cooldowns, streaming, slo
     expect(suspendedPol?.isSuspended).toBe(true);
     expect(suspendedPol?.suspensionReason).toContain("daily platform request limit");
 
-    // Verify usage_events attributed to credentialOwnership = 'platform' & never store secret
+    // Verify usage_events attributed to credentialOwnership = 'platform' & never store secret;
+    // pre-dispatch 429 policy rejections do not create spurious usage_events failure rows
     const platUsage = await withWorkspaceScope(
       db,
       { workspaceId: platWs.id, userId: ownerAId, minimumRole: "member" },
       ({ tx }) => tx.select().from(usageEvents).where(eq(usageEvents.workspaceId, platWs.id))
     );
+    expect(platUsage).toHaveLength(2);
     expect(platUsage.filter((u) => u.status === "completed")).toHaveLength(2);
-    expect(platUsage.some((u) => u.status === "failed" && u.httpStatus === 429)).toBe(true);
     expect(platUsage.every((u) => u.credentialOwnership === "platform" && u.credentialId === null)).toBe(true);
     expect(JSON.stringify(platUsage)).not.toContain("plat-nvapi-secret-xyz");
+
+    // 4. Concurrency race test: unsuspend + keep dailyRequestLimit=4 (2 already used -> only 2 more slots left);
+    // fire 4 simultaneous requests and verify strictly 2 dispatch upstream and 2 reject with 429
+    await withWorkspaceScope(
+      db,
+      { workspaceId: platWs.id, userId: ownerAId, minimumRole: "owner" },
+      async ({ tx }) => {
+        await tx.execute(sql`SELECT set_config('app.platform_admin_write', 'true', true)`);
+        await tx
+          .update(workspacePlatformPolicies)
+          .set({
+            isSuspended: false,
+            suspensionReason: null,
+            suspendedAt: null,
+            dailyRequestLimit: 4,
+            monthlyRequestLimit: 20,
+            perUserDailyRequestLimit: 10,
+          })
+          .where(eq(workspacePlatformPolicies.workspaceId, platWs.id));
+      }
+    );
+
+    const burstOutcomes = await Promise.allSettled(
+      Array.from({ length: 4 }, (_, idx) =>
+        platGw.complete({
+          workspaceId: platWs.id,
+          userId: ownerAId,
+          platformCatalogModelId: nvidiaCat!.id,
+          platformEnv: fakePlatEnv,
+          routerMode: "manual",
+          messages: [{ role: "user", parts: [{ type: "text", text: `Burst ${idx}` }] }],
+        })
+      )
+    );
+    const burstFulfilled = burstOutcomes.filter((r) => r.status === "fulfilled");
+    const burstRejected = burstOutcomes.filter((r) => r.status === "rejected");
+    expect(burstFulfilled).toHaveLength(2);
+    expect(burstRejected).toHaveLength(2);
+    expect(upstreamCalls).toBe(4);
+
+    // 5. Setting monthlySpendCapUsd on an unknown-pricing platform model fails closed (never treated as $0)
+    await withWorkspaceScope(
+      db,
+      { workspaceId: platWs.id, userId: ownerAId, minimumRole: "owner" },
+      async ({ tx }) => {
+        await tx.execute(sql`SELECT set_config('app.platform_admin_write', 'true', true)`);
+        await tx
+          .update(workspacePlatformPolicies)
+          .set({
+            isSuspended: false,
+            suspensionReason: null,
+            suspendedAt: null,
+            dailyRequestLimit: 20,
+            monthlySpendCapUsd: "5.000000",
+          })
+          .where(eq(workspacePlatformPolicies.workspaceId, platWs.id));
+      }
+    );
+
+    await expect(
+      platGw.complete({
+        workspaceId: platWs.id,
+        userId: ownerAId,
+        platformCatalogModelId: nvidiaCat!.id,
+        platformEnv: fakePlatEnv,
+        routerMode: "manual",
+        messages: [{ role: "user", parts: [{ type: "text", text: "Spend cap check" }] }],
+      })
+    ).rejects.toMatchObject({ code: "PLATFORM_SPEND_CAP_REQUIRES_VERIFIED_PRICING" });
+    expect(upstreamCalls).toBe(4);
   });
 });

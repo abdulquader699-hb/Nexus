@@ -52,7 +52,11 @@ import {
   type GatewayStreamEvent,
   type RoutingPreferences,
 } from "./types.js";
-import { normalizeUsageAndCost, recordUsageEvent } from "./usage-cost.js";
+import {
+  extractVerifiedPricingRates,
+  normalizeUsageAndCost,
+  recordUsageEvent,
+} from "./usage-cost.js";
 
 export interface ProviderGatewayOptions {
   db: NexusDatabase;
@@ -314,16 +318,10 @@ export class ProviderGateway {
 
   private async resolveCandidateExecutionCredentials(
     req: GatewayExecutionRequest,
-    candidate: GatewayCandidateModel
-  ): Promise<{ apiKey: string | undefined; baseUrl: string | null }> {
+    candidate: GatewayCandidateModel,
+    routeReason: string
+  ): Promise<{ apiKey: string | undefined; baseUrl: string | null; platformReservationId?: string }> {
     if (candidate.credentialOwnership === "platform") {
-      await checkAndEnforcePlatformQuotaBeforeDispatch(this.db, {
-        workspaceId: req.workspaceId,
-        userId: req.userId,
-        providerKey: candidate.providerKey,
-        externalModelId: candidate.externalModelId,
-        now: this.now(),
-      });
       const platformKey = resolvePlatformApiKeyForProvider(
         candidate.providerKey,
         req.platformEnv ?? process.env
@@ -337,7 +335,17 @@ export class ProviderGateway {
           message: "Platform-managed API key is unavailable on server.",
         });
       }
-      return { apiKey: platformKey, baseUrl: null };
+      const { reservationId } = await checkAndEnforcePlatformQuotaBeforeDispatch(this.db, {
+        workspaceId: req.workspaceId,
+        userId: req.userId,
+        projectId: req.projectId,
+        providerKey: candidate.providerKey,
+        externalModelId: candidate.externalModelId,
+        hasVerifiedPricing: extractVerifiedPricingRates(candidate.pricingMetadata) !== null,
+        routeReason,
+        now: this.now(),
+      });
+      return { apiKey: platformKey, baseUrl: null, platformReservationId: reservationId };
     }
     return resolveDecryptedCredentialForCall(this.db, this.getCipher(), {
       workspaceId: req.workspaceId,
@@ -570,6 +578,8 @@ export class ProviderGateway {
 
           const startedMs = this.now().getTime();
           let decryptedSecret: string | undefined;
+          let platformReservationId: string | undefined;
+          let upstreamDispatched = false;
           let timeoutSignal: AbortSignal | undefined;
           let upstreamResult: {
             response: Awaited<ReturnType<ReturnType<AdapterRegistry["get"]>["complete"]>>;
@@ -577,8 +587,13 @@ export class ProviderGateway {
           } | null = null;
 
           try {
-            const cred = await this.resolveCandidateExecutionCredentials(req, candidate);
+            const cred = await this.resolveCandidateExecutionCredentials(
+              req,
+              candidate,
+              selection.routeReason
+            );
             decryptedSecret = cred.apiKey;
+            platformReservationId = cred.platformReservationId;
 
             timeoutSignal = AbortSignal.timeout(remainingMs);
             const combinedSignal = this.buildCombinedAbortSignal([
@@ -587,6 +602,7 @@ export class ProviderGateway {
               leaseManager?.signal,
             ]);
 
+            upstreamDispatched = true;
             const response = await adapter.complete(
               {
                 externalModelId: candidate.externalModelId,
@@ -660,7 +676,27 @@ export class ProviderGateway {
                 });
               }
 
+              if (upstreamDispatched || platformReservationId) {
+                await recordUsageEvent(this.db, {
+                  existingUsageEventId: platformReservationId,
+                  workspaceId: req.workspaceId,
+                  userId: req.userId,
+                  projectId: req.projectId,
+                  credentialId: candidate.credentialId,
+                  credentialOwnership: candidate.credentialOwnership ?? "workspace",
+                  workspaceModelId: candidate.workspaceModelId,
+                  providerKey: candidate.providerKey,
+                  externalModelId: candidate.externalModelId,
+                  status: "failed",
+                  httpStatus: normErr.httpStatus,
+                  latencyMs,
+                  usage: normalizeUsageAndCost(null, candidate.pricingMetadata, "not_reported"),
+                  routeReason: `${selection.routeReason}; error=${normErr.errorClass}`,
+                });
+              }
+            } else if (platformReservationId) {
               await recordUsageEvent(this.db, {
+                existingUsageEventId: platformReservationId,
                 workspaceId: req.workspaceId,
                 userId: req.userId,
                 projectId: req.projectId,
@@ -669,12 +705,12 @@ export class ProviderGateway {
                 workspaceModelId: candidate.workspaceModelId,
                 providerKey: candidate.providerKey,
                 externalModelId: candidate.externalModelId,
-                status: "failed",
+                status: normErr.errorClass === "cancelled" ? "cancelled" : "interrupted",
                 httpStatus: normErr.httpStatus,
                 latencyMs,
                 usage: normalizeUsageAndCost(null, candidate.pricingMetadata, "not_reported"),
-                routeReason: `${selection.routeReason}; error=${normErr.errorClass}`,
-              });
+                routeReason: `${selection.routeReason}; ${normErr.errorClass}`,
+              }).catch(() => undefined);
             }
 
             if (leaseManager?.signal.aborted) {
@@ -798,6 +834,7 @@ export class ProviderGateway {
             }
 
             await recordUsageEvent(this.db, {
+              existingUsageEventId: platformReservationId,
               workspaceId: req.workspaceId,
               userId: req.userId,
               projectId: req.projectId,
@@ -1058,6 +1095,7 @@ export class ProviderGateway {
     let terminalRecorded = false;
     let activeCandidateForCleanup: GatewayCandidateModel | null = null;
     let activeRouteReasonForCleanup = "stream_cancelled";
+    let activePlatformReservationIdForCleanup: string | undefined = undefined;
 
     try {
       let resolved: Awaited<ReturnType<ProviderGateway["resolveRoute"]>>;
@@ -1155,11 +1193,19 @@ export class ProviderGateway {
           let decryptedSecret: string | undefined;
           let timeoutSignal: AbortSignal | undefined;
           let upstreamStreamCompleted = false;
+          let upstreamDispatched = false;
+          let platformReservationId: string | undefined;
           let upstreamLatencyMs = 0;
 
           try {
-            const cred = await this.resolveCandidateExecutionCredentials(req, candidate);
+            const cred = await this.resolveCandidateExecutionCredentials(
+              req,
+              candidate,
+              effectiveSelection.routeReason
+            );
             decryptedSecret = cred.apiKey;
+            platformReservationId = cred.platformReservationId;
+            activePlatformReservationIdForCleanup = platformReservationId;
 
             timeoutSignal = AbortSignal.timeout(remainingMs);
             const streamLimitController = new AbortController();
@@ -1185,6 +1231,7 @@ export class ProviderGateway {
             let accumulatedTextBytes = 0;
             let accumulatedToolArgsBytes = 0;
 
+            upstreamDispatched = true;
             const stream = adapter.streamComplete(
               {
                 externalModelId: candidate.externalModelId,
@@ -1375,21 +1422,25 @@ export class ProviderGateway {
 
             if (normErr.errorClass === "cancelled") {
               const cancelStatus = firstTokenEmitted ? "interrupted" : "cancelled";
-              await recordUsageEvent(this.db, {
-                workspaceId: req.workspaceId,
-                userId: req.userId,
-                projectId: req.projectId,
-                credentialId: candidate.credentialId,
-                credentialOwnership: candidate.credentialOwnership ?? "workspace",
-                workspaceModelId: candidate.workspaceModelId,
-                providerKey: candidate.providerKey,
-                externalModelId: candidate.externalModelId,
-                status: cancelStatus,
-                httpStatus: normErr.httpStatus,
-                latencyMs,
-                usage: normalizeUsageAndCost(lastUsage, candidate.pricingMetadata),
-                routeReason: `${effectiveSelection.routeReason}; cancelled`,
-              });
+              if (upstreamDispatched || platformReservationId) {
+                await recordUsageEvent(this.db, {
+                  existingUsageEventId: platformReservationId,
+                  workspaceId: req.workspaceId,
+                  userId: req.userId,
+                  projectId: req.projectId,
+                  credentialId: candidate.credentialId,
+                  credentialOwnership: candidate.credentialOwnership ?? "workspace",
+                  workspaceModelId: candidate.workspaceModelId,
+                  providerKey: candidate.providerKey,
+                  externalModelId: candidate.externalModelId,
+                  status: cancelStatus,
+                  httpStatus: normErr.httpStatus,
+                  latencyMs,
+                  usage: normalizeUsageAndCost(lastUsage, candidate.pricingMetadata),
+                  routeReason: `${effectiveSelection.routeReason}; cancelled`,
+                });
+              }
+              activePlatformReservationIdForCleanup = undefined;
 
               if (idempotencyActive && req.conversationId && req.clientRequestId) {
                 await finalizeIdempotentExecution(this.db, {
@@ -1421,6 +1472,25 @@ export class ProviderGateway {
               });
 
               if (decision.action === "retry_same") {
+                if (upstreamDispatched || platformReservationId) {
+                  await recordUsageEvent(this.db, {
+                    existingUsageEventId: platformReservationId,
+                    workspaceId: req.workspaceId,
+                    userId: req.userId,
+                    projectId: req.projectId,
+                    credentialId: candidate.credentialId,
+                    credentialOwnership: candidate.credentialOwnership ?? "workspace",
+                    workspaceModelId: candidate.workspaceModelId,
+                    providerKey: candidate.providerKey,
+                    externalModelId: candidate.externalModelId,
+                    status: "failed",
+                    httpStatus: normErr.httpStatus,
+                    latencyMs,
+                    usage: normalizeUsageAndCost(null, candidate.pricingMetadata, "not_reported"),
+                    routeReason: `${effectiveSelection.routeReason}; retry_same=${normErr.errorClass}`,
+                  });
+                }
+                activePlatformReservationIdForCleanup = undefined;
                 try {
                   await this.sleepFn(decision.delayMs, req.abortSignal);
                   continue;
@@ -1451,41 +1521,49 @@ export class ProviderGateway {
               }
 
               if (decision.action === "failover_next") {
-                await recordUsageEvent(this.db, {
-                  workspaceId: req.workspaceId,
-                  userId: req.userId,
-                  projectId: req.projectId,
-                  credentialId: candidate.credentialId,
-                  credentialOwnership: candidate.credentialOwnership ?? "workspace",
-                  workspaceModelId: candidate.workspaceModelId,
-                  providerKey: candidate.providerKey,
-                  externalModelId: candidate.externalModelId,
-                  status: "failed",
-                  httpStatus: normErr.httpStatus,
-                  latencyMs,
-                  usage: normalizeUsageAndCost(null, candidate.pricingMetadata, "not_reported"),
-                  routeReason: `${effectiveSelection.routeReason}; failover_pre_token=${normErr.errorClass}`,
-                });
+                if (upstreamDispatched || platformReservationId) {
+                  await recordUsageEvent(this.db, {
+                    existingUsageEventId: platformReservationId,
+                    workspaceId: req.workspaceId,
+                    userId: req.userId,
+                    projectId: req.projectId,
+                    credentialId: candidate.credentialId,
+                    credentialOwnership: candidate.credentialOwnership ?? "workspace",
+                    workspaceModelId: candidate.workspaceModelId,
+                    providerKey: candidate.providerKey,
+                    externalModelId: candidate.externalModelId,
+                    status: "failed",
+                    httpStatus: normErr.httpStatus,
+                    latencyMs,
+                    usage: normalizeUsageAndCost(null, candidate.pricingMetadata, "not_reported"),
+                    routeReason: `${effectiveSelection.routeReason}; failover_pre_token=${normErr.errorClass}`,
+                  });
+                }
+                activePlatformReservationIdForCleanup = undefined;
                 break;
               }
             }
 
             const termStatus = firstTokenEmitted ? "interrupted" : "failed";
-            await recordUsageEvent(this.db, {
-              workspaceId: req.workspaceId,
-              userId: req.userId,
-              projectId: req.projectId,
-              credentialId: candidate.credentialId,
-              credentialOwnership: candidate.credentialOwnership ?? "workspace",
-              workspaceModelId: candidate.workspaceModelId,
-              providerKey: candidate.providerKey,
-              externalModelId: candidate.externalModelId,
-              status: termStatus,
-              httpStatus: normErr.httpStatus,
-              latencyMs,
-              usage: normalizeUsageAndCost(lastUsage, candidate.pricingMetadata),
-              routeReason: `${effectiveSelection.routeReason}; ${termStatus}=${normErr.errorClass}`,
-            });
+            if (upstreamDispatched || platformReservationId) {
+              await recordUsageEvent(this.db, {
+                existingUsageEventId: platformReservationId,
+                workspaceId: req.workspaceId,
+                userId: req.userId,
+                projectId: req.projectId,
+                credentialId: candidate.credentialId,
+                credentialOwnership: candidate.credentialOwnership ?? "workspace",
+                workspaceModelId: candidate.workspaceModelId,
+                providerKey: candidate.providerKey,
+                externalModelId: candidate.externalModelId,
+                status: termStatus,
+                httpStatus: normErr.httpStatus,
+                latencyMs,
+                usage: normalizeUsageAndCost(lastUsage, candidate.pricingMetadata),
+                routeReason: `${effectiveSelection.routeReason}; ${termStatus}=${normErr.errorClass}`,
+              });
+            }
+            activePlatformReservationIdForCleanup = undefined;
 
             if (idempotencyActive && req.conversationId && req.clientRequestId) {
               await finalizeIdempotentExecution(this.db, {
@@ -1540,6 +1618,7 @@ export class ProviderGateway {
               }
 
               await recordUsageEvent(this.db, {
+                existingUsageEventId: platformReservationId,
                 workspaceId: req.workspaceId,
                 userId: req.userId,
                 projectId: req.projectId,
@@ -1554,6 +1633,7 @@ export class ProviderGateway {
                 usage: finalUsage,
                 routeReason: effectiveSelection.routeReason,
               });
+              activePlatformReservationIdForCleanup = undefined;
 
               let persistedLinks: { userMessageId?: string; assistantMessageId?: string } = {};
               if (req.onBeforeFinalizeCompleted) {
@@ -1650,6 +1730,7 @@ export class ProviderGateway {
       if (!terminalRecorded) {
         if (activeCandidateForCleanup) {
           await recordUsageEvent(this.db, {
+            existingUsageEventId: activePlatformReservationIdForCleanup,
             workspaceId: req.workspaceId,
             userId: req.userId,
             projectId: req.projectId,
@@ -1664,6 +1745,7 @@ export class ProviderGateway {
             usage: normalizeUsageAndCost(null, activeCandidateForCleanup.pricingMetadata, "not_reported"),
             routeReason: `${activeRouteReasonForCleanup}; consumer_closed`,
           }).catch(() => undefined);
+          activePlatformReservationIdForCleanup = undefined;
         }
 
         if (idempotencyActive && req.conversationId && req.clientRequestId) {

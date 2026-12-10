@@ -1,3 +1,4 @@
+import { and, eq } from "drizzle-orm";
 import { usageEvents, withWorkspaceScope, type NexusDatabase } from "@nexus/db";
 import type { AdapterTokenUsage } from "@nexus/provider-adapters";
 import type { ProviderKey } from "@nexus/shared-types";
@@ -120,6 +121,7 @@ export function normalizeUsageAndCost(
 export async function recordUsageEvent(
   db: NexusDatabase,
   params: {
+    existingUsageEventId?: string;
     workspaceId: string;
     userId: string;
     projectId?: string;
@@ -142,6 +144,33 @@ export async function recordUsageEvent(
     db,
     { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
     async ({ tx, workspaceId, userId }) => {
+      if (params.existingUsageEventId) {
+        const [updated] = await tx
+          .update(usageEvents)
+          .set({
+            status: params.status,
+            httpStatus: params.httpStatus,
+            latencyMs: Math.max(0, Math.trunc(params.latencyMs)),
+            promptTokens: params.usage.promptTokens,
+            completionTokens: params.usage.completionTokens,
+            reportedCostUsd: params.usage.estimatedCostUsd,
+            routeReason: `${params.routeReason} | usage=${params.usage.usageSource} | cost=${params.usage.costStatus}`.slice(
+              0,
+              500
+            ),
+          })
+          .where(
+            and(
+              eq(usageEvents.workspaceId, workspaceId),
+              eq(usageEvents.id, params.existingUsageEventId)
+            )
+          )
+          .returning({ id: usageEvents.id });
+        if (updated) {
+          return updated.id;
+        }
+      }
+
       const [inserted] = await tx
         .insert(usageEvents)
         .values({

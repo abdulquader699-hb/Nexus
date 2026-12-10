@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import {
   auditEvents,
   securityAuditEvents,
+  usageEvents,
   withWorkspaceScope,
   workspaceMembers,
   workspacePlatformPolicies,
@@ -77,12 +78,13 @@ export async function loadWorkspacePlatformPolicySummary(
         Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
       );
       const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+      const staleReservationCutoff = new Date(now.getTime() - 5 * 60_000);
 
       const statsRes = await tx.execute(sql`
         SELECT
-          count(*) FILTER (WHERE created_at >= ${dayStart})::int AS daily_reqs,
-          count(*) FILTER (WHERE created_at >= ${dayStart} AND user_id = ${userId})::int AS user_daily_reqs,
-          count(*) FILTER (WHERE created_at >= ${monthStart})::int AS monthly_reqs,
+          count(*) FILTER (WHERE created_at >= ${dayStart} AND (status <> 'reserved' OR created_at >= ${staleReservationCutoff}))::int AS daily_reqs,
+          count(*) FILTER (WHERE created_at >= ${dayStart} AND user_id = ${userId} AND (status <> 'reserved' OR created_at >= ${staleReservationCutoff}))::int AS user_daily_reqs,
+          count(*) FILTER (WHERE created_at >= ${monthStart} AND (status <> 'reserved' OR created_at >= ${staleReservationCutoff}))::int AS monthly_reqs,
           COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)) FILTER (WHERE created_at >= ${monthStart}), 0)::bigint AS monthly_tokens,
           COALESCE(SUM(COALESCE(reported_cost_usd, 0)) FILTER (WHERE created_at >= ${monthStart}), 0)::numeric(12,6) AS monthly_spend
         FROM usage_events
@@ -141,11 +143,14 @@ export async function checkAndEnforcePlatformQuotaBeforeDispatch(
   params: {
     workspaceId: string;
     userId: string;
+    projectId?: string;
     providerKey: ProviderKey;
     externalModelId: string;
+    hasVerifiedPricing: boolean;
+    routeReason?: string;
     now?: Date;
   }
-): Promise<void> {
+): Promise<{ reservationId: string }> {
   const now = params.now ?? new Date();
   const [lockNs, lockKey] = derivePlatformQuotaLockKeys(params.workspaceId);
 
@@ -154,6 +159,17 @@ export async function checkAndEnforcePlatformQuotaBeforeDispatch(
     { workspaceId: params.workspaceId, userId: params.userId, minimumRole: "member" },
     async ({ tx, workspaceId, userId }) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(${lockNs}::int4, ${lockKey}::int4)`);
+
+      // Expire stale platform reservations left behind by crashed processes before counting active quota
+      const staleReservationCutoff = new Date(now.getTime() - 5 * 60_000);
+      await tx.execute(sql`
+        UPDATE usage_events
+        SET status = 'interrupted'
+        WHERE workspace_id = ${workspaceId}::uuid
+          AND credential_ownership = 'platform'
+          AND status = 'reserved'
+          AND created_at < ${staleReservationCutoff}
+      `);
 
       const [pol] = await tx
         .select()
@@ -234,6 +250,17 @@ export async function checkAndEnforcePlatformQuotaBeforeDispatch(
           code: "PLATFORM_MODEL_NOT_ALLOWED",
           errorClass: "policy_denied" as const,
           message: `Model '${params.externalModelId}' is not in this workspace's platform allowlist.`,
+        };
+      }
+
+      if (pol.monthlySpendCapUsd !== null && !params.hasVerifiedPricing) {
+        return {
+          allowed: false as const,
+          httpStatus: 403,
+          code: "PLATFORM_SPEND_CAP_REQUIRES_VERIFIED_PRICING",
+          errorClass: "policy_denied" as const,
+          message:
+            "Workspace platform spend cap is configured, but this model lacks verified pricing metadata (unknown cost cannot bypass spend limits).",
         };
       }
 
@@ -342,7 +369,30 @@ export async function checkAndEnforcePlatformQuotaBeforeDispatch(
         };
       }
 
-      return { allowed: true as const };
+      const [reserved] = await tx
+        .insert(usageEvents)
+        .values({
+          workspaceId,
+          userId,
+          projectId: params.projectId ?? null,
+          credentialId: null,
+          workspaceModelId: null,
+          credentialOwnership: "platform",
+          providerKey: params.providerKey,
+          externalModelId: params.externalModelId,
+          status: "reserved",
+          httpStatus: null,
+          latencyMs: 0,
+          routeReason: (params.routeReason ?? "platform_reserved").slice(0, 500),
+          createdAt: now,
+        })
+        .returning({ id: usageEvents.id });
+
+      if (!reserved) {
+        throw new Error("Failed to reserve platform quota slot.");
+      }
+
+      return { allowed: true as const, reservationId: reserved.id };
     }
   );
 
@@ -355,4 +405,6 @@ export async function checkAndEnforcePlatformQuotaBeforeDispatch(
       message: checkResult.message,
     });
   }
+
+  return { reservationId: checkResult.reservationId };
 }
