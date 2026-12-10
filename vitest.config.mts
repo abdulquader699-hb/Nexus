@@ -26,6 +26,13 @@ export default defineConfig({
       },
       {
         test: {
+          name: "execution-policy",
+          root: "./packages/execution-policy",
+          include: ["src/**/*.test.ts"],
+        },
+      },
+      {
+        test: {
           name: "db",
           root: "./packages/db",
           include: ["src/**/*.test.ts"],

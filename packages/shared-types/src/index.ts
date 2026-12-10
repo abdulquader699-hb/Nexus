@@ -2,6 +2,7 @@ import { z } from "zod";
 import { isAccentAllowedForTheme } from "@nexus/design-tokens";
 
 export * from "./intelligence.js";
+export * from "./phase3.js";
 
 export const ApiErrorSchema = z.object({
   error: z.object({
@@ -134,15 +135,15 @@ export const NEXUS_NAV_ITEMS: readonly NavItemDefinition[] = [
   { id: "home", label: "Home", href: "/app", group: "main", availableInPhase: 1, implemented: true },
   { id: "intelligence", label: "Intelligence", href: "/app/intelligence", group: "main", availableInPhase: 2, implemented: true, pillar: "intelligence" },
   { id: "development", label: "Development", href: "/app/development", group: "main", availableInPhase: 3, implemented: false, pillar: "development" },
-  { id: "design", label: "Design", href: "/app/design", group: "main", availableInPhase: 7, implemented: false },
-  { id: "animation", label: "Animation", href: "/app/animation", group: "main", availableInPhase: 8, implemented: false },
-  { id: "automation", label: "Automation", href: "/app/automation", group: "main", availableInPhase: 9, implemented: false, pillar: "automation" },
-  { id: "tasks", label: "Tasks", href: "/app/tasks", group: "main", availableInPhase: 11, implemented: false },
-  { id: "agents", label: "Agents", href: "/app/agents", group: "main", availableInPhase: 10, implemented: false },
-  { id: "knowledge", label: "Knowledge", href: "/app/knowledge", group: "main", availableInPhase: 6, implemented: false },
-  { id: "library", label: "Library", href: "/app/library", group: "main", availableInPhase: 6, implemented: false },
-  { id: "integrations", label: "Integrations", href: "/app/integrations", group: "main", availableInPhase: 11, implemented: false },
-  { id: "analytics", label: "Analytics", href: "/app/analytics", group: "main", availableInPhase: 11, implemented: false },
+  { id: "design", label: "Design", href: "/app/design", group: "main", availableInPhase: 8, implemented: false },
+  { id: "animation", label: "Animation", href: "/app/animation", group: "main", availableInPhase: 9, implemented: false },
+  { id: "automation", label: "Automation", href: "/app/automation", group: "main", availableInPhase: 6, implemented: false, pillar: "automation" },
+  { id: "tasks", label: "Tasks", href: "/app/tasks", group: "main", availableInPhase: 10, implemented: false },
+  { id: "agents", label: "Agents", href: "/app/agents", group: "main", availableInPhase: 4, implemented: false },
+  { id: "knowledge", label: "Knowledge", href: "/app/knowledge", group: "main", availableInPhase: 5, implemented: false },
+  { id: "library", label: "Library", href: "/app/library", group: "main", availableInPhase: 5, implemented: false },
+  { id: "integrations", label: "Integrations", href: "/app/integrations", group: "main", availableInPhase: 7, implemented: false },
+  { id: "analytics", label: "Analytics", href: "/app/analytics", group: "main", availableInPhase: 10, implemented: false },
   { id: "settings", label: "Settings", href: "/app/settings", group: "bottom", availableInPhase: 1, implemented: true },
   { id: "help", label: "Help & Docs", href: "/app/help", group: "bottom", availableInPhase: 1, implemented: true },
   { id: "companion", label: "Companion", href: "/app/companion", group: "bottom", availableInPhase: 3, implemented: false },
