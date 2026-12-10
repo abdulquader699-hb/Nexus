@@ -218,3 +218,53 @@ All entries record verification date, evidence, alternatives considered, and app
 - **Date:** 2026-12-10
 - **Status:** **Approved Direction (Phase 10–11 Roadmap)**
 - **Decision:** Introduce **NEXUS Deploy** as a provider-independent deployment intelligence and orchestration layer where NEXUS owns approvals, framework/infrastructure detection, environment/configuration mapping, project-to-deployment tracking, history, and AI-assisted deployment failure diagnosis/repair while external hosting targets execute through replaceable adapters. **Vercel** is designated the preferred first hosting adapter using **user-owned Vercel accounts and credentials** (later expanding to Netlify, Render, Railway, Cloudflare, and self-hosted VPS/Docker). **Commercial Boundary:** Explicitly respect Vercel Hobby tier's personal/non-commercial terms — NEXUS must never build a commercial hosting service atop shared Hobby accounts.
+
+---
+
+### D-028 — Phase 3 Consolidated Package Architecture
+- **Date:** 2026-12-10
+- **Status:** **Approved (Blueprint Finalized — Implementation Pending Stage 3.0 Authorization)**
+- **Decision:** Introduce only packages that represent distinct security boundaries or shared domain engines in Phase 3:
+  - **Introduce in Phase 3:** `apps/companion` (host execution daemon), `@nexus/execution-policy` (deterministic `T0–T3` & path/command validator shared across API, Companion, and Agent Core), `@nexus/agent-core` (NEXUS-owned agent profiles, state machine, tool registry, approvals, cancellation, loop/budget guards), `@nexus/project-context` (deterministic repo/symbol/ADR indexer & retrieval), `@nexus/coding-runtime` (minimal `CodingRuntimeAdapter` contract + native/deterministic adapters; replaces prior `packages/agent-adapters` naming for coding engines), and on-demand `apps/worker` (`pg-boss` at Stage 3.5).
+  - **Consolidate / Defer:** Do **not** create separate `packages/terminal`, `packages/git`, or `packages/preview` wrappers in Phase 3 — keep shared Zod DTOs in `@nexus/shared-types`, host execution inside `apps/companion`, and browser UI inside `apps/web`. Defer `packages/workflow-core` to Phase 6 (Automation Studio).
+- **Reasoning:** Prevents premature package proliferation while isolating host-privileged code (`apps/companion`), deterministic policy enforcement (`@nexus/execution-policy`), core agent IP (`@nexus/agent-core`), and coding-engine replaceability (`@nexus/coding-runtime`).
+
+---
+
+### D-029 — Outbound-Only Companion WSS, Browser WS Tickets & Three Authorization Boundaries
+- **Date:** 2026-12-10
+- **Status:** **Approved (Blueprint Finalized — Implementation Pending Stage 3.0 Authorization)**
+- **Decision:**
+  - `apps/companion` opens **no inbound listening ports** for browser/remote connections; it connects strictly **outbound** over Ed25519 challenge-response authenticated WSS to `apps/api` (`/api/v1/companion/ws`) with short-lived renewable sessions and SAS pairing confirmation.
+  - `apps/web` never bypasses `apps/api` to talk directly to local daemons. Browser WebSocket upgrades (`/api/v1/development/ws`) enforce strict `Origin` verification **plus** a single-use 30-second opaque `ws-ticket` minted over CSRF-protected (`X-NEXUS-CSRF: 1`) HTTP `POST` (Cross-Site WebSocket Hijacking defense).
+  - Enforce **three independent authorization boundaries** on every local action: (1) **NEXUS API Authorization** (Better Auth, workspace role, `FORCE RLS`, `T0–T3` backend approval check), (2) **Companion-Side Execution Policy** (independent host `@nexus/execution-policy` evaluation, `shell: false` for structured tools, immutable `.env`/key/`.ssh` secret denylist, canonical args-hash verification), and (3) **Local OS Project Grants** (DPAPI/user-sealed local grant store + `fs.realpath` containment confirmed on the workstation).
+- **Security Invariant:** Browser session compromise or malicious API payload cannot grant arbitrary workstation access without an existing OS-confirmed local project grant, nor can any approval token override immutable secret-denylist or path-containment rules. Device revocation (local CLI or API `DELETE`), session disconnection, and `AbortSignal` synchronously trigger OS process-tree termination (`taskkill /T /F` / `-pgid`).
+
+---
+
+### D-030 — Private Per-User Companion Devices & Local Project Bindings
+- **Date:** 2026-12-10
+- **Status:** **Approved (Blueprint Finalized — Implementation Pending Stage 3.0 Authorization)**
+- **Decision:** Companion devices (`companion_devices`), pairings (`companion_pairings`), terminal sessions (`terminal_sessions`), and per-workstation local root bindings (`project_local_bindings`) are strictly owner-scoped per user (`user_id = current_user_id()`) under PostgreSQL `FORCE ROW LEVEL SECURITY`. Workspace collaborators and workspace administrators never gain access to another member's workstation, local paths, or paired Companion daemon.
+
+---
+
+### D-031 — On-Demand `apps/worker` (`pg-boss`) Timing at Stage 3.5
+- **Date:** 2026-12-10
+- **Status:** **Approved (Blueprint Finalized — Implementation Pending Stage 3.0 Authorization)**
+- **Decision:** Keep Stages `3.0`–`3.4` inside `apps/api` + `apps/companion` (preserving `P25-Q3` advisory-locked sweeps) and introduce `apps/worker` (`pg-boss@12.41.0` in an isolated `pgboss` PostgreSQL schema, `concurrency: 1`) strictly on-demand (`pnpm worker:start`) in **Stage 3.5** for asynchronous repository indexing, durable agent continuation, and scheduled GC handoff.
+- **Reasoning:** Respects the 16 GB RAM local development constraint (`~90–180 MB` on-demand vs avoiding unnecessary always-running background processes during early Phase 3 stages).
+
+---
+
+### D-032 — Offline-First Lexical Project Intelligence & Dimension-Safe `pgvector`
+- **Date:** 2026-12-10
+- **Status:** **Approved (Blueprint Finalized — Implementation Pending Stage 3.0 Authorization)**
+- **Decision:** `@nexus/project-context` must operate completely offline without external AI providers, API keys, embeddings, or local GPU models by relying on deterministic file scanning (`.gitignore`/`.nexusignore`/secret-excluding), SHA-256 deduplication, structural symbol/ADR extraction, and PostgreSQL `tsvector` GIN lexical retrieval. Semantic vector search (`pgvector`) is strictly an optional Reciprocal Rank Fusion enhancement populated only when an embedding provider is explicitly enabled, using dimension-compatible partial HNSW indexes (`embedding_dim` matched cleanly to `VECTOR(1024)` / explicit dimension partitions).
+
+---
+
+### D-033 — Authoritative Roadmap Reconciliation & Navigation Phase Badge Alignment
+- **Date:** 2026-12-10
+- **Status:** **Approved (Blueprint Finalized — Implementation Deferred to Stage 3.0 for Code)**
+- **Decision:** Designate [docs/ROADMAP.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/ROADMAP.md) (`Phase 3`–`Phase 11`) as the single authoritative phase numbering source across `ROADMAP.md`, `DECISIONS.md`, `NEXUS_EXPANDED_MASTER_SPEC.md`, `TRACEABILITY.md`, and live frontend metadata (`NEXUS_NAV_ITEMS` in `packages/shared-types/src/index.ts`, updated in Stage 3.0). Preserve all approved capabilities without omission or unintended relocation, including **NEXUS Deploy** (`D-027`, Vercel first via user-owned accounts) in Phases 10–11.

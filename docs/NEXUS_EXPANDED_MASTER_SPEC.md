@@ -1,9 +1,9 @@
 # NEXUS Expanded Master Specification
 
-> **Document Status:** Architecture Review & Master Blueprint (Post-Phase-2, Pre-Phase-3)  
-> **Baseline Commit Verified:** `fa69cc8` (Phase 2 Stage 5 complete)  
-> **Authorization State:** Planning & Specification Only — NO code or schema changes authorized  
-> **Baseline Source Preserved:** [NEXUS_SPEC.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/NEXUS_SPEC.md)
+> **Document Status:** Finalized Phase 3 Blueprint & Consolidated Platform Specification (`D-028`–`D-033`)  
+> **Baseline Commit Verified:** `eecba72` (Phase 2.5 P0/P1/P2 + Adversarial Security Audit complete)  
+> **Authorization State:** Blueprint Finalization Only — NO Phase 3 application code, migrations, or Stage 3.0 changes implemented yet  
+> **Baseline Source Preserved:** [NEXUS_SPEC.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/NEXUS_SPEC.md) · **Authoritative Phase Numbering:** [ROADMAP.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/ROADMAP.md) (`D-033`)
 
 ---
 
@@ -55,12 +55,13 @@ Detailed evidence and defects are documented in Section 4 and [SECURITY_THREAT_M
 | **Phase 2 Stage 3** | **Implemented** (`0eeae15`, `250f40a`) | `packages/provider-gateway` (8 routing modes, cooldowns, pre-first-token failover, concurrency leases, atomic `chat_idempotency_records`, `usage_events`) |
 | **Phase 2 Stage 4** | **Implemented** (`717bb27`) | `apps/api/src/intelligence/*`, `0003_credential_sharing_scope.sql` (personal vs workspace RLS), SSE streaming, client-disconnect abort, Base64 attachments, OpenAPI 3.x |
 | **Phase 2 Stage 5** | **Implemented** (`fa69cc8`) | `/app/intelligence` UI (`Workspace`, `Providers & Models`, `Usage`), streaming Markdown/KaTeX, branching `< i/N >`, XHR attachments, responsive desktop & mobile Playwright E2E |
+| **Phase 2.5 P0/P1/P2** | **Implemented & Audited** (`a761fd1`, `74c3984`, `0b7995e`, `eecba72`) | 12 P0 fixes (`0004`–`0006`), P1 hardening/hybrid deletion (`D-025`)/`FileDeletionLedger`/HMAC-signed PG backups (`0007`–`0008`), P2 invites/role cleanup/chat export/OpenRouter pricing/`D-024` platform credentials (`0009`–`0010`) |
 
 ---
 
 ## 3. Multi-User Architecture & Three-Tier Credential Governance
 
-**Status:** **Partially Implemented** (DB schema & personal/workspace RLS exist; platform-managed keys & member invite/role management are unimplemented).
+**Status:** **Implemented (Phase 2.5 P0–P2)** (`0003`–`0010`, `apps/api/src/{membership-routes,platform-policy-routes,lifecycle-routes}.ts`); future resource sharing ACLs (`viewer` shared chats) deferred cleanly until sharing UI ships.
 
 NEXUS supports private single-user work **and** permissioned multi-user collaboration inside workspaces without collapsing ownership boundaries.
 
@@ -75,9 +76,9 @@ Every sensitive resource separates three independent permissions:
 
 | Category | Storage & Isolation | Who Sees Secret | Who Manages Config | Who Uses Capability | Current Code State |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **A. Platform-Managed** | Backend env / KMS vault outside tenant tables | Platform operator only; never users/workspace admins | Platform admin via separate platform policy surface (`D-024`) only | Explicitly enabled workspaces (`allow_platform_credentials = true`) within daily/monthly spend, token, rate & model caps | **Partially Implemented** (`platformManagedAvailable` exists; strict opt-in & gateway wiring in **Phase 2.5 P2**) |
-| **B. Personal (`sharing_scope = 'personal'`)** | `provider_credentials` + RLS `created_by_user_id = current_user_id` | Write-only masked (`...last4`); never visible to other members/admins | Owner user (`member`+) **only** | Owner user **only** | **Partially Implemented** (storage & chat use work; `member` personal sync/probe fix + deletion cascade in **Phase 2.5 P0/P1**) |
-| **C. Workspace-Shared (`sharing_scope = 'workspace'`)** | `provider_credentials` + RLS `workspace_id` | Write-only masked (`...last4`); never visible to `member`/`viewer` | Workspace `owner` / `admin` | `owner`, `admin`, `member` (with `workspace_models` RLS tightened in P0) | **Implemented Core** (member invites & role workflows in **Phase 2.5 P2**) |
+| **A. Platform-Managed** | Backend env (`NEXUS_PLATFORM_*_API_KEY`) + `workspace_platform_policies` | Platform operator only; never users/workspace admins | Platform admin via separate platform policy surface (`D-024`) only | Explicitly enabled workspaces (`allow_platform_credentials = true`) within daily/monthly request, token, & spend caps, allowlists, & auto-suspension | **Implemented (Phase 2.5 P2)** (`0009`–`0010`, trigger + atomic reservation) |
+| **B. Personal (`sharing_scope = 'personal'`)** | `provider_credentials` + RLS `created_by_user_id = current_user_id` | Write-only masked (`...last4`); never visible to other members/admins | Owner user (`member`+) **only** | Owner user **only** | **Implemented (Phase 2.5 P0/P1/P2)** (sync/probe + member removal cleanup) |
+| **C. Workspace-Shared (`sharing_scope = 'workspace'`)** | `provider_credentials` + RLS `workspace_id` | Write-only masked (`...last4`); never visible to `member`/`viewer` | Workspace `owner` / `admin` | `owner`, `admin`, `member` (with `workspace_models` RLS tightened in P0) | **Implemented (Phase 2.5 P2)** (member invites, role hierarchy & removal) |
 
 ### 3.3 Workspace Collaboration & Privacy Invariants
 - **Private-by-Default Conversations:** `conversations` stay `visibility = 'private'` unless explicitly shared in a future sharing ACL table (`conversation_shares`), never implicitly readable by admins.
@@ -139,9 +140,9 @@ flowchart TB
 | Domain Pillar | Blueprint Document | Core Architectural Responsibility |
 | :--- | :--- | :--- |
 | **1. Native Intelligence** | §5 below | Context memory layers (`pgvector`), project-aware grounding, multi-model Council, Research Lab, prompt/skill registry, non-LLM deterministic pipelines |
-| **2. Native Agent Platform** | [NATIVE_AGENT_ARCHITECTURE.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/NATIVE_AGENT_ARCHITECTURE.md) | NEXUS-owned agent definitions, state machine, tool registry, memory scopes, human approval engine, delegation, and subagent isolation |
-| **3. AI Development Environment** | [AI_DEVELOPMENT_ENVIRONMENT.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/AI_DEVELOPMENT_ENVIRONMENT.md) | Project workspace, repo AST/vector indexer, Windows Companion (`apps/companion`), Monaco, PTY terminal, Git worktree isolation, replaceable coding-agent adapters (`opencode serve`) |
-| **4. Integration Center** | [INTEGRATION_CENTER_ARCHITECTURE.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/INTEGRATION_CENTER_ARCHITECTURE.md) | Unified lifecycle for Hermes, user-owned n8n webhooks, OpenCode, Ollama, MCP servers (`@modelcontextprotocol/sdk`), and external OAuth/API apps |
+| **2. Native Agent Platform** | [NATIVE_AGENT_ARCHITECTURE.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/NATIVE_AGENT_ARCHITECTURE.md) | NEXUS-owned agent profiles/configurations, state machine, tool registry, `@nexus/execution-policy` evaluation, human approvals, execution history, cancellation/recovery, resource/cost caps, subagents, and replaceable `@nexus/coding-runtime` adapters |
+| **3. AI Development Environment** | [AI_DEVELOPMENT_ENVIRONMENT.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/AI_DEVELOPMENT_ENVIRONMENT.md) | Project workspace, offline-first `@nexus/project-context` (`tsvector` + symbols, optional `pgvector`, `D-032`), outbound-WSS Companion (`apps/companion`, `D-026`/`D-029`/`D-030` 3-boundary enforcement), Monaco, `@xterm/xterm` PTY, Git checkpoints, replaceable coding-agent adapters (`opencode serve` in Phase 4) |
+| **4. Integration Center** | [INTEGRATION_CENTER_ARCHITECTURE.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/INTEGRATION_CENTER_ARCHITECTURE.md) | Unified lifecycle for user-owned Hermes & n8n instances, OpenCode (Phase 4), Ollama, MCP Hub (`@modelcontextprotocol/sdk`), curated external agents, and SaaS connectors (Phases 6–7 & 10) |
 | **5. Orchestration Engine** | [ORCHESTRATION_ARCHITECTURE.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/ORCHESTRATION_ARCHITECTURE.md) | Separates LLM planning from deterministic DAG/workflow execution (`pg-boss`), retry/timeout/idempotency rules, and policy-enforced approvals |
 | **6. Security & Governance** | [SECURITY_THREAT_MODEL.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/SECURITY_THREAT_MODEL.md) | Audit findings, STRIDE threat model, sandbox isolation, SSRF/redirect hardening, retention/deletion lifecycle, multi-user permission guarantees |
 | **7. NEXUS Deploy & Operations** | [ROADMAP.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/ROADMAP.md) (`D-027`) | Provider-independent deployment control plane (`Vercel` first with user-owned accounts + non-commercial Hobby boundary, Netlify/Render/Railway/Cloudflare/VPS/Docker), framework detection, AI deploy diagnosis/repair, NEXUS Observability, Environment Manager, Recovery & Cost Intelligence |
@@ -155,9 +156,8 @@ flowchart TB
 
 | Capability | Classification | Foundation Source |
 | :--- | :--- | :--- |
-| Multi-provider streaming chat, sibling branching, attachment staging, 8 routing modes | **Implemented** | `packages/provider-gateway`, `apps/api/src/intelligence`, `apps/web` |
-| Temporary chat TTL enforcement, markdown/JSON conversation export, fallback chain UI, platform credential routing, OpenRouter pricing normalization | **Partially Implemented / Extended** | Existing `conversations.is_temporary`, `model_route_fallbacks`, `isPlatformManagedCredentialConfigured()` |
-| Conversation-to-project promotion (spec/task extraction), Project/Personal/Document hybrid `pgvector` + FTS memory, Model Council, cited Research Lab | **Proposed New Foundations** | New `@nexus/project-context`, `apps/worker` (`pg-boss`), PG tables with RLS |
+| Multi-provider streaming chat, sibling branching, attachment staging, 8 routing modes, temp chat TTL, MD/JSON export, fallback chains, platform credential routing, OpenRouter pricing normalization | **Implemented** | `packages/provider-gateway`, `apps/api/src/intelligence`, `apps/web` (`eecba72`) |
+| Conversation-to-project promotion (spec/task extraction), **offline-first lexical (`tsvector` + symbols) & optional dimension-safe `pgvector` `@nexus/project-context` (`D-032`)**, Stage 3.5 on-demand `apps/worker` (`pg-boss`, `D-031`), Model Council & Research Lab (Phase 5) | **Proposed Phase 3 / Phase 5** | New `@nexus/project-context`, on-demand `apps/worker`, PG tables with `FORCE RLS` |
 
 ### 5.2 Multi-Scoped Context & Memory Architecture
 Rather than dumping workspace files into every prompt, NEXUS will introduce `@nexus/project-context` with deterministic query planning and strict RLS boundaries:
@@ -182,7 +182,7 @@ To keep latency low and costs/quotas controlled:
 
 ## 6. Target Product Information Architecture (Navigation Scaling)
 
-The current Phase 1–2 shell (`12` main items + `4` bottom items in `NEXUS_NAV_ITEMS`) avoids clutter only if **pillar grouping and contextual sub-navigation** are introduced as studios activate:
+The current Phase 1–2 shell (`12` main items + `3` bottom items in `NEXUS_NAV_ITEMS`: `settings`, `help`, `companion`) reconciles phase badges with [ROADMAP.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/ROADMAP.md) (`D-033` in Stage 3.0) and avoids clutter by introducing **pillar grouping and contextual sub-navigation** as studios activate:
 
 ```text
 Top Bar: [NEXUS] | Workspace Switcher | Project Context Pill | Search / Ctrl+K | Approvals Badge | Notifications | Account
@@ -198,7 +198,7 @@ Primary Sidebar (Grouped by Pillar, collapsible to icons):
     - Prompt & Skill Library
   BUILD & AUTOMATE
     - Development Studio (Code, Terminal, Preview, Git, DB)
-    - Design & Motion (Phase 7-8)
+    - Design & Motion (Phases 8–9)
     - Automation & Agents (Workflows, Native Agents, Task Queue)
   GOVERNANCE & INTEGRATIONS
     - Integration Center (Cloud Providers, MCP, Hermes, n8n, APIs)

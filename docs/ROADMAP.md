@@ -1,6 +1,6 @@
 # NEXUS Phased Expansion Roadmap
 
-> **Status:** **Approved Architectural Priority Direction** (Post-Phase-2 Blueprint)  
+> **Status:** **Approved Authoritative Roadmap (`D-033`)** (Phase 2.5 Audited Baseline `eecba72`; Phase 3 Blueprint Finalized)  
 > **Sequencing Principle:** Remediate verified Phase 1–2 security/correctness defects first (**Phase 2.5**), then deliver foundational intelligence context, development runtime, native agents, orchestration, and Integration Center capabilities **ahead of** cosmetic landing-page showcase polish. No arbitrary calendar dates; phases unlock strictly via Functional + Visual + Security Gates.
 
 ---
@@ -10,8 +10,8 @@
 | Phase | Title | Complexity | Key Unlocks |
 | :--- | :--- | :--- | :--- |
 | **2.5** | Foundation Hardening & Multi-User Remediation ([PHASE_2_5_BLUEPRINT.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/PHASE_2_5_BLUEPRINT.md)) | **Medium** | **P0 (`a761fd1`):** 12 security/correctness fixes; **P1 (`74c3984`):** hybrid deletion (`D-025`), fail-closed deletion ledger, HMAC-signed PG backups/restores, indexes/checks; **P2 (Authorized):** invites/roles/removal, export, `D-024` platform credentials, OpenRouter pricing & UI polish |
-| **3** | `apps/worker` (`pg-boss`), Windows/WSL2 Companion, Project Intelligence & IDE Core | **High** | Durable `pg-boss` worker, Windows-default + optional Ubuntu 24.04 WSL2 Companion (`D-026`), `@nexus/project-context` repo/ADR/`pgvector` indexer, Monaco, xterm.js PTY, isolated Preview |
-| **4** | Native Agent Runtime (`@nexus/agent-core`), Memory, Quality Intelligence & Replaceable Coding Agents | **High** | Persistent tool calls & agent memory, `T0–T3` Approval Gate, loop detector, Git worktrees/checkpoints, replaceable OpenCode (`opencode serve`) adapter, Quality Intelligence (automated test & static security analysis), Playwright QA loop |
+| **3** | Companion (`D-026`, `D-029`, `D-030`), Dev Studio Core, Native Agent Foundation, Offline-First Project Context (`D-032`) & Stage 3.5 Worker (`D-031`) | **High** | Stage 3.0–3.5: `@nexus/execution-policy` (`T0–T3`), outbound-WSS Windows-default/WSL2 Companion + local OS grants, Monaco IDE, `@xterm/xterm` PTY, Git checkpoints, isolated Preview, `@nexus/agent-core` state machine & approval gate, `@nexus/coding-runtime` contract, offline-first `tsvector` + optional `pgvector` `@nexus/project-context`, on-demand `apps/worker` (`pg-boss`) |
+| **4** | Full Native Agent Memory, Quality Intelligence & Replaceable `OpenCode` Coding Adapter | **High** | Persistent multi-scope agent memory, multi-mode Builder (`Ask`/`Plan`/`Edit`/`Agent`/`Autonomous`), unified hunk diff UX, replaceable `opencode serve` adapter behind `@nexus/coding-runtime`, `integrations/github`, Quality Intelligence (automated test & static security analysis), Playwright QA loop |
 | **5** | Context Expansion, Knowledge Graph, Model Council & Research Lab | **High** | PDF/DOCX/CSV ingestion into `pgvector`, entity/dependency Knowledge Graph, view/edit/disable memory scopes, 7-mode Model Council, cited SSRF-safe Research Lab, Prompt/Skill Library |
 | **6** | Automation Studio & User n8n Webhook Bridge | **High** | React Flow (`@xyflow/react`) DAG UI, `@nexus/workflow-core` + `pg-boss` runner, node schemas, NL-to-inactive-draft, external n8n webhook bridge (`SUL`-compliant) to user-owned instances |
 | **7** | Integration Center, Hermes Agent, MCP Hub, Curated External Agents & Parallel Agent Teams | **Very High** | Unified Integration Center, paired user-owned Hermes ACP/MCP bridge, `@modelcontextprotocol/sdk` Hub with explicit permissions & schema-drift defense, curated external agent capabilities, disjoint worktree parallel teams, Autopilot |
@@ -28,22 +28,22 @@
 ### Phase 2.5 — Foundation Hardening & Multi-User Remediation (Mandatory Before Phase 3)
 Full Priority 0 / Priority 1 / Priority 2 task breakdown, coupled/isolated defect grouping, migration `0004`/`0005` rollback design, `D-024` platform credential governance, `D-025` Data-Retention Matrix, tested backup/restore scripts, and regression test suite are specified in **[PHASE_2_5_BLUEPRINT.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/PHASE_2_5_BLUEPRINT.md)**.
 
-### Phase 3 — `apps/worker` (`pg-boss`), Windows/WSL2 Companion, Project Context Foundation & IDE Core
-- **Objective:** Establish the durable `pg-boss` background runner, local machine Companion (`D-026`), **foundational `@nexus/project-context` indexing** (so agent memory starts natively rather than later), and the Development Studio IDE shell.
-- **Required Architecture & New Packages:**
-  - `apps/worker`: Minimal Node + `pg-boss@12.41.0` daemon running scheduled retention GC + async file/repo indexing.
-  - `apps/companion`: `127.0.0.1` outbound WSS daemon defaulting to **Windows Native (PowerShell)** with **optional per-project `Ubuntu-24.04` WSL2** toggle, sharing identical `T0–T3` policy, `fs.realpath` allowlists, path-translation guards, audit logging, and cancellation. Zero continuous Docker dependency.
-  - `packages/project-context`: Deterministic `.gitignore`/`.nexusignore`/secret-excluding SHA-256 repo scanner, symbol/ADR indexer, `pgvector` + `tsvector` scoped retrieval.
-  - `apps/web`: Lazy-loaded `monaco-editor@0.58.0`, `@xterm/xterm@6.0.0`, file explorer, origin-isolated preview iframe, Companion switcher/status drawer.
-- **Acceptance Criteria:** Real Monaco edit/save → real PowerShell & optional WSL2 build/test command via Companion → origin-isolated live preview → Companion directory allowlist blocks WSL/Windows escape → revoke blocks immediately → `@nexus/project-context` retrieves project files & ADRs via RLS-scoped query.
+### Phase 3 — Companion (`D-026`/`D-029`/`D-030`), Dev Studio Core, Native Agent Foundation & Offline-First Project Context
+- **Objective:** Deliver the local development bridge (`apps/companion`), Development Studio IDE shell, NEXUS-owned native agent runtime foundation (`@nexus/agent-core` + `T0–T3` policy), replaceable coding runtime contract (`@nexus/coding-runtime`), **offline-first `@nexus/project-context`** (`tsvector` + symbols always usable without API/GPU; optional `pgvector`, `D-032`), and **Stage 3.5 on-demand `apps/worker`** (`pg-boss`, `D-031`).
+- **Required Architecture & New Packages (`D-028`):**
+  - `packages/execution-policy`: Deterministic `T0–T3` classifier, path/secret denylist, argv/shell gate shared across API, Companion, and Agent Core.
+  - `apps/companion`: Outbound-only Ed25519 WSS daemon (`127.0.0.1` zero inbound browser ports) defaulting to **Windows Native (PowerShell)** with **optional per-project `Ubuntu-24.04` WSL2** toggle, enforcing three independent boundaries (API RBAC/RLS, Companion policy, and OS DPAPI-protected per-project grants), `fs.realpath` containment, Git CLI checkpoints, preview process control, audit logging, and tree-kill cancellation.
+  - `packages/agent-core` + `packages/coding-runtime`: NEXUS-owned agent profiles, state machine, `UniversalToolRegistry`, `>=3` loop detector, signed `T2`/`T3` human approvals, execution history, cancellation/recovery, resource/cost caps, and replaceable `CodingRuntimeAdapter` contract (`NexusNativeCodingAdapter` + deterministic test adapter).
+  - `packages/project-context` + `apps/worker` (`Stage 3.5`, `D-031`/`D-032`): Deterministic `.gitignore`/`.nexusignore`/secret-excluding SHA-256 repo scanner, symbol/ADR indexer, offline-first `tsvector` retrieval + optional dimension-safe `pgvector` HNSW, scheduled on-demand via `pg-boss@12.41.0`.
+  - `apps/web`: Lazy-loaded `monaco-editor@0.58.0`, `@xterm/xterm@6.0.0` (CSWSH `ws-ticket`), file explorer, Git diff/checkpoint drawer, origin-isolated preview iframe, `/app/companion` pairing/grant console, and Dev Studio Approval Queue. *(Standalone `packages/terminal`, `packages/git`, and `packages/preview` consolidated into `@nexus/shared-types`, `apps/companion`, and `apps/web` per `D-028`.)*
+- **Acceptance Criteria:** Real Monaco edit/save → real PowerShell & optional WSL2 build/test command via Companion → Git checkpoint create & rollback → origin-isolated live preview → three-boundary containment blocks traversal, symlink/junction escapes, secrets, & unauthorized API-only commands without local grant → local/API revoke kills active process trees immediately → `T2`/`T3` approval pause/deny/tamper enforcement → offline `@nexus/project-context` retrieves project files & ADRs via RLS without external LLMs.
 
-### Phase 4 — Native Agent Runtime, Agent Memory & Replaceable Coding Agents
-- **Objective:** Ship `@nexus/agent-core` wired directly to `@nexus/project-context`, persistent tool calls, Human Approval Gate (`T0–T3`), Git checkpoints, and replaceable `opencode serve` coding adapter.
-- **Required Architecture & New Packages:**
-  - `packages/agent-core`: Bounded step state machine, Universal Tool Registry, `T0–T3` policy evaluator, loop detector, personal/project/agent memory read-write scopes.
-  - `packages/agent-adapters`: `CodingRuntimeAdapter` interface + initial `opencode` HTTP/SSE adapter (`127.0.0.1` + Basic Auth via Companion) + deterministic replay fixture adapter.
-  - `apps/web`: Ask/Plan/Edit/Agent/Autonomous modes, unified hunk diff accept/reject, Approval Queue drawer, live Agent Activity Panel.
-- **Acceptance Criteria:** Tests 6–8 from `NEXUS_SPEC.md` §48 (build portfolio app, fix real repo bug with diff/tests, ZIP bomb/symlink rejection, `T2`/`T3` approval pause & deny recovery, checkpoint rollback, OpenCode swapped in mock adapter contract test without touching UI/runtime tables).
+### Phase 4 — Full Agent Memory, Quality Intelligence & Replaceable `OpenCode` Coding Adapter
+- **Objective:** Extend Phase 3 `@nexus/agent-core` & `@nexus/coding-runtime` with persistent multi-scope agent memory, multi-mode Builder (`Ask`/`Plan`/`Edit`/`Agent`/`Autonomous`), unified hunk diff review UX, replaceable **`opencode serve`** external coding adapter, automated **Quality Intelligence** (test & static security analysis), `integrations/github`, and Playwright QA visual loop.
+- **Required Architecture & Packages:**
+  - `packages/coding-runtime` (extended): Replaceable `opencode` HTTP/SSE adapter (`127.0.0.1` + Basic Auth via Companion) obeying NEXUS-owned interface, permissions, approvals, and project context + deterministic replay fixture adapter.
+  - `integrations/github`: Repo/branch/PR connector gated behind `T3` approval.
+- **Acceptance Criteria:** Tests 6–8 from `NEXUS_SPEC.md` §48 (build portfolio app, fix real repo bug with diff/tests, ZIP bomb/symlink rejection, OpenCode swapped cleanly with deterministic/native adapter without altering UI, permissions, or memory tables, Quality Intelligence static + Playwright QA loop).
 
 ### Phase 5 — Context Expansion, Knowledge Browser, Model Council & Research Lab
 - **Objective:** Extend `@nexus/project-context` with multi-format document ingestion (PDF/DOCX/CSV/XLSX/Markdown), explicit memory visibility/toggle/delete controls, 7-mode Model Council orchestration, and SSRF-safe cited Research Lab (`NEXUS_SPEC.md` Tests 2, 4, 5).
