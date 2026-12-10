@@ -1745,7 +1745,6 @@ export class ProviderGateway {
             usage: normalizeUsageAndCost(null, activeCandidateForCleanup.pricingMetadata, "not_reported"),
             routeReason: `${activeRouteReasonForCleanup}; consumer_closed`,
           }).catch(() => undefined);
-          activePlatformReservationIdForCleanup = undefined;
         }
 
         if (idempotencyActive && req.conversationId && req.clientRequestId) {
