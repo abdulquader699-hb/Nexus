@@ -1413,6 +1413,65 @@ describe("Priority 2 API: Membership, Conversation Export, and D-024 Platform Po
     });
     expect(adminInviteAdmin.statusCode).toBe(403);
 
+    // P1-B regression: Concurrent invitation accept race + admin hierarchy guards
+    const extraAdmin = await registerP2User("extraadmin");
+    const extraInvite = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/invitations`,
+      headers: { cookie: owner.cookie },
+      payload: { email: extraAdmin.email, role: "member" },
+    });
+    expect(extraInvite.statusCode).toBe(201);
+    const extraToken = extraInvite.json().inviteToken as string;
+
+    const concurrentAccepts = await Promise.all([
+      p2App.inject({
+        method: "POST",
+        url: "/api/v1/invitations/accept",
+        headers: { cookie: extraAdmin.cookie },
+        payload: { token: extraToken },
+      }),
+      p2App.inject({
+        method: "POST",
+        url: "/api/v1/invitations/accept",
+        headers: { cookie: extraAdmin.cookie },
+        payload: { token: extraToken },
+      }),
+    ]);
+    expect(concurrentAccepts.map((r) => r.statusCode).sort((a, b) => a - b)).toEqual([200, 409]);
+
+    const promoteExtra = await p2App.inject({
+      method: "PATCH",
+      url: `/api/v1/workspaces/${wsId}/members/${extraAdmin.userId}`,
+      headers: { cookie: owner.cookie },
+      payload: { role: "admin" },
+    });
+    expect(promoteExtra.statusCode).toBe(200);
+
+    // Non-owner admin cannot toggle canUsePlatformCredentials on owner or peer admin
+    const adminPatchOwner = await p2App.inject({
+      method: "PATCH",
+      url: `/api/v1/workspaces/${wsId}/members/${owner.userId}`,
+      headers: { cookie: invitee.cookie },
+      payload: { canUsePlatformCredentials: false },
+    });
+    expect(adminPatchOwner.statusCode).toBe(403);
+
+    const adminPatchPeerAdmin = await p2App.inject({
+      method: "PATCH",
+      url: `/api/v1/workspaces/${wsId}/members/${extraAdmin.userId}`,
+      headers: { cookie: invitee.cookie },
+      payload: { canUsePlatformCredentials: false },
+    });
+    expect(adminPatchPeerAdmin.statusCode).toBe(403);
+
+    const removeExtra = await p2App.inject({
+      method: "DELETE",
+      url: `/api/v1/workspaces/${wsId}/members/${extraAdmin.userId}`,
+      headers: { cookie: owner.cookie },
+    });
+    expect(removeExtra.statusCode).toBe(200);
+
     // Owner creates and revokes an invite for wrongUser; revoked token fails to accept
     const revInviteCreate = await p2App.inject({
       method: "POST",
@@ -1460,8 +1519,23 @@ describe("Priority 2 API: Membership, Conversation Export, and D-024 Platform Po
       payload: { title: "Invitee Private Thread" },
     });
     expect(privConvRes.statusCode).toBe(201);
+    const privConvId = privConvRes.json().conversation.id as string;
 
-    // 8. Owner removes invitee -> personal cred & private thread cleaned up; shared cred & owner membership stay
+    const privAttRes = await p2App.inject({
+      method: "POST",
+      url: `/api/v1/workspaces/${wsId}/conversations/${privConvId}/attachments`,
+      headers: { cookie: invitee.cookie },
+      payload: {
+        filename: "member-secret.png",
+        mimeType: "image/png",
+        contentBase64: VALID_PNG_BYTES.toString("base64"),
+      },
+    });
+    expect(privAttRes.statusCode).toBe(201);
+    const privAttDir = path.join(tempStorageDir, wsId, privConvId);
+    expect((await fs.readdir(privAttDir)).length).toBe(1);
+
+    // 8. Owner removes invitee -> personal cred & private thread cleaned up + blob drained; shared cred stays
     const delMember = await p2App.inject({
       method: "DELETE",
       url: `/api/v1/workspaces/${wsId}/members/${invitee.userId}`,
@@ -1471,6 +1545,8 @@ describe("Priority 2 API: Membership, Conversation Export, and D-024 Platform Po
     expect(delMember.json().removed).toBe(true);
     expect(delMember.json().personalCredentialsRemoved).toBe(1);
     expect(delMember.json().privateConversationsRemoved).toBe(1);
+    expect(delMember.json().blobsEnqueued).toBe(1);
+    expect((await fs.readdir(privAttDir).catch(() => [])).length).toBe(0);
 
     // Invitee is blocked from workspace endpoints after removal
     const postRemoveGet = await p2App.inject({
@@ -1751,7 +1827,7 @@ describe("Priority 2 API: Membership, Conversation Export, and D-024 Platform Po
     expect(polAfterSuspend.statusCode).toBe(200);
     expect(polAfterSuspend.json().policy.isSuspended).toBe(true);
 
-    // Platform admin lifts suspension -> workspace admin opts out -> platformModels immediately disappear
+    // Platform admin lifts suspension -> raise dailyRequestLimit to 2 (1 used, 1 remaining) and verify 3-way concurrent burst
     const unsuspendRes = await p2App.inject({
       method: "POST",
       url: `/api/v1/platform/admin/workspaces/${wsId}/platform-policy/unsuspend`,
@@ -1759,6 +1835,41 @@ describe("Priority 2 API: Membership, Conversation Export, and D-024 Platform Po
       payload: {},
     });
     expect(unsuspendRes.statusCode).toBe(200);
+
+    const raiseQuota = await p2App.inject({
+      method: "PUT",
+      url: `/api/v1/platform/admin/workspaces/${wsId}/platform-policy`,
+      headers: { cookie: platCookie },
+      payload: {
+        allowPlatformCredentials: true,
+        allowedProviderKeys: ["nvidia"],
+        allowedExternalModelIds: [nvidiaCat.externalModelId],
+        dailyRequestLimit: 2,
+        monthlyRequestLimit: 10,
+        perUserDailyRequestLimit: 5,
+      },
+    });
+    expect(raiseQuota.statusCode).toBe(200);
+
+    const burstResponses = await Promise.all([0, 1, 2].map((idx) =>
+      p2App.inject({
+        method: "POST",
+        url: `/api/v1/workspaces/${wsId}/conversations/${platConvId}/messages`,
+        headers: { cookie: owner.cookie },
+        payload: {
+          clientRequestId: randomUUID(),
+          mode: "send",
+          content: `Concurrent platform burst #${idx}`,
+          platformCatalogModelId: nvidiaCat.id,
+          routerMode: "manual",
+        },
+      })
+    ));
+    const burstCodes = burstResponses.map((r) => r.statusCode);
+    expect(burstCodes.filter((c) => c === 200).length).toBe(1);
+    expect(burstCodes.filter((c) => c === 429).length).toBe(2);
+
+    // Workspace admin opts out -> platformModels immediately disappear
 
     const optOutRes = await p2App.inject({
       method: "PATCH",

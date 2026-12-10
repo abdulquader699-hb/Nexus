@@ -1321,7 +1321,11 @@ export async function buildApp({
   registerModelsAndRoutingRoutes(app, intelligenceCtx);
   registerAttachmentRoutes(app, intelligenceCtx);
   registerConversationAndUsageRoutes(app, intelligenceCtx);
-  registerMembershipRoutes(app, { db, requireSession });
+  registerMembershipRoutes(app, {
+    db,
+    attachmentStorage: intelligenceCtx.attachmentStorage,
+    requireSession,
+  });
   registerPlatformPolicyRoutes(app, {
     db,
     requireSession,

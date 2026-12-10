@@ -5,6 +5,7 @@ import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import {
   auditEvents,
+  drainAttachmentPurgeQueue,
   removeWorkspaceMember,
   user,
   withWorkspaceScope,
@@ -13,7 +14,7 @@ import {
   workspaces,
   type NexusDatabase,
 } from "@nexus/db";
-import { hashDeletedEntityId } from "@nexus/security";
+import { hashDeletedEntityId, type AttachmentStorage } from "@nexus/security";
 import {
   AcceptWorkspaceInvitationSchema,
   ApiErrorSchema,
@@ -45,12 +46,13 @@ export function registerMembershipRoutes(
   app: FastifyInstance,
   deps: {
     db: NexusDatabase;
+    attachmentStorage: AttachmentStorage;
     requireSession: (
       request: FastifyRequest
     ) => Promise<{ user: { id: string; name: string; email: string } }>;
   }
 ): void {
-  const { db, requireSession } = deps;
+  const { db, attachmentStorage, requireSession } = deps;
   const typed = app.withTypeProvider<ZodTypeProvider>();
 
   typed.get(
@@ -288,6 +290,7 @@ export function registerMembershipRoutes(
                 eq(workspaceInvitations.id, request.params.invitationId)
               )
             )
+            .for("update")
             .limit(1);
 
           if (!inv) {
@@ -358,130 +361,143 @@ export function registerMembershipRoutes(
       const tokenHash = createHash("sha256").update(request.body.token).digest("hex");
       const now = new Date();
 
-      return db.transaction(async (tx) => {
-        await tx.execute(
-          sql`SELECT set_config('app.current_user_email', ${userEmailNormalized}, true), set_config('app.current_invite_token_hash', ${tokenHash}, true), set_config('app.current_user_id', ${sess.user.id}, true)`
-        );
-
-        const [inv] = await tx
-          .select()
-          .from(workspaceInvitations)
-          .where(eq(workspaceInvitations.tokenHash, tokenHash))
-          .limit(1);
-
-        if (!inv) {
-          throw new HttpError(
-            403,
-            "INVITATION_INVALID_OR_EMAIL_MISMATCH",
-            "Invitation token is invalid or does not match the signed-in account email."
+      try {
+        return await db.transaction(async (tx) => {
+          await tx.execute(
+            sql`SELECT set_config('app.current_user_email', ${userEmailNormalized}, true), set_config('app.current_invite_token_hash', ${tokenHash}, true), set_config('app.current_user_id', ${sess.user.id}, true)`
           );
-        }
 
-        if (inv.email.trim().toLowerCase() !== userEmailNormalized) {
-          throw new HttpError(
-            403,
-            "INVITATION_EMAIL_MISMATCH",
-            "Invitation belongs to a different email address."
+          const [inv] = await tx
+            .select()
+            .from(workspaceInvitations)
+            .where(eq(workspaceInvitations.tokenHash, tokenHash))
+            .for("update")
+            .limit(1);
+
+          if (!inv) {
+            throw new HttpError(
+              403,
+              "INVITATION_INVALID_OR_EMAIL_MISMATCH",
+              "Invitation token is invalid or does not match the signed-in account email."
+            );
+          }
+
+          if (inv.email.trim().toLowerCase() !== userEmailNormalized) {
+            throw new HttpError(
+              403,
+              "INVITATION_EMAIL_MISMATCH",
+              "Invitation belongs to a different email address."
+            );
+          }
+
+          await tx.execute(
+            sql`SELECT set_config('app.current_workspace_id', ${inv.workspaceId}, true)`
           );
-        }
 
-        await tx.execute(
-          sql`SELECT set_config('app.current_workspace_id', ${inv.workspaceId}, true)`
-        );
+          const [ws] = await tx
+            .select({
+              id: workspaces.id,
+              name: workspaces.name,
+              lifecycleState: workspaces.lifecycleState,
+            })
+            .from(workspaces)
+            .where(eq(workspaces.id, inv.workspaceId))
+            .limit(1);
 
-        const [ws] = await tx
-          .select({
-            id: workspaces.id,
-            name: workspaces.name,
-            lifecycleState: workspaces.lifecycleState,
-          })
-          .from(workspaces)
-          .where(eq(workspaces.id, inv.workspaceId))
-          .limit(1);
+          if (!ws || ws.lifecycleState === "purging" || ws.lifecycleState === "deleted") {
+            throw new HttpError(404, "WORKSPACE_NOT_FOUND", "Workspace no longer exists.");
+          }
+          if (ws.lifecycleState !== "active") {
+            throw new HttpError(
+              409,
+              "WORKSPACE_DELETION_FROZEN",
+              "Workspace is frozen pending deletion; invitations cannot be accepted."
+            );
+          }
 
-        if (!ws || ws.lifecycleState === "purging" || ws.lifecycleState === "deleted") {
-          throw new HttpError(404, "WORKSPACE_NOT_FOUND", "Workspace no longer exists.");
-        }
-        if (ws.lifecycleState !== "active") {
-          throw new HttpError(
-            409,
-            "WORKSPACE_DELETION_FROZEN",
-            "Workspace is frozen pending deletion; invitations cannot be accepted."
-          );
-        }
+          if (inv.revokedAt) {
+            throw new HttpError(409, "INVITATION_REVOKED", "This invitation has been revoked.");
+          }
+          if (inv.acceptedAt) {
+            throw new HttpError(
+              409,
+              "INVITATION_ALREADY_ACCEPTED",
+              "This invitation has already been accepted."
+            );
+          }
+          if (inv.expiresAt.getTime() <= now.getTime()) {
+            throw new HttpError(410, "INVITATION_EXPIRED", "This invitation has expired.");
+          }
 
-        if (inv.revokedAt) {
-          throw new HttpError(409, "INVITATION_REVOKED", "This invitation has been revoked.");
-        }
-        if (inv.acceptedAt) {
+          const [existing] = await tx
+            .select({ id: workspaceMembers.id })
+            .from(workspaceMembers)
+            .where(
+              and(
+                eq(workspaceMembers.workspaceId, inv.workspaceId),
+                eq(workspaceMembers.userId, sess.user.id)
+              )
+            )
+            .limit(1);
+
+          if (existing) {
+            throw new HttpError(
+              409,
+              "ALREADY_A_MEMBER",
+              "You are already a member of this workspace."
+            );
+          }
+
+          await tx.insert(workspaceMembers).values({
+            workspaceId: inv.workspaceId,
+            userId: sess.user.id,
+            role: inv.role,
+            canUsePlatformCredentials: true,
+          });
+
+          await tx
+            .update(workspaceInvitations)
+            .set({
+              acceptedAt: now,
+              acceptedByUserId: sess.user.id,
+            })
+            .where(
+              and(
+                eq(workspaceInvitations.workspaceId, inv.workspaceId),
+                eq(workspaceInvitations.id, inv.id)
+              )
+            );
+
+          await tx.insert(auditEvents).values({
+            workspaceId: inv.workspaceId,
+            userId: sess.user.id,
+            action: "member.invitation_accepted",
+            resourceType: "workspace_invitation",
+            resourceId: inv.id,
+            metadata: {
+              role: inv.role,
+              acceptedUserIdHash: hashDeletedEntityId("user", sess.user.id),
+            },
+          });
+
+          return {
+            accepted: true,
+            workspaceId: inv.workspaceId,
+            workspaceName: ws.name,
+            role: inv.role as WorkspaceInvitationRole,
+          };
+        });
+      } catch (err) {
+        const pgErr = err as { code?: string };
+        if (pgErr?.code === "23505") {
           throw new HttpError(
             409,
             "INVITATION_ALREADY_ACCEPTED",
             "This invitation has already been accepted."
           );
         }
-        if (inv.expiresAt.getTime() <= now.getTime()) {
-          throw new HttpError(410, "INVITATION_EXPIRED", "This invitation has expired.");
-        }
-
-        const [existing] = await tx
-          .select({ id: workspaceMembers.id })
-          .from(workspaceMembers)
-          .where(
-            and(
-              eq(workspaceMembers.workspaceId, inv.workspaceId),
-              eq(workspaceMembers.userId, sess.user.id)
-            )
-          )
-          .limit(1);
-
-        if (existing) {
-          throw new HttpError(
-            409,
-            "ALREADY_A_MEMBER",
-            "You are already a member of this workspace."
-          );
-        }
-
-        await tx.insert(workspaceMembers).values({
-          workspaceId: inv.workspaceId,
-          userId: sess.user.id,
-          role: inv.role,
-          canUsePlatformCredentials: true,
-        });
-
-        await tx
-          .update(workspaceInvitations)
-          .set({
-            acceptedAt: now,
-            acceptedByUserId: sess.user.id,
-          })
-          .where(
-            and(
-              eq(workspaceInvitations.workspaceId, inv.workspaceId),
-              eq(workspaceInvitations.id, inv.id)
-            )
-          );
-
-        await tx.insert(auditEvents).values({
-          workspaceId: inv.workspaceId,
-          userId: sess.user.id,
-          action: "member.invitation_accepted",
-          resourceType: "workspace_invitation",
-          resourceId: inv.id,
-          metadata: {
-            role: inv.role,
-            acceptedUserIdHash: hashDeletedEntityId("user", sess.user.id),
-          },
-        });
-
-        return {
-          accepted: true,
-          workspaceId: inv.workspaceId,
-          workspaceName: ws.name,
-          role: inv.role as WorkspaceInvitationRole,
-        };
-      });
+        throw err;
+      }
     }
   );
 
@@ -534,6 +550,25 @@ export function registerMembershipRoutes(
 
           if (!targetRow) {
             throw new HttpError(404, "MEMBER_NOT_FOUND", "Workspace member not found.");
+          }
+
+          if (targetRow.role === "owner" && actorRole !== "owner") {
+            throw new HttpError(
+              403,
+              "INSUFFICIENT_ROLE",
+              "Only the workspace owner may update owner permissions."
+            );
+          }
+          if (
+            targetRow.role === "admin" &&
+            targetRow.userId !== actorUserId &&
+            actorRole !== "owner"
+          ) {
+            throw new HttpError(
+              403,
+              "INSUFFICIENT_ROLE",
+              "Only a workspace owner may modify another administrator."
+            );
           }
 
           if (request.body.role !== undefined) {
@@ -638,11 +673,17 @@ export function registerMembershipRoutes(
     },
     async (request) => {
       const sess = await requireSession(request);
-      return removeWorkspaceMember(db, {
+      const result = await removeWorkspaceMember(db, {
         workspaceId: request.params.workspaceId,
         actorUserId: sess.user.id,
         targetUserId: request.params.memberUserId,
       });
+      if (result.blobsEnqueued > 0) {
+        await drainAttachmentPurgeQueue(db, attachmentStorage, { batchSize: 50 }).catch(
+          () => undefined
+        );
+      }
+      return result;
     }
   );
 }
