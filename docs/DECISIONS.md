@@ -268,3 +268,14 @@ All entries record verification date, evidence, alternatives considered, and app
 - **Date:** 2026-12-10
 - **Status:** **Approved (Blueprint Finalized — Implementation Deferred to Stage 3.0 for Code)**
 - **Decision:** Designate [docs/ROADMAP.md](file:///c:/Users/abdulquader/OneDrive/Desktop/Nexus/docs/ROADMAP.md) (`Phase 3`–`Phase 11`) as the single authoritative phase numbering source across `ROADMAP.md`, `DECISIONS.md`, `NEXUS_EXPANDED_MASTER_SPEC.md`, `TRACEABILITY.md`, and live frontend metadata (`NEXUS_NAV_ITEMS` in `packages/shared-types/src/index.ts`, updated in Stage 3.0). Preserve all approved capabilities without omission or unintended relocation, including **NEXUS Deploy** (`D-027`, Vercel first via user-owned accounts) in Phases 10–11.
+
+---
+
+### D-034 — Companion Protocol v2, Development Plane CSWSH Defenses & Terminal Lifecycle (Stage 3.2 Increment 1)
+- **Date:** 2026-12-18
+- **Status:** **Implemented & Security-Remediated (Stage 3.2 Increment 1)**
+- **Decision:**
+  - Advance Companion WSS protocol to **v2** (`COMPANION_PROTOCOL_VERSION = 2`) supporting project-contained filesystem metadata (`stat_file`), atomic file operations, literal exact-match patch application, structured `shell: false` execution, and multiplexed interactive PTY session control (`pty_open`, `pty_write`, `pty_resize`, `pty_close`) with asynchronous `pty_output` / `pty_exit` relay frames and timestamp-aware replay nonce pruning. v1 daemons fail handshake cleanly rather than silently ignoring new tasks.
+  - Enforce canonical target immutable-sensitive-path containment (`paths.ts`, `policy.ts`, `filesystem.ts`) on both lexical relative paths and resolved realpath targets inside the project root so in-root symlinks/junctions (`.env`, `.ssh`, `.git/hooks`) cannot bypass the denylist.
+  - Enforce CSWSH defense on `/api/v1/development/ws` via strict `Origin` allowlist checks rejecting missing, empty, `"null"`, malformed, and unlisted origins (`4400`) **plus** bounded single-use 30-second CSPRNG `ws-ticket`s (`POST /api/v1/development/ws-ticket`, CSRF-protected) scoped strictly to `(userId, workspaceId, projectId, deviceId)`.
+  - Enforce symmetric, fail-closed terminal session teardown: browser WebSocket closure, UI project/workspace switching, device revocation, or unexpected Companion disconnects propagate `device_offline` notifications, terminate host PTY trees, close affected browser sockets (`4403`), clear buffered input, and idempotently transition `terminal_sessions` rows to `closed` / `terminated` under advisory-locked per-device concurrency limits.

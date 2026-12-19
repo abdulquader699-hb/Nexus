@@ -31,7 +31,7 @@
 | `motion` | `15.0.2` | MIT (Motion+ paid) | Core `motion` MIT free commercial | Active | Yes | App & Animation Studio motion | Do not install Motion+ paid assets |
 | `three` / `@react-three/fiber` | `0.187.0` / `9.8.2` | MIT / MIT | Permissive | Active; WebGL/WebGPU | Yes (RTX 3050 supported; lazy-load) | Landing 3D & Phase 8 3D scenes | Pause when hidden; static fallback for weak GPUs |
 | `monaco-editor` / `@monaco-editor/react` | `0.58.0` / `4.7.0` | MIT / MIT | Permissive | Active (Microsoft) | Yes | Phase 3 IDE editor | Heavy bundle — lazy-load in Development workspace only |
-| `@xterm/xterm` | `6.0.0` | MIT | Permissive | Active | Yes | Phase 3 terminal UI | Requires backend PTY (`node-pty` risk noted in D-009) |
+| `@xterm/xterm` / `@xterm/addon-fit` | `6.0.0` / `0.11.0` | MIT / MIT | Permissive | Active | Yes | Phase 3 terminal UI | Requires backend PTY (`node-pty` risk noted in D-009); lazy-loaded client-side in Stage 3.2 Increment 1 |
 | `playwright` / `@playwright/test` | `1.65.2` | Apache-2.0 | Permissive | Active (Microsoft) | Yes | E2E tests + Phase 3 browser preview | Launches Chromium on demand; do not keep idle |
 | `@xyflow/react` | `13.0.3` | MIT | Permissive | Active | Yes | Phase 9 Automation canvas | NEXUS owns node schema and execution |
 | `@modelcontextprotocol/sdk` | `1.32.2` | MIT | Permissive | Active (Anthropic/MCP) | Yes | Phase 10 MCP Hub & client | Wrap with strict allowlists and approval gates |

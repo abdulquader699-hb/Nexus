@@ -14,6 +14,38 @@ export interface PtyCapabilityReport {
   reason?: string;
 }
 
+/**
+ * Interactive PTY session descriptor. The shell always starts inside the granted
+ * project root and never inherits NEXUS/credential environment variables.
+ */
+export interface PtySessionDescriptor {
+  sessionId: string;
+  workspaceId: string;
+  projectId: string;
+  executionMode: CompanionExecutionMode;
+  shellType: "powershell" | "wsl2_bash";
+  /** Canonical host path (Windows) or canonical Linux path (WSL2) of the working directory. */
+  cwdRealPath: string;
+  cols: number;
+  rows: number;
+}
+
+export interface ManagedPtySession {
+  sessionId: string;
+  workspaceId: string;
+  projectId: string;
+  shellType: "powershell" | "wsl2_bash";
+  pid: number;
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  terminate(): Promise<void>;
+}
+
+export interface PtySessionCallbacks {
+  onData: (data: string) => void;
+  onExit: (exitCode: number | null) => void;
+}
+
 export interface ManagedProcessExecutionResult {
   requestId: string;
   status: "completed" | "failed" | "cancelled" | "timed_out";
@@ -122,19 +154,84 @@ export function probePtyCapability(): PtyCapabilityReport {
 }
 
 /**
+ * Environment variables forwarded into an interactive PTY.
+ *
+ * This is a strict allowlist: NEXUS master keys, API credentials, bearer tokens and
+ * every other secret-shaped variable are never inherited by the interactive shell.
+ * `APPDATA` / `LOCALAPPDATA` are intentionally excluded because the Companion's own
+ * DPAPI-sealed key material lives under `%LOCALAPPDATA%\nexus-companion`.
+ */
+const PTY_ENV_ALLOWLIST = [
+  "SystemRoot",
+  "windir",
+  "SystemDrive",
+  "COMSPEC",
+  "PATH",
+  "PATHEXT",
+  "TEMP",
+  "TMP",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "ProgramFiles",
+  "ProgramFiles(x86)",
+  "ProgramW6432",
+  "NUMBER_OF_PROCESSORS",
+  "OS",
+  "PROCESSOR_ARCHITECTURE",
+  "PROCESSOR_IDENTIFIER",
+  "PROCESSOR_LEVEL",
+  "PROCESSOR_REVISION",
+  "HOME",
+  "SHELL",
+  "LANG",
+  "LC_ALL",
+  "TERM",
+  "TZ",
+  "USERNAME",
+  "USER",
+  "LOGNAME",
+  "WSLENV",
+] as const;
+
+function buildPtyEnv(executionMode: CompanionExecutionMode): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const key of PTY_ENV_ALLOWLIST) {
+    const value = process.env[key];
+    if (typeof value === "string" && value.length > 0) {
+      env[key] = value;
+    }
+  }
+  if (executionMode === "windows_native") {
+    env.SystemRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
+    env.PATHEXT = process.env.PATHEXT?.trim() || ".COM;.EXE;.BAT;.CMD";
+    env.TERM = "xterm-256color";
+  } else {
+    env.TERM = "xterm-256color";
+    env.LANG = env.LANG || "C.UTF-8";
+  }
+  return env;
+}
+
+/**
  * Tracks active host child processes and PTYs by workspace/project/requestId, enforcing
  * timeouts, output byte ceilings, AbortSignal propagation, and full tree termination.
  */
 export class CompanionProcessManager {
   private readonly maxConcurrent: number;
   private readonly activeProcesses = new Map<string, TrackedProcess>();
+  private readonly ptySessions = new Map<string, ManagedPtySession>();
 
   constructor(options?: { maxConcurrent?: number }) {
     this.maxConcurrent = Math.max(1, options?.maxConcurrent ?? 4);
   }
 
   get activeCount(): number {
-    return this.activeProcesses.size;
+    return this.activeProcesses.size + this.ptySessions.size;
+  }
+
+  get activePtyCount(): number {
+    return this.ptySessions.size;
   }
 
   async runStructuredCommand(params: {
@@ -290,65 +387,137 @@ export class CompanionProcessManager {
   }
 
   /**
-   * Stage 3.1 PTY compatibility foundation: spawns an isolated PTY handle bound to workspace/project
-   * (Stage 3.2 exposes live interactive terminal streaming in Development Studio).
+   * Opens a tracked interactive PTY bound to a workspace/project/session.
+   *
+   * Windows native defaults to Windows PowerShell; WSL2 mode launches Ubuntu 24.04
+   * bash through the trusted `wsl.exe` launcher. The shell always starts inside the
+   * granted project root and receives only the sanitized allowlisted environment.
    */
-  spawnTrackedPtySmoke(params: {
-    sessionId: string;
-    workspaceId: string;
-    projectId: string;
-    executionMode: CompanionExecutionMode;
-    cwdRealPath: string;
-    commandLine: string;
-    cols?: number;
-    rows?: number;
-  }): { pty: NodePtyInstance; terminate: () => Promise<void> } {
+  openPtySession(
+    descriptor: PtySessionDescriptor,
+    callbacks: PtySessionCallbacks
+  ): ManagedPtySession {
     const ptyMod = loadNodePtyModule();
     if (!ptyMod) {
       throw new Error("node-pty is unavailable on this workstation.");
     }
+    if (this.ptySessions.has(descriptor.sessionId)) {
+      throw new Error(`PTY session '${descriptor.sessionId}' already exists.`);
+    }
+    if (this.ptySessions.size >= this.maxConcurrent) {
+      throw new Error(`Companion concurrent PTY limit (${this.maxConcurrent}) reached.`);
+    }
+
     const sysRoot = process.env.SystemRoot?.trim() || "C:\\Windows";
     const shellExe =
-      params.executionMode === "windows_native"
+      descriptor.executionMode === "windows_native"
         ? path.win32.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
         : path.win32.join(sysRoot, "System32", "wsl.exe");
     const args =
-      params.executionMode === "windows_native"
-        ? ["-NoLogo", "-NoProfile", "-Command", params.commandLine]
-        : ["-d", "Ubuntu-24.04", "--cd", params.cwdRealPath, "--exec", "/bin/bash", "-lc", params.commandLine];
+      descriptor.executionMode === "windows_native"
+        ? ["-NoLogo", "-NoProfile"]
+        : [
+            "-d",
+            "Ubuntu-24.04",
+            "--cd",
+            descriptor.cwdRealPath,
+            "--exec",
+            "/bin/bash",
+            "-i",
+          ];
 
-    const pty = ptyMod.spawn(shellExe, args, {
-      cols: params.cols ?? 100,
-      rows: params.rows ?? 30,
-      cwd: params.executionMode === "windows_native" ? params.cwdRealPath : undefined,
-      env: { SystemRoot: sysRoot, TERM: "xterm-256color" },
-    });
+    const cols = Math.max(20, Math.min(descriptor.cols, 400));
+    const rows = Math.max(5, Math.min(descriptor.rows, 160));
 
-    const terminate = async () => {
-      try {
-        pty.kill();
-      } catch {
-        // ignore already closed
-      }
-      await killProcessTree(pty.pid);
-      this.activeProcesses.delete(params.sessionId);
+    let pty: NodePtyInstance;
+    try {
+      pty = ptyMod.spawn(shellExe, args, {
+        name: "xterm-256color",
+        cols,
+        rows,
+        cwd: descriptor.executionMode === "windows_native" ? descriptor.cwdRealPath : undefined,
+        env: buildPtyEnv(descriptor.executionMode),
+        ...(process.platform === "win32" ? { useConpty: true } : {}),
+      });
+    } catch (err) {
+      throw new Error(
+        `Failed to start interactive shell: ${err instanceof Error ? err.message : "unknown error"}`,
+        { cause: err }
+      );
+    }
+
+    const session: ManagedPtySession = {
+      sessionId: descriptor.sessionId,
+      workspaceId: descriptor.workspaceId,
+      projectId: descriptor.projectId,
+      shellType: descriptor.shellType,
+      pid: pty.pid,
+      write: (data: string) => {
+        try {
+          pty.write(data);
+        } catch {
+          // Session already exited; the exit callback reports the terminal state.
+        }
+      },
+      resize: (nextCols: number, nextRows: number) => {
+        try {
+          pty.resize(
+            Math.max(20, Math.min(nextCols, 400)),
+            Math.max(5, Math.min(nextRows, 160))
+          );
+        } catch {
+          // Resize on an exited session is a no-op.
+        }
+      },
+      terminate: async () => {
+        // On Windows, node-pty's own `kill()` spawns a ConPTY console-list agent that
+        // calls AttachConsole(); when the Companion already owns a console the agent
+        // fails and takes the daemon down with an unhandled rejection. Terminating the
+        // host shell tree with taskkill is both reliable and side-effect free, and
+        // node-pty still observes the exit through its ConPTY output socket.
+        if (process.platform !== "win32") {
+          try {
+            pty.kill();
+          } catch {
+            // already closed
+          }
+        }
+        await killProcessTree(pty.pid);
+        this.ptySessions.delete(descriptor.sessionId);
+      },
     };
 
-    this.activeProcesses.set(params.sessionId, {
-      requestId: params.sessionId,
-      workspaceId: params.workspaceId,
-      projectId: params.projectId,
-      terminate,
+    this.ptySessions.set(descriptor.sessionId, session);
+
+    pty.onData((data: string) => {
+      callbacks.onData(data);
     });
 
-    pty.onExit(() => {
-      this.activeProcesses.delete(params.sessionId);
+    pty.onExit((event: { exitCode: number; signal?: number }) => {
+      this.ptySessions.delete(descriptor.sessionId);
+      callbacks.onExit(typeof event.exitCode === "number" ? event.exitCode : null);
     });
 
-    return { pty, terminate };
+    return session;
+  }
+
+  getPtySession(sessionId: string): ManagedPtySession | null {
+    return this.ptySessions.get(sessionId) ?? null;
+  }
+
+  async closePtySession(sessionId: string): Promise<boolean> {
+    const session = this.ptySessions.get(sessionId);
+    if (!session) return false;
+    await session.terminate();
+    return true;
   }
 
   async cancelByRequestId(requestId: string): Promise<boolean> {
+    const pty = this.ptySessions.get(requestId);
+    if (pty) {
+      await pty.terminate();
+      return true;
+    }
     const entry = this.activeProcesses.get(requestId);
     if (!entry) return false;
     await entry.terminate("cancelled");
@@ -359,12 +528,19 @@ export class CompanionProcessManager {
     const matching = [...this.activeProcesses.values()].filter(
       (p) => p.workspaceId === workspaceId && p.projectId === projectId
     );
+    const matchingPtys = [...this.ptySessions.values()].filter(
+      (p) => p.workspaceId === workspaceId && p.projectId === projectId
+    );
     await Promise.all(matching.map((p) => p.terminate("cancelled")));
-    return matching.length;
+    await Promise.all(matchingPtys.map((p) => p.terminate()));
+    return matching.length + matchingPtys.length;
   }
 
   async terminateAll(): Promise<void> {
     const all = [...this.activeProcesses.values()];
+    const allPtys = [...this.ptySessions.values()];
     await Promise.all(all.map((p) => p.terminate("cancelled")));
+    await Promise.all(allPtys.map((p) => p.terminate()));
+    this.ptySessions.clear();
   }
 }

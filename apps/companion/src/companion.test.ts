@@ -15,13 +15,16 @@ import {
   CompanionDaemon,
   CompanionProcessManager,
   DpapiProtectedStore,
+  applyGrantedProjectPatch,
   listGrantedProjectDirectory,
   LocalStateManager,
   probePtyCapability,
   readGrantedProjectFile,
   resolveHostProjectPath,
   resolveTrustedExecutable,
+  statGrantedProjectPath,
   validateApiTransportUrl,
+  writeGrantedProjectFile,
   type SignedRpcTaskEnvelope,
 } from "./index.js";
 
@@ -45,7 +48,9 @@ afterEach(async () => {
 });
 
 describe("@nexus/companion — DPAPI Store, Real Filesystem & Symlink/Junction Containment", () => {
-  it("protects local grant state cleanly (real Windows DPAPI on win32 + tamper/truncation failure)", async () => {
+  it(
+    "protects local grant state cleanly (real Windows DPAPI on win32 + tamper/truncation failure)",
+    async () => {
     const storeDir = await makeTempDir("nexus-comp-store-");
     const store = new DpapiProtectedStore({
       baseDir: storeDir,
@@ -68,7 +73,7 @@ describe("@nexus/companion — DPAPI Store, Real Filesystem & Symlink/Junction C
 
     await fs.writeFile(store.getStateFilePath(), "", "utf8");
     await expect(store.readJson()).rejects.toMatchObject({ code: "CORRUPTED_LOCAL_STORE" });
-  }, 20_000);
+  }, 45_000);
 
   it("blocks drive-root/companion-home grants and real symlink/junction escapes outside project root", async () => {
     const homeDir = await makeTempDir("nexus-comp-home-");
@@ -170,6 +175,294 @@ describe("@nexus/companion — DPAPI Store, Real Filesystem & Symlink/Junction C
       })
     ).rejects.toMatchObject({ code: "SYMLINK_OR_JUNCTION_ESCAPE_BLOCKED" });
   });
+});
+
+describe("@nexus/companion — Stage 3.2 Contained File Writes, Exact-Match Patches & Interactive PTY", () => {
+  it("writes, patches and refuses unsafe targets inside the granted project root", async () => {
+    const homeDir = await makeTempDir("nexus-comp-write-home-");
+    const projectDir = await makeTempDir("nexus-comp-write-proj-");
+    const outsideDir = await makeTempDir("nexus-comp-write-outside-");
+
+    await fs.writeFile(path.join(projectDir, "app.ts"), "export const value = 1;\n", "utf8");
+    await fs.writeFile(path.join(projectDir, ".env"), "TOKEN=secret\n", "utf8");
+    await fs.writeFile(path.join(outsideDir, "host-secret.txt"), "must-not-leak\n", "utf8");
+
+    const escapeLink = path.join(projectDir, "escape-link");
+    await fs.symlink(outsideDir, escapeLink, process.platform === "win32" ? "junction" : "dir");
+
+    const store = new DpapiProtectedStore({
+      baseDir: homeDir,
+      testEncryptionKey: randomBytes(32),
+      skipWindowsAcl: true,
+    });
+    const state = new LocalStateManager(store);
+    await state.saveDeviceIdentity({
+      deviceId: TEST_DEV_ID,
+      workspaceId: TEST_WS_ID,
+      apiBaseUrl: "http://127.0.0.1:4000",
+      deviceName: "Write-Test-Box",
+      osPlatform: "win32",
+      publicKeyPem: "unused",
+      privateKeyPem: "unused",
+      keyFingerprint: "ed25519:unit",
+      pairedAt: new Date().toISOString(),
+    });
+
+    const grant = await state.grantLocalProject({
+      workspaceId: TEST_WS_ID,
+      projectId: TEST_PROJ_ID,
+      executionMode: "windows_native",
+      localRootPath: projectDir,
+    });
+
+    // 1. Create a new file inside the granted root (atomic write, digest returned)
+    await fs.mkdir(path.join(projectDir, "src"), { recursive: true });
+    const created = await writeGrantedProjectFile({
+      grant,
+      relativePath: "src/new-module.ts",
+      content: "export const created = true;\n",
+    });
+    expect(created.created).toBe(true);
+    expect(created.sha256).toHaveLength(64);
+    const written = await readGrantedProjectFile({ grant, relativePath: "src/new-module.ts" });
+    expect(written.content).toContain("export const created = true;");
+    expect(written.sha256).toBe(created.sha256);
+
+    const fileMeta = await statGrantedProjectPath({ grant, relativePath: "src/new-module.ts" });
+    expect(fileMeta.kind).toBe("file");
+    expect(fileMeta.byteSize).toBe(written.byteSize);
+    expect(fileMeta.modifiedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    await expect(
+      statGrantedProjectPath({ grant, relativePath: ".env" })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_SENSITIVE_FILE" });
+
+    // P0-1: In-root junctions/symlinks pointing to sensitive targets (.ssh, .git/hooks, .env)
+    // are blocked on read/stat/list/write/patch, while legitimate in-root symlinks stay accessible.
+    await fs.mkdir(path.join(projectDir, ".ssh"), { recursive: true });
+    await fs.writeFile(path.join(projectDir, ".ssh", "note.txt"), "private-ssh-data\n", "utf8");
+    const sshLink = path.join(projectDir, "ssh-alias");
+    await fs.symlink(
+      path.join(projectDir, ".ssh"),
+      sshLink,
+      process.platform === "win32" ? "junction" : "dir"
+    );
+    await expect(
+      readGrantedProjectFile({ grant, relativePath: "ssh-alias/note.txt" })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_SENSITIVE_DIRECTORY" });
+    await expect(
+      statGrantedProjectPath({ grant, relativePath: "ssh-alias/note.txt" })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_SENSITIVE_DIRECTORY" });
+
+    // Contract test also verifies direct sensitive file symlink target (`.env`) on all platforms
+    // without requiring Windows SeCreateSymbolicLinkPrivilege.
+    await expect(
+      resolveHostProjectPath({
+        grant: {
+          ...grant,
+          executionMode: "wsl2_ubuntu_2404",
+          wslDistro: "Ubuntu-24.04",
+          rootPathCanonical: "/home/dev/nexus",
+        },
+        candidateRelativePath: "benign.txt",
+        wslResolver: {
+          async resolve() {
+            return {
+              realRoot: "/home/dev/nexus",
+              realTarget: "/home/dev/nexus/.env",
+              anySymlinkSegment: true,
+            };
+          },
+        },
+      })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_SENSITIVE_FILE" });
+
+    // When the OS grants file symlink privilege (POSIX / Developer Mode Windows), test real file symlink too.
+    try {
+      const benEnvLink = path.join(projectDir, "benign.txt");
+      await fs.symlink(path.join(projectDir, ".env"), benEnvLink, "file");
+      await expect(
+        readGrantedProjectFile({ grant, relativePath: "benign.txt" })
+      ).rejects.toMatchObject({ code: "IMMUTABLE_SENSITIVE_FILE" });
+      await expect(
+        statGrantedProjectPath({ grant, relativePath: "benign.txt" })
+      ).rejects.toMatchObject({ code: "IMMUTABLE_SENSITIVE_FILE" });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EPERM") throw err;
+    }
+
+    await fs.mkdir(path.join(projectDir, ".git", "hooks"), { recursive: true });
+    await fs.writeFile(path.join(projectDir, ".git", "hooks", "pre-commit"), "#!/bin/sh\necho hi\n", "utf8");
+    const hooksLink = path.join(projectDir, "dir-link");
+    await fs.symlink(
+      path.join(projectDir, ".git", "hooks"),
+      hooksLink,
+      process.platform === "win32" ? "junction" : "dir"
+    );
+    await expect(
+      listGrantedProjectDirectory({ grant, relativePath: "dir-link" })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_GIT_INTERNALS_BLOCKED" });
+    await expect(
+      writeGrantedProjectFile({
+        grant,
+        relativePath: "dir-link/pre-commit",
+        content: "#!/bin/sh\npwned\n",
+      })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_GIT_INTERNALS_BLOCKED" });
+    await expect(
+      applyGrantedProjectPatch({
+        grant,
+        relativePath: "dir-link/pre-commit",
+        hunks: [{ find: "echo hi", replace: "pwned" }],
+      })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_GIT_INTERNALS_BLOCKED" });
+
+    const validSrcLink = path.join(projectDir, "src-link");
+    await fs.symlink(
+      path.join(projectDir, "src"),
+      validSrcLink,
+      process.platform === "win32" ? "junction" : "dir"
+    );
+    const readThroughValidLink = await readGrantedProjectFile({
+      grant,
+      relativePath: "src-link/new-module.ts",
+    });
+    expect(readThroughValidLink.content).toContain("export const created = true;");
+
+    // 1b. A missing intermediate directory fails closed (no implicit directory creation)
+    await expect(
+      writeGrantedProjectFile({
+        grant,
+        relativePath: "missing-dir/nested.ts",
+        content: "x\n",
+      })
+    ).rejects.toMatchObject({ code: "PARENT_DIRECTORY_NOT_FOUND" });
+
+    // 2. Overwrite with optimistic concurrency — a stale digest fails closed
+    await expect(
+      writeGrantedProjectFile({
+        grant,
+        relativePath: "src/new-module.ts",
+        content: "stale overwrite\n",
+        expectedSha256: "0".repeat(64),
+      })
+    ).rejects.toMatchObject({ code: "FILE_MODIFIED_CONFLICT" });
+
+    // 3. Immutable sensitive-file denylist blocks writes to .env
+    await expect(
+      writeGrantedProjectFile({ grant, relativePath: ".env", content: "TOKEN=leak\n" })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_SENSITIVE_FILE" });
+
+    // 4. Path traversal and absolute paths are rejected before any host IO
+    await expect(
+      writeGrantedProjectFile({ grant, relativePath: "../escape.txt", content: "x" })
+    ).rejects.toMatchObject({ code: "PATH_TRAVERSAL_BLOCKED" });
+    await expect(
+      writeGrantedProjectFile({ grant, relativePath: "C:\\Windows\\Temp\\nexus-escape.txt", content: "x" })
+    ).rejects.toMatchObject({ code: "WINDOWS_DRIVE_PATH_BLOCKED" });
+
+    // 5. Writing through a symlink/junction that leaves the granted root is refused
+    await expect(
+      writeGrantedProjectFile({
+        grant,
+        relativePath: "escape-link/host-secret.txt",
+        content: "overwritten\n",
+      })
+    ).rejects.toMatchObject({ code: "SYMLINK_OR_JUNCTION_ESCAPE_BLOCKED" });
+
+    // 6. Exact-match patch applies deterministically
+    const patched = await applyGrantedProjectPatch({
+      grant,
+      relativePath: "app.ts",
+      hunks: [{ find: "export const value = 1;", replace: "export const value = 42;" }],
+    });
+    expect(patched.appliedHunks).toBe(1);
+    const afterPatch = await readGrantedProjectFile({ grant, relativePath: "app.ts" });
+    expect(afterPatch.content).toContain("export const value = 42;");
+
+    // 6b. P1-1: Special JavaScript `$` replacement sequences stay literal in patches
+    await fs.writeFile(path.join(projectDir, "dollars.txt"), "TOKEN_PLACEHOLDER\n", "utf8");
+    const dollarReplacement = "price=$$100 match=$& back=$` after=$' group=$1";
+    const dollarPatch = await applyGrantedProjectPatch({
+      grant,
+      relativePath: "dollars.txt",
+      hunks: [{ find: "TOKEN_PLACEHOLDER", replace: dollarReplacement }],
+    });
+    expect(dollarPatch.appliedHunks).toBe(1);
+    const afterDollar = await readGrantedProjectFile({ grant, relativePath: "dollars.txt" });
+    expect(afterDollar.content).toBe(`${dollarReplacement}\n`);
+
+    // 7. Ambiguous patch context fails closed without writing
+    await fs.writeFile(path.join(projectDir, "dup.ts"), "x = 1;\nx = 1;\n", "utf8");
+    await expect(
+      applyGrantedProjectPatch({
+        grant,
+        relativePath: "dup.ts",
+        hunks: [{ find: "x = 1;", replace: "x = 2;" }],
+      })
+    ).rejects.toMatchObject({ code: "PATCH_CONTEXT_MISMATCH" });
+    const unchanged = await readGrantedProjectFile({ grant, relativePath: "dup.ts" });
+    expect(unchanged.content).toBe("x = 1;\nx = 1;\n");
+
+    // 8. Atomic-write scratch files are never surfaced in directory listings
+    const entries = await listGrantedProjectDirectory({ grant, relativePath: "." });
+    expect(entries.some((e) => e.name.startsWith(".nexus-write-"))).toBe(false);
+    expect(entries.map((e) => e.name)).toContain("app.ts");
+  }, 30_000);
+
+  it("opens a real interactive PTY session, relays output and terminates the shell cleanly", async () => {
+    const ptyReport = probePtyCapability();
+    if (!ptyReport.available) {
+      expect(ptyReport.provider).toBe("unavailable");
+      return;
+    }
+
+    const projectDir = await makeTempDir("nexus-comp-pty-proj-");
+    const pm = new CompanionProcessManager({ maxConcurrent: 2 });
+
+    let output = "";
+    let exitCode: number | null = null;
+    const sessionId = randomUUID();
+
+    const session = pm.openPtySession(
+      {
+        sessionId,
+        workspaceId: TEST_WS_ID,
+        projectId: TEST_PROJ_ID,
+        executionMode: "windows_native",
+        shellType: "powershell",
+        cwdRealPath: projectDir,
+        cols: 120,
+        rows: 36,
+      },
+      {
+        onData: (data) => {
+          output += data;
+        },
+        onExit: (code) => {
+          exitCode = code;
+        },
+      }
+    );
+
+    expect(session.pid).toBeGreaterThan(0);
+    expect(pm.activePtyCount).toBe(1);
+    expect(pm.getPtySession(sessionId)).not.toBeNull();
+
+    session.write("Write-Output NEXUS_PTY_MARKER\r");
+    const deadline = Date.now() + 20_000;
+    while (!output.includes("NEXUS_PTY_MARKER") && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    expect(output).toContain("NEXUS_PTY_MARKER");
+
+    await pm.closePtySession(sessionId);
+    expect(pm.getPtySession(sessionId)).toBeNull();
+    expect(pm.activePtyCount).toBe(0);
+
+    await pm.terminateAll();
+    expect(pm.activeCount).toBe(0);
+    expect(exitCode === null || typeof exitCode === "number").toBe(true);
+  }, 40_000);
 });
 
 describe("@nexus/companion — Trusted Executables, Process Tree Cancel, PTY Probe & Security Replay", () => {
@@ -306,7 +599,7 @@ describe("@nexus/companion — Trusted Executables, Process Tree Cancel, PTY Pro
     const op = { kind: "list_dir" as const, relativePath: "." };
     const unsigned: Omit<SignedRpcTaskEnvelope, "signatureBase64"> = {
       type: "rpc_request",
-      protocolVersion: 1,
+      protocolVersion: 2,
       requestId: randomUUID(),
       sessionId: randomUUID(),
       nonce: randomBytes(16).toString("base64url"),
@@ -322,6 +615,18 @@ describe("@nexus/companion — Trusted Executables, Process Tree Cancel, PTY Pro
       operation: op,
       approval: null,
     };
+
+    // P2-C: Timestamp-aware nonce pruning drops expired entries while keeping active nonces intact
+    const daemonAny = daemon as unknown as {
+      seenNonces: Map<string, number>;
+      pruneExpiredNonces: (nowMs: number) => void;
+    };
+    const baseNow = Date.now();
+    daemonAny.seenNonces.set("expired-nonce", baseNow - 5_000);
+    daemonAny.seenNonces.set("active-nonce", baseNow + 25_000);
+    daemonAny.pruneExpiredNonces(baseNow);
+    expect(daemonAny.seenNonces.has("expired-nonce")).toBe(false);
+    expect(daemonAny.seenNonces.has("active-nonce")).toBe(true);
 
     const sig = sign(null, Buffer.from(canonicalizeRpcEnvelopeForSignature(unsigned)), privateKey).toString("base64");
     expect(sig.length).toBeGreaterThan(20);

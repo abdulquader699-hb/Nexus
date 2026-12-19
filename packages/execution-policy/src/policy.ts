@@ -16,6 +16,7 @@ import {
   evaluateSymlinkContainmentContract,
   matchesAllowedPathGlobs,
   platformForExecutionMode,
+  resolveCanonicalTargetRelativePath,
 } from "./paths.js";
 
 export type PolicyOperationKind =
@@ -190,6 +191,37 @@ function checkImmutableLayer(
       };
     }
 
+    if (op.resolvedHostRealRoot && op.resolvedHostRealTarget) {
+      const resolvedRel = resolveCanonicalTargetRelativePath(
+        op.resolvedHostRealRoot,
+        op.resolvedHostRealTarget,
+        platformForExecutionMode(request.executionMode)
+      );
+      if (!resolvedRel) {
+        return {
+          verdict: {
+            layer: "immutable_denylist",
+            outcome: "deny",
+            code: "SYMLINK_OR_JUNCTION_ESCAPE_BLOCKED",
+            reason: "Canonical realpath target resolves outside the authorized project root boundary.",
+          },
+          canonicalPath: null,
+        };
+      }
+      const realSensitive = checkImmutableSensitivePath(resolvedRel);
+      if (realSensitive.blocked) {
+        return {
+          verdict: {
+            layer: "immutable_denylist",
+            outcome: "deny",
+            code: realSensitive.code,
+            reason: realSensitive.reason,
+          },
+          canonicalPath: resolvedRel,
+        };
+      }
+    }
+
     return {
       verdict: {
         layer: "immutable_denylist",
@@ -221,6 +253,37 @@ function checkImmutableLayer(
         },
         canonicalPath: cwdContainment.canonicalRelativePath,
       };
+    }
+
+    if (op.resolvedHostRealRoot && op.resolvedHostRealCwd) {
+      const resolvedCwdRel = resolveCanonicalTargetRelativePath(
+        op.resolvedHostRealRoot,
+        op.resolvedHostRealCwd,
+        platformForExecutionMode(request.executionMode)
+      );
+      if (!resolvedCwdRel) {
+        return {
+          verdict: {
+            layer: "immutable_denylist",
+            outcome: "deny",
+            code: "SYMLINK_OR_JUNCTION_ESCAPE_BLOCKED",
+            reason: "Canonical working directory resolves outside the authorized project root boundary.",
+          },
+          canonicalPath: null,
+        };
+      }
+      const sensitiveCwd = checkImmutableSensitivePath(resolvedCwdRel);
+      if (sensitiveCwd.blocked) {
+        return {
+          verdict: {
+            layer: "immutable_denylist",
+            outcome: "deny",
+            code: sensitiveCwd.code,
+            reason: sensitiveCwd.reason,
+          },
+          canonicalPath: resolvedCwdRel,
+        };
+      }
     }
 
     const cmdCheck = validateStructuredCommand(op.command);

@@ -257,6 +257,45 @@ export function isPathStrictlyContained(
 }
 
 /**
+ * Resolves a real host target path relative to the canonical project root in POSIX
+ * forward-slash form. Returns `null` if the target escapes the root.
+ */
+export function resolveCanonicalTargetRelativePath(
+  realRoot: string,
+  realTarget: string,
+  platform: PathPlatform
+): string | null {
+  if (!realRoot || !realTarget || hasControlCharacters(realRoot) || hasControlCharacters(realTarget)) {
+    return null;
+  }
+
+  if (platform === "windows") {
+    const resolvedRoot = path.win32.resolve(realRoot);
+    const resolvedTarget = path.win32.resolve(realTarget);
+    const relLower = path.win32.relative(resolvedRoot.toLowerCase(), resolvedTarget.toLowerCase());
+    if (relLower === "") {
+      return ".";
+    }
+    if (relLower === ".." || relLower.startsWith("..\\") || path.win32.isAbsolute(relLower)) {
+      return null;
+    }
+    const rawRel = path.win32.relative(resolvedRoot, resolvedTarget);
+    return rawRel === "" ? "." : rawRel.replaceAll("\\", "/");
+  }
+
+  const resolvedRoot = path.posix.resolve(realRoot);
+  const resolvedTarget = path.posix.resolve(realTarget);
+  const rel = path.posix.relative(resolvedRoot, resolvedTarget);
+  if (rel === "") {
+    return ".";
+  }
+  if (rel === ".." || rel.startsWith("../") || path.posix.isAbsolute(rel)) {
+    return null;
+  }
+  return rel;
+}
+
+/**
  * Enforces the Stage 3.0 contract requiring host realpath verification before host IO occurs
  * (actual fs.realpath.native calls run in Stage 3.1 apps/companion).
  */

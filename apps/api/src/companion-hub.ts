@@ -8,11 +8,12 @@ import {
   type KeyObject,
 } from "node:crypto";
 import type { WebSocket, RawData } from "ws";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   companionDevices,
   projectLocalBindings,
   securityAuditEvents,
+  terminalSessions,
   withWorkspaceScope,
   type NexusDatabase,
 } from "@nexus/db";
@@ -20,7 +21,15 @@ import { computeCanonicalArgsSha256 } from "@nexus/execution-policy";
 import { hashDeletedEntityId } from "@nexus/security";
 import type { CompanionExecutionMode, WorkspaceRole } from "@nexus/shared-types";
 
-const COMPANION_PROTOCOL_VERSION = 1;
+/**
+ * Companion tunnel protocol version.
+ *
+ * v2 (Stage 3.2 Increment 1) adds filesystem write/patch task operations, the
+ * interactive PTY session lifecycle, and the asynchronous `pty_output` / `pty_exit`
+ * event frames the API fans out to Development Studio browser sessions.
+ * See docs/DECISIONS.md (D-034).
+ */
+const COMPANION_PROTOCOL_VERSION = 2;
 const CHALLENGE_TTL_MS = 30_000;
 const SESSION_TTL_MS = 15 * 60_000;
 
@@ -67,7 +76,15 @@ export class CompanionHubError extends Error {
 
 export type CompanionRpcOperation =
   | { kind: "list_dir"; relativePath: string }
+  | { kind: "stat_file"; relativePath: string }
   | { kind: "read_file"; relativePath: string }
+  | { kind: "write_file"; relativePath: string; content: string; expectedSha256?: string | null }
+  | {
+      kind: "apply_patch";
+      relativePath: string;
+      hunks: Array<{ find: string; replace: string }>;
+      expectedSha256?: string | null;
+    }
   | {
       kind: "exec_structured";
       executable: string;
@@ -76,7 +93,30 @@ export type CompanionRpcOperation =
       envOverrides?: Record<string, string>;
       timeoutMs?: number;
       maxOutputBytes?: number;
-    };
+    }
+  | {
+      kind: "pty_open";
+      sessionId: string;
+      shellType: "powershell" | "wsl2_bash";
+      cols: number;
+      rows: number;
+      workingDirRelative: string;
+    }
+  | { kind: "pty_write"; sessionId: string; data: string }
+  | { kind: "pty_resize"; sessionId: string; cols: number; rows: number }
+  | { kind: "pty_close"; sessionId: string };
+
+/**
+ * Asynchronous Companion -> API event frames (protocol v2).
+ * These are emitted outside the request/response envelope and relayed to the
+ * Development Studio browser WebSocket that owns the interactive session.
+ */
+export type CompanionDeviceEvent =
+  | { type: "pty_output"; sessionId: string; data: string }
+  | { type: "pty_exit"; sessionId: string; exitCode: number | null }
+  | { type: "device_offline"; reason: string; revoked: boolean };
+
+export type CompanionDeviceEventHandler = (event: CompanionDeviceEvent) => void;
 
 function canonicalizeRpcEnvelopeForSignature(envelope: Record<string, unknown>): string {
   return JSON.stringify({
@@ -107,6 +147,7 @@ export class CompanionHub {
   private readonly apiPublicKeyPem: string;
   private readonly sessionsByDeviceId = new Map<string, ActiveSocketSession>();
   private readonly pendingRpcById = new Map<string, PendingRpcCall>();
+  private readonly deviceEventHandlers = new Map<string, Set<CompanionDeviceEventHandler>>();
 
   constructor(db: NexusDatabase) {
     this.db = db;
@@ -121,16 +162,84 @@ export class CompanionHub {
     return sess.socket.readyState === sess.socket.OPEN && sess.expiresAtMs > Date.now();
   }
 
+  /**
+   * Registers a listener for asynchronous Companion device events (PTY output/exit).
+   * Returns an unsubscribe function so callers can release the listener on disconnect.
+   */
+  subscribeToDeviceEvents(
+    deviceId: string,
+    handler: CompanionDeviceEventHandler
+  ): () => void {
+    const existing = this.deviceEventHandlers.get(deviceId) ?? new Set<CompanionDeviceEventHandler>();
+    existing.add(handler);
+    this.deviceEventHandlers.set(deviceId, existing);
+    return () => {
+      const current = this.deviceEventHandlers.get(deviceId);
+      if (!current) return;
+      current.delete(handler);
+      if (current.size === 0) {
+        this.deviceEventHandlers.delete(deviceId);
+      }
+    };
+  }
+
+  private emitDeviceEvent(deviceId: string, event: CompanionDeviceEvent): void {
+    const handlers = this.deviceEventHandlers.get(deviceId);
+    if (!handlers) return;
+    for (const handler of [...handlers]) {
+      try {
+        handler(event);
+      } catch {
+        // A broken consumer must never break the Companion tunnel.
+      }
+    }
+  }
+
+  private async markDeviceTerminalSessionsTerminated(
+    workspaceId: string,
+    userId: string,
+    deviceId: string
+  ): Promise<void> {
+    await withWorkspaceScope(
+      this.db,
+      { workspaceId, userId, requireActiveWorkspace: false },
+      async ({ tx }) => {
+        await tx
+          .update(terminalSessions)
+          .set({ status: "terminated", endedAt: new Date() })
+          .where(
+            and(
+              eq(terminalSessions.workspaceId, workspaceId),
+              eq(terminalSessions.userId, userId),
+              eq(terminalSessions.deviceId, deviceId),
+              inArray(terminalSessions.status, ["starting", "active"])
+            )
+          );
+      }
+    ).catch(() => undefined);
+  }
+
   async attachSocket(socket: WebSocket): Promise<void> {
     let pendingChallenge: PendingChallenge | null = null;
     let activeSession: ActiveSocketSession | null = null;
 
     const cleanupConnection = () => {
       if (activeSession && this.sessionsByDeviceId.get(activeSession.deviceId)?.sessionId === activeSession.sessionId) {
-        this.sessionsByDeviceId.delete(activeSession.deviceId);
+        const closedSession = activeSession;
+        this.sessionsByDeviceId.delete(closedSession.deviceId);
         this.rejectPendingForDevice(
-          activeSession.deviceId,
+          closedSession.deviceId,
           new CompanionHubError(503, "COMPANION_DISCONNECTED", "Companion connection closed before completion.")
+        );
+        this.emitDeviceEvent(closedSession.deviceId, {
+          type: "device_offline",
+          reason: "Companion workstation disconnected.",
+          revoked: false,
+        });
+        void this.markDeviceTerminalSessionsTerminated(
+          closedSession.workspaceId,
+          closedSession.userId,
+          closedSession.deviceId
         );
       }
       activeSession = null;
@@ -417,6 +526,26 @@ export class CompanionHub {
                 : 409;
             pending.reject(new CompanionHubError(statusCode, errCode, errMsg));
           }
+          return;
+        }
+
+        // Protocol v2: asynchronous interactive terminal events relayed to Development Studio.
+        if (frameType === "pty_output" || frameType === "pty_exit") {
+          const sessionId = typeof frame.sessionId === "string" ? frame.sessionId : "";
+          if (!/^[0-9a-f-]{36}$/i.test(sessionId)) {
+            return;
+          }
+          if (frameType === "pty_output") {
+            const data = typeof frame.data === "string" ? frame.data : "";
+            if (data.length === 0) return;
+            this.emitDeviceEvent(activeSession.deviceId, { type: "pty_output", sessionId, data });
+            return;
+          }
+          const exitCode =
+            typeof frame.exitCode === "number" && Number.isInteger(frame.exitCode)
+              ? frame.exitCode
+              : null;
+          this.emitDeviceEvent(activeSession.deviceId, { type: "pty_exit", sessionId, exitCode });
         }
       })();
     });
@@ -442,6 +571,12 @@ export class CompanionHub {
       return false;
     }
     this.sessionsByDeviceId.delete(deviceId);
+    this.emitDeviceEvent(deviceId, {
+      type: "device_offline",
+      reason,
+      revoked: true,
+    });
+    void this.markDeviceTerminalSessionsTerminated(sess.workspaceId, sess.userId, deviceId);
     try {
       if (sess.socket.readyState === sess.socket.OPEN) {
         sess.socket.send(JSON.stringify({ type: "device_revoked", reason }));

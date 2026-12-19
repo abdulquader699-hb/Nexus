@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  ApplyDevelopmentPatchSchema,
   CancellationRequestSchema,
   CompanionDeviceSummarySchema,
+  CreateDevelopmentTerminalSchema,
   CreateProjectSchema,
+  DevelopmentExecRequestSchema,
+  DevelopmentStudioStatusSchema,
   DevelopmentWsClientEventSchema,
   DevelopmentWsServerEventSchema,
+  IssueWsTicketResponseSchema,
   NEXUS_NAV_ITEMS,
   ProjectContextSearchRequestSchema,
   ProviderCredentialSummarySchema,
@@ -14,6 +19,7 @@ import {
   UpdateProviderCredentialSchema,
   UpdateWorkspaceSettingsSchema,
   UpsertProjectLocalBindingSchema,
+  WriteDevelopmentFileSchema,
 } from "./index.js";
 
 describe("shared-types schemas", () => {
@@ -94,7 +100,7 @@ describe("shared-types schemas", () => {
     expect(NEXUS_NAV_ITEMS).toHaveLength(15);
     expect(phaseMap.home).toEqual({ phase: 1, implemented: true });
     expect(phaseMap.intelligence).toEqual({ phase: 2, implemented: true });
-    expect(phaseMap.development).toEqual({ phase: 3, implemented: false });
+    expect(phaseMap.development).toEqual({ phase: 3, implemented: true });
     expect(phaseMap.companion).toEqual({ phase: 3, implemented: true });
     expect(phaseMap.agents).toEqual({ phase: 4, implemented: false });
     expect(phaseMap.knowledge).toEqual({ phase: 5, implemented: false });
@@ -187,5 +193,100 @@ describe("shared-types schemas", () => {
     expect(
       ProjectContextSearchRequestSchema.parse({ query: "withWorkspaceScope" }).mode
     ).toBe("lexical");
+  });
+
+  it("validates Stage 3.2 Increment 1 development-plane contracts and rejects unsafe payloads", () => {
+    // File write: bounded content, optional optimistic-concurrency digest
+    const write = WriteDevelopmentFileSchema.parse({
+      relativePath: "src/index.ts",
+      content: "export const x = 1;\n",
+      expectedSha256: "b".repeat(64),
+    });
+    expect(write.relativePath).toBe("src/index.ts");
+    expect(
+      WriteDevelopmentFileSchema.safeParse({
+        relativePath: "src/index.ts",
+        content: "x",
+        expectedSha256: "not-a-sha",
+      }).success
+    ).toBe(false);
+
+    // Patch: at least one hunk, bounded find/replace blocks
+    const patch = ApplyDevelopmentPatchSchema.parse({
+      relativePath: "src/index.ts",
+      hunks: [{ find: "const x = 1;", replace: "const x = 2;" }],
+    });
+    expect(patch.hunks).toHaveLength(1);
+    expect(
+      ApplyDevelopmentPatchSchema.safeParse({ relativePath: "src/index.ts", hunks: [] }).success
+    ).toBe(false);
+
+    // Structured exec: shell must remain false and env overrides must be a record
+    const exec = DevelopmentExecRequestSchema.parse({
+      executable: "git",
+      args: ["status", "--short"],
+      workingDirRelative: ".",
+      envOverrides: {},
+      constraints: { timeoutMs: 30_000, maxOutputBytes: 1024, shell: false, envAllowlist: [] },
+    });
+    expect(exec.constraints.shell).toBe(false);
+    expect(
+      DevelopmentExecRequestSchema.safeParse({
+        executable: "git",
+        args: [],
+        constraints: { timeoutMs: 30_000, maxOutputBytes: 1024, shell: true, envAllowlist: [] },
+      }).success
+    ).toBe(false);
+
+    // Terminal creation defaults to PowerShell with a bounded geometry
+    const terminal = CreateDevelopmentTerminalSchema.parse({});
+    expect(terminal.shellType).toBe("powershell");
+    expect(terminal.cols).toBe(120);
+    expect(terminal.rows).toBe(36);
+    expect(CreateDevelopmentTerminalSchema.safeParse({ cols: 5 }).success).toBe(false);
+
+    // Studio status never carries a host path — only a display label
+    const status = DevelopmentStudioStatusSchema.parse({
+      workspaceId: "11111111-1111-4111-8111-111111111111",
+      projectId: "22222222-2222-4222-8222-222222222222",
+      bindingId: "33333333-3333-4333-8333-333333333333",
+      deviceId: "44444444-4444-4444-8444-444444444444",
+      deviceName: "Workstation",
+      executionMode: "windows_native",
+      displayRootLabel: "C:\\src\\nexus",
+      isConnected: true,
+      lastVerifiedAt: null,
+      canRead: true,
+      canWrite: true,
+      canExecute: true,
+      canOpenTerminal: true,
+    });
+    expect(status.displayRootLabel).toBe("C:\\src\\nexus");
+    expect("rootPath" in status).toBe(false);
+
+    // WS ticket response is scoped and single-use bound
+    const ticket = IssueWsTicketResponseSchema.parse({
+      ticket: "t".repeat(40),
+      expiresAt: "2026-12-11T00:00:30.000Z",
+      wsPath: "/api/v1/development/ws",
+      workspaceId: "11111111-1111-4111-8111-111111111111",
+      projectId: "22222222-2222-4222-8222-222222222222",
+    });
+    expect(ticket.wsPath).toBe("/api/v1/development/ws");
+    expect(
+      IssueWsTicketResponseSchema.safeParse({
+        ticket: "short",
+        expiresAt: "2026-12-11T00:00:30.000Z",
+        wsPath: "/api/v1/development/ws",
+      }).success
+    ).toBe(false);
+
+    // Client events: pty_close is a valid terminal lifecycle frame
+    expect(
+      DevelopmentWsClientEventSchema.safeParse({
+        type: "pty_close",
+        sessionId: "33333333-3333-4333-8333-333333333333",
+      }).success
+    ).toBe(true);
   });
 });

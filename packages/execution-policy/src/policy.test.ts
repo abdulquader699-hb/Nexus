@@ -473,4 +473,74 @@ describe("@nexus/execution-policy — T0-T3 Intersection, Role & Approval Enforc
     expect(agentPty.immutableRestrictionViolated).toBe(true);
     expect(agentPty.code).toBe("IMMUTABLE_AGENT_PTY_FORBIDDEN");
   });
+
+  it("P0-1: blocks in-root symlinks/junctions whose resolved canonical target is immutably sensitive", () => {
+    const disguisedEnv = evaluateExecutionPolicy({
+      workspaceId: WS_ID,
+      projectId: PROJ_ID,
+      actorType: "human_user",
+      actorRole: "member",
+      toolKey: "fs.read_file",
+      argsSha256: computeCanonicalArgsSha256("fs.read_file", { relativePath: "benign.txt" }),
+      executionMode: "windows_native",
+      companionGrant: activeGrant(),
+      hostVerificationRequired: true,
+      operation: {
+        kind: "filesystem",
+        operation: "read_file",
+        candidateRelativePath: "benign.txt",
+        rootPath: "C:\\Projects\\nexus",
+        resolvedHostRealRoot: "C:\\Projects\\nexus",
+        resolvedHostRealTarget: "C:\\Projects\\nexus\\.env",
+      },
+    });
+    expect(disguisedEnv.outcome).toBe("deny");
+    expect(disguisedEnv.immutableRestrictionViolated).toBe(true);
+    expect(disguisedEnv.code).toBe("IMMUTABLE_SENSITIVE_FILE");
+
+    const disguisedGitHooks = evaluateExecutionPolicy({
+      workspaceId: WS_ID,
+      projectId: PROJ_ID,
+      actorType: "human_user",
+      actorRole: "member",
+      toolKey: "fs.write_file",
+      argsSha256: computeCanonicalArgsSha256("fs.write_file", { relativePath: "dir-link/pre-commit" }),
+      executionMode: "windows_native",
+      companionGrant: activeGrant(),
+      hostVerificationRequired: true,
+      operation: {
+        kind: "filesystem",
+        operation: "write_file",
+        candidateRelativePath: "dir-link/pre-commit",
+        rootPath: "C:\\Projects\\nexus",
+        resolvedHostRealRoot: "C:\\Projects\\nexus",
+        resolvedHostRealTarget: "C:\\Projects\\nexus\\.git\\hooks\\pre-commit",
+      },
+    });
+    expect(disguisedGitHooks.outcome).toBe("deny");
+    expect(disguisedGitHooks.immutableRestrictionViolated).toBe(true);
+    expect(disguisedGitHooks.code).toBe("IMMUTABLE_GIT_INTERNALS_BLOCKED");
+
+    // Legitimate non-sensitive in-root symlink target remains permitted.
+    const validSymlink = evaluateExecutionPolicy({
+      workspaceId: WS_ID,
+      projectId: PROJ_ID,
+      actorType: "human_user",
+      actorRole: "member",
+      toolKey: "fs.read_file",
+      argsSha256: computeCanonicalArgsSha256("fs.read_file", { relativePath: "src-link/index.ts" }),
+      executionMode: "windows_native",
+      companionGrant: activeGrant(),
+      hostVerificationRequired: true,
+      operation: {
+        kind: "filesystem",
+        operation: "read_file",
+        candidateRelativePath: "src-link/index.ts",
+        rootPath: "C:\\Projects\\nexus",
+        resolvedHostRealRoot: "C:\\Projects\\nexus",
+        resolvedHostRealTarget: "C:\\Projects\\nexus\\src\\index.ts",
+      },
+    });
+    expect(validSymlink.outcome).toBe("allow");
+  });
 });

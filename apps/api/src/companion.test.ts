@@ -226,7 +226,7 @@ describe("Stage 3.1 Companion Pairing, Outbound WSS Hub, FORCE RLS & Revocation 
         badWs.send(
           JSON.stringify({
             type: "hello",
-            protocolVersion: 1,
+            protocolVersion: 2,
             deviceId,
             workspaceId: wsId,
           })
@@ -238,7 +238,7 @@ describe("Stage 3.1 Companion Pairing, Outbound WSS Hub, FORCE RLS & Revocation 
           badWs.send(
             JSON.stringify({
               type: "auth_response",
-              protocolVersion: 1,
+              protocolVersion: 2,
               sessionId: parsed.sessionId,
               signatureBase64: randomBytes(64).toString("base64"),
             })

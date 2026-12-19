@@ -74,6 +74,9 @@ import { registerLifecycleRoutes } from "./lifecycle-routes.js";
 import { registerMembershipRoutes } from "./membership-routes.js";
 import { CompanionHub } from "./companion-hub.js";
 import { registerCompanionRoutes } from "./companion-routes.js";
+import { registerDevelopmentRoutes } from "./development-routes.js";
+import { registerDevelopmentWebSocket } from "./development-ws.js";
+import { DevelopmentWsTicketStore } from "./development-ws-tickets.js";
 import {
   assertPlatformAdminAndAudit,
   isPlatformAdminAuthorized,
@@ -216,6 +219,8 @@ export async function buildApp({
         { name: "Intelligence - Conversations", description: "Private conversations, branching, completions, and SSE streaming" },
         { name: "Intelligence - Attachments", description: "Authenticated AttachmentStorage uploads and downloads" },
         { name: "Intelligence - Usage & Accounting", description: "Tenant-isolated usage events and verified cost accounting" },
+        { name: "Development Studio", description: "Workspace-scoped workstation file, structured execution and interactive terminal plane (Stage 3.2 Increment 1)" },
+        { name: "Companion", description: "Outbound Ed25519 workstation Companion pairing, device registry and project-local bindings" },
       ],
       components: {
         examples: {
@@ -1342,6 +1347,19 @@ export async function buildApp({
     db,
     requireSession,
     hub: companionHub,
+  });
+  const developmentWsTickets = new DevelopmentWsTicketStore({ ttlMs: 30_000 });
+  registerDevelopmentRoutes(app, {
+    db,
+    requireSession,
+    hub: companionHub,
+    wsTickets: developmentWsTickets,
+  });
+  registerDevelopmentWebSocket(app, {
+    db,
+    hub: companionHub,
+    wsTickets: developmentWsTickets,
+    allowedOrigins: allowedOriginSet,
   });
   app.addHook("onClose", async () => {
     companionHub.closeAll();

@@ -19,18 +19,30 @@ import type { CompanionExecutionMode, WorkspaceRole } from "@nexus/shared-types"
 import { resolveTrustedExecutable } from "./executables.js";
 import {
   HostFilesystemError,
+  applyGrantedProjectPatch,
   listGrantedProjectDirectory,
   readGrantedProjectFile,
   resolveHostProjectPath,
+  statGrantedProjectPath,
+  writeGrantedProjectFile,
   type WslRealpathResolver,
 } from "./filesystem.js";
 import { type LocalStateManager, toPolicyGrantDto, type LocalDeviceIdentity } from "./grants.js";
 import { CompanionProcessManager } from "./process-manager.js";
 import { createUbuntuWslRealpathResolver } from "./wsl.js";
 
-export const COMPANION_PROTOCOL_VERSION = 1;
+/**
+ * Companion tunnel protocol version.
+ *
+ * v2 (Stage 3.2 Increment 1) adds filesystem write/patch task operations plus the
+ * interactive PTY session lifecycle and the asynchronous `pty_output` / `pty_exit`
+ * event frames. The bump is intentional and documented in docs/DECISIONS.md (D-034):
+ * a v1 daemon must fail the version handshake instead of silently ignoring new tasks.
+ */
+export const COMPANION_PROTOCOL_VERSION = 2;
 const MAX_WS_MESSAGE_BYTES = 2 * 1024 * 1024;
 const MAX_REQUESTS_PER_MINUTE = 120;
+const MAX_INTERACTIVE_REQUESTS_PER_MINUTE = 3_000;
 const ENVELOPE_MAX_CLOCK_SKEW_MS = 30_000;
 
 export interface CompanionLogger {
@@ -56,7 +68,15 @@ export interface SignedRpcTaskEnvelope {
   argsSha256: string;
   operation:
     | { kind: "list_dir"; relativePath: string }
+    | { kind: "stat_file"; relativePath: string }
     | { kind: "read_file"; relativePath: string }
+    | { kind: "write_file"; relativePath: string; content: string; expectedSha256?: string | null }
+    | {
+        kind: "apply_patch";
+        relativePath: string;
+        hunks: Array<{ find: string; replace: string }>;
+        expectedSha256?: string | null;
+      }
     | {
         kind: "exec_structured";
         executable: string;
@@ -65,7 +85,18 @@ export interface SignedRpcTaskEnvelope {
         envOverrides?: Record<string, string>;
         timeoutMs?: number;
         maxOutputBytes?: number;
-      };
+      }
+    | {
+        kind: "pty_open";
+        sessionId: string;
+        shellType: "powershell" | "wsl2_bash";
+        cols: number;
+        rows: number;
+        workingDirRelative: string;
+      }
+    | { kind: "pty_write"; sessionId: string; data: string }
+    | { kind: "pty_resize"; sessionId: string; cols: number; rows: number }
+    | { kind: "pty_close"; sessionId: string };
   approval?: {
     id: string;
     toolKey: string;
@@ -134,6 +165,29 @@ export function computeEd25519Fingerprint(publicKeyPem: string): string {
   return `ed25519:${digest}`;
 }
 
+/**
+ * Cheap, allocation-free peek at an inbound frame's `type` discriminator.
+ *
+ * Used to route control frames (cancellation, revocation) around the ordered
+ * inbound queue so they are never delayed by a long-running task.
+ */
+function peekFrameType(raw: RawData): string | null {
+  try {
+    const rawStr =
+      typeof raw === "string"
+        ? raw
+        : Buffer.isBuffer(raw)
+          ? raw.toString("utf8")
+          : Array.isArray(raw)
+            ? Buffer.concat(raw).toString("utf8")
+            : Buffer.from(raw as ArrayBuffer).toString("utf8");
+    const parsed = JSON.parse(rawStr) as { type?: unknown };
+    return typeof parsed.type === "string" ? parsed.type : null;
+  } catch {
+    return null;
+  }
+}
+
 export function validateApiTransportUrl(rawUrl: string): URL {
   const parsed = new URL(rawUrl);
   const isLoopback =
@@ -198,12 +252,17 @@ export class CompanionDaemon {
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private stopped = false;
+  /** Serialises inbound tunnel frames so interactive input keeps its arrival order. */
+  private inboundQueue: Promise<void> = Promise.resolve();
   private activeSessionId: string | null = null;
   private apiPublicKeyPem: string | null = null;
   private reconnectAttempts = 0;
-  private readonly seenNonces = new Set<string>();
+  private readonly seenNonces = new Map<string, number>();
+  private static readonly MAX_TRACKED_NONCES = 10_000;
   private readonly rateWindowTimestamps: number[] = [];
+  private readonly interactiveRateWindowTimestamps: number[] = [];
   private readonly inFlightControllers = new Map<string, AbortController>();
+  private activeCleanupPromise: Promise<void> | null = null;
   private connectionState: "disconnected" | "connecting" | "connected" | "revoked" = "disconnected";
   private lastConnectedEventResolvers: Array<() => void> = [];
 
@@ -375,7 +434,30 @@ export class CompanionDaemon {
     });
 
     socket.on("message", (raw: RawData) => {
-      void this.handleMessage(raw, identity);
+      // Control frames bypass the ordered queue so that a cancellation is never
+      // blocked behind a long-running task that it is meant to interrupt.
+      const controlType = peekFrameType(raw);
+      if (controlType === "cancel_request" || controlType === "device_revoked") {
+        void this.handleMessage(raw, identity).catch((err: unknown) => {
+          this.logger.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            "Companion failed to process an inbound control frame"
+          );
+        });
+        return;
+      }
+
+      // Inbound frames are processed strictly in arrival order. Interactive terminal
+      // input is a byte stream: concurrent handling would interleave keystrokes and
+      // corrupt the command line the human typed.
+      this.inboundQueue = this.inboundQueue.then(() =>
+        this.handleMessage(raw, identity).catch((err: unknown) => {
+          this.logger.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            "Companion failed to process an inbound tunnel frame"
+          );
+        })
+      );
     });
 
     socket.on("close", (code: number) => {
@@ -422,11 +504,24 @@ export class CompanionDaemon {
   }
 
   private async cancelInFlightOnDisconnect(): Promise<void> {
-    for (const controller of this.inFlightControllers.values()) {
-      controller.abort();
+    if (this.activeCleanupPromise) {
+      return this.activeCleanupPromise;
     }
-    this.inFlightControllers.clear();
-    await this.processManager.terminateAll();
+    const run = (async () => {
+      for (const controller of this.inFlightControllers.values()) {
+        controller.abort();
+      }
+      this.inFlightControllers.clear();
+      await this.processManager.terminateAll();
+    })();
+    this.activeCleanupPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.activeCleanupPromise === run) {
+        this.activeCleanupPromise = null;
+      }
+    }
   }
 
   private cleanupSocketState(): void {
@@ -462,15 +557,18 @@ export class CompanionDaemon {
     this.ws.send(JSON.stringify(payload));
   }
 
-  private consumeRateLimit(): boolean {
+  private consumeRateLimit(bucket: "task" | "interactive" = "task"): boolean {
     const nowMs = Date.now();
-    while (this.rateWindowTimestamps.length > 0 && nowMs - this.rateWindowTimestamps[0]! > 60_000) {
-      this.rateWindowTimestamps.shift();
+    const window =
+      bucket === "interactive" ? this.interactiveRateWindowTimestamps : this.rateWindowTimestamps;
+    const limit = bucket === "interactive" ? MAX_INTERACTIVE_REQUESTS_PER_MINUTE : MAX_REQUESTS_PER_MINUTE;
+    while (window.length > 0 && nowMs - window[0]! > 60_000) {
+      window.shift();
     }
-    if (this.rateWindowTimestamps.length >= MAX_REQUESTS_PER_MINUTE) {
+    if (window.length >= limit) {
       return false;
     }
-    this.rateWindowTimestamps.push(nowMs);
+    window.push(nowMs);
     return true;
   }
 
@@ -516,7 +614,7 @@ export class CompanionDaemon {
       }
       this.apiPublicKeyPem = frame.apiPublicKeyPem;
       this.connectionState = "connected";
-      this.seenNonces.clear();
+      this.pruneExpiredNonces(Date.now());
 
       // Flush any offline local grant revocations cleanly
       const st = await this.stateManager.load();
@@ -561,6 +659,14 @@ export class CompanionDaemon {
     }
   }
 
+  private pruneExpiredNonces(nowMs: number): void {
+    for (const [nonce, expiresMs] of this.seenNonces.entries()) {
+      if (expiresMs <= nowMs) {
+        this.seenNonces.delete(nonce);
+      }
+    }
+  }
+
   private sendRpcError(requestId: string, code: string, message: string): void {
     this.sendJson({
       type: "rpc_response",
@@ -575,7 +681,8 @@ export class CompanionDaemon {
     frame: SignedRpcTaskEnvelope,
     identity: LocalDeviceIdentity
   ): Promise<void> {
-    if (!this.consumeRateLimit()) {
+    const isInteractive = frame.operation.kind === "pty_write" || frame.operation.kind === "pty_resize";
+    if (!this.consumeRateLimit(isInteractive ? "interactive" : "task")) {
       this.sendRpcError(frame.requestId, "COMPANION_RATE_LIMITED", "Rate limit exceeded.");
       return;
     }
@@ -603,6 +710,7 @@ export class CompanionDaemon {
       return;
     }
 
+    this.pruneExpiredNonces(nowMs);
     if (this.seenNonces.has(frame.nonce)) {
       this.sendRpcError(frame.requestId, "ENVELOPE_REPLAY_DETECTED", "Replayed task nonce rejected.");
       return;
@@ -620,11 +728,16 @@ export class CompanionDaemon {
       return;
     }
 
-    // Track nonce immediately upon signature verification so replays fail
-    if (this.seenNonces.size > 5_000) {
-      this.seenNonces.clear();
+    // Track unexpired nonces with their exact expiry deadline; never evict active nonces.
+    if (this.seenNonces.size >= CompanionDaemon.MAX_TRACKED_NONCES) {
+      this.sendRpcError(
+        frame.requestId,
+        "COMPANION_RATE_LIMITED",
+        "Active replay-protection nonce window capacity reached."
+      );
+      return;
     }
-    this.seenNonces.add(frame.nonce);
+    this.seenNonces.set(frame.nonce, expiresMs);
 
     if (frame.workspaceId !== identity.workspaceId) {
       this.sendRpcError(frame.requestId, "WORKSPACE_MISMATCH", "Task workspace does not match paired device.");
@@ -658,18 +771,28 @@ export class CompanionDaemon {
     this.inFlightControllers.set(frame.requestId, controller);
 
     try {
-      if (frame.operation.kind === "list_dir" || frame.operation.kind === "read_file") {
-        const allowRoot = frame.operation.kind === "list_dir";
+      const op = frame.operation;
+
+      if (
+        op.kind === "list_dir" ||
+        op.kind === "stat_file" ||
+        op.kind === "read_file" ||
+        op.kind === "write_file" ||
+        op.kind === "apply_patch"
+      ) {
+        const allowRoot = op.kind === "list_dir" || op.kind === "stat_file";
         const hostRes = await resolveHostProjectPath({
           grant,
-          candidateRelativePath: frame.operation.relativePath,
+          candidateRelativePath: op.relativePath,
           allowRootItself: allowRoot,
+          allowNonExistentLeaf: op.kind === "write_file",
           wslResolver: this.wslResolver,
         });
 
+        const policyOpName = op.kind === "stat_file" ? "read_file" : op.kind;
         const opPolicy: PolicyOperationKind = {
           kind: "filesystem",
-          operation: frame.operation.kind,
+          operation: policyOpName,
           candidateRelativePath: hostRes.canonicalRelativePath,
           rootPath: grant.rootPathCanonical,
           resolvedHostRealRoot: hostRes.realRoot,
@@ -697,10 +820,11 @@ export class CompanionDaemon {
           return;
         }
 
-        if (frame.operation.kind === "list_dir") {
+        if (op.kind === "list_dir") {
           const entries = await listGrantedProjectDirectory({
             grant,
-            relativePath: frame.operation.relativePath,
+            relativePath: op.relativePath,
+            wslResolver: this.wslResolver,
           });
           this.sendJson({
             type: "rpc_response",
@@ -711,21 +835,267 @@ export class CompanionDaemon {
           return;
         }
 
-        const file = await readGrantedProjectFile({
+        if (op.kind === "stat_file") {
+          const meta = await statGrantedProjectPath({
+            grant,
+            relativePath: op.relativePath,
+            wslResolver: this.wslResolver,
+          });
+          this.sendJson({
+            type: "rpc_response",
+            requestId: frame.requestId,
+            ok: true,
+            result: meta,
+          });
+          return;
+        }
+
+        if (op.kind === "read_file") {
+          const file = await readGrantedProjectFile({
+            grant,
+            relativePath: op.relativePath,
+            wslResolver: this.wslResolver,
+          });
+          this.sendJson({
+            type: "rpc_response",
+            requestId: frame.requestId,
+            ok: true,
+            result: file,
+          });
+          return;
+        }
+
+        if (op.kind === "write_file") {
+          const written = await writeGrantedProjectFile({
+            grant,
+            relativePath: op.relativePath,
+            content: op.content,
+            expectedSha256: op.expectedSha256 ?? null,
+            wslResolver: this.wslResolver,
+          });
+          this.logger.info(
+            {
+              requestId: frame.requestId,
+              projectId: frame.projectId,
+              relativePath: written.relativePath,
+              byteSize: written.byteSize,
+            },
+            "Companion project file written"
+          );
+          this.sendJson({
+            type: "rpc_response",
+            requestId: frame.requestId,
+            ok: true,
+            result: written,
+          });
+          return;
+        }
+
+        const patched = await applyGrantedProjectPatch({
           grant,
-          relativePath: frame.operation.relativePath,
+          relativePath: op.relativePath,
+          hunks: op.hunks,
+          expectedSha256: op.expectedSha256 ?? null,
+          wslResolver: this.wslResolver,
         });
+        this.logger.info(
+          {
+            requestId: frame.requestId,
+            projectId: frame.projectId,
+            relativePath: patched.relativePath,
+            appliedHunks: patched.appliedHunks,
+          },
+          "Companion project file patched"
+        );
         this.sendJson({
           type: "rpc_response",
           requestId: frame.requestId,
           ok: true,
-          result: file,
+          result: patched,
+        });
+        return;
+      }
+
+      if (
+        op.kind === "pty_open" ||
+        op.kind === "pty_write" ||
+        op.kind === "pty_resize" ||
+        op.kind === "pty_close"
+      ) {
+        const expectedShellType =
+          frame.executionMode === "windows_native" ? "powershell" : "wsl2_bash";
+
+        if (op.kind === "pty_open") {
+          if (op.shellType !== expectedShellType) {
+            this.sendRpcError(
+              frame.requestId,
+              "PTY_SHELL_MODE_MISMATCH",
+              "Interactive shell type must match the bound execution mode."
+            );
+            return;
+          }
+          if (!/^[0-9a-f-]{36}$/i.test(op.sessionId)) {
+            this.sendRpcError(
+              frame.requestId,
+              "INVALID_PTY_SESSION_ID",
+              "Interactive terminal session identifier is malformed."
+            );
+            return;
+          }
+          if (this.processManager.getPtySession(op.sessionId)) {
+            this.sendRpcError(
+              frame.requestId,
+              "PTY_SESSION_EXISTS",
+              "Interactive terminal session already exists."
+            );
+            return;
+          }
+
+          const hostCwd = await resolveHostProjectPath({
+            grant,
+            candidateRelativePath: op.workingDirRelative,
+            allowRootItself: true,
+            wslResolver: this.wslResolver,
+          });
+
+          const decision = evaluateExecutionPolicy({
+            workspaceId: frame.workspaceId,
+            projectId: frame.projectId,
+            actorType: "human_user",
+            actorRole: frame.actorRole,
+            toolKey: frame.toolKey,
+            argsSha256: frame.argsSha256,
+            executionMode: frame.executionMode,
+            companionGrant: dtoGrant,
+            hostVerificationRequired: true,
+            operation: { kind: "terminal_pty", sessionId: op.sessionId },
+            approval: frame.approval,
+          });
+
+          if (decision.outcome !== "allow") {
+            this.sendRpcError(frame.requestId, decision.code, decision.reason);
+            return;
+          }
+
+          const startedAt = new Date().toISOString();
+          this.processManager.openPtySession(
+            {
+              sessionId: op.sessionId,
+              workspaceId: frame.workspaceId,
+              projectId: frame.projectId,
+              executionMode: frame.executionMode,
+              shellType: op.shellType,
+              cwdRealPath: hostCwd.realTarget,
+              cols: op.cols,
+              rows: op.rows,
+            },
+            {
+              onData: (data: string) => {
+                this.sendJson({ type: "pty_output", sessionId: op.sessionId, data });
+              },
+              onExit: (exitCode: number | null) => {
+                this.sendJson({ type: "pty_exit", sessionId: op.sessionId, exitCode });
+              },
+            }
+          );
+
+          this.logger.info(
+            {
+              requestId: frame.requestId,
+              projectId: frame.projectId,
+              sessionId: op.sessionId,
+              shellType: op.shellType,
+            },
+            "Companion interactive terminal session started"
+          );
+
+          this.sendJson({
+            type: "rpc_response",
+            requestId: frame.requestId,
+            ok: true,
+            result: {
+              sessionId: op.sessionId,
+              shellType: op.shellType,
+              startedAt,
+            },
+          });
+          return;
+        }
+
+        // pty_write / pty_resize / pty_close all target an existing interactive session.
+        const session = this.processManager.getPtySession(op.sessionId);
+        if (!session) {
+          this.sendRpcError(
+            frame.requestId,
+            "PTY_SESSION_NOT_FOUND",
+            "Interactive terminal session is not active on this workstation."
+          );
+          return;
+        }
+        if (
+          session.workspaceId !== frame.workspaceId ||
+          session.projectId !== frame.projectId
+        ) {
+          this.sendRpcError(
+            frame.requestId,
+            "PTY_SESSION_SCOPE_MISMATCH",
+            "Interactive terminal session does not belong to this workspace/project."
+          );
+          return;
+        }
+
+        const decision = evaluateExecutionPolicy({
+          workspaceId: frame.workspaceId,
+          projectId: frame.projectId,
+          actorType: "human_user",
+          actorRole: frame.actorRole,
+          toolKey: frame.toolKey,
+          argsSha256: frame.argsSha256,
+          executionMode: frame.executionMode,
+          companionGrant: dtoGrant,
+          hostVerificationRequired: true,
+          operation: { kind: "terminal_pty", sessionId: op.sessionId },
+          approval: frame.approval,
+        });
+
+        if (decision.outcome !== "allow") {
+          this.sendRpcError(frame.requestId, decision.code, decision.reason);
+          return;
+        }
+
+        if (op.kind === "pty_write") {
+          session.write(op.data);
+          this.sendJson({
+            type: "rpc_response",
+            requestId: frame.requestId,
+            ok: true,
+            result: { sessionId: op.sessionId, written: true },
+          });
+          return;
+        }
+
+        if (op.kind === "pty_resize") {
+          session.resize(op.cols, op.rows);
+          this.sendJson({
+            type: "rpc_response",
+            requestId: frame.requestId,
+            ok: true,
+            result: { sessionId: op.sessionId, resized: true },
+          });
+          return;
+        }
+
+        await this.processManager.closePtySession(op.sessionId);
+        this.sendJson({
+          type: "rpc_response",
+          requestId: frame.requestId,
+          ok: true,
+          result: { sessionId: op.sessionId, closed: true },
         });
         return;
       }
 
       // Structured command execution
-      const op = frame.operation;
       const hostCwd = await resolveHostProjectPath({
         grant,
         candidateRelativePath: op.workingDirRelative,

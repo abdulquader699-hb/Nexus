@@ -3,6 +3,10 @@
 @source "../../../../packages/ui/src";
 
 @layer base {
+  html {
+    scroll-padding-top: 4.75rem;
+  }
+
   html,
   body {
     background-color: var(--nexus-bg);

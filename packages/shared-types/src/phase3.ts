@@ -274,7 +274,10 @@ export const IssueWsTicketResponseSchema = z.object({
   ticket: z.string().min(24),
   expiresAt: z.string(),
   wsPath: z.string().min(1),
+  workspaceId: z.string().uuid(),
+  projectId: z.string().uuid(),
 });
+export type IssueWsTicketResponseDto = z.infer<typeof IssueWsTicketResponseSchema>;
 
 export const CancellationRequestSchema = z.object({
   workspaceId: z.string().uuid(),
@@ -295,6 +298,10 @@ export const DevelopmentWsClientEventSchema = z.discriminatedUnion("type", [
     sessionId: z.string().uuid(),
     cols: z.number().int().min(20).max(400),
     rows: z.number().int().min(5).max(160),
+  }),
+  z.object({
+    type: z.literal("pty_close"),
+    sessionId: z.string().uuid(),
   }),
   z.object({
     type: z.literal("heartbeat"),
@@ -337,6 +344,155 @@ export const DevelopmentWsServerEventSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type DevelopmentWsServerEvent = z.infer<typeof DevelopmentWsServerEventSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Stage 3.2 Increment 1 — Development Studio (development-plane API contracts) */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A single entry inside a granted project directory listing.
+ * Entries are always project-relative, POSIX-separated, and never expose host paths.
+ */
+export const DevelopmentFileEntrySchema = z.object({
+  name: z.string().min(1).max(255),
+  kind: z.enum(["file", "directory"]),
+  relativePath: z.string().min(1).max(512),
+  byteSize: z.number().int().min(0).optional(),
+  modifiedAt: z.string().optional(),
+});
+export type DevelopmentFileEntryDto = z.infer<typeof DevelopmentFileEntrySchema>;
+
+export const DevelopmentFileStatSchema = z.object({
+  relativePath: z.string().min(1).max(512),
+  kind: z.enum(["file", "directory"]),
+  byteSize: z.number().int().min(0),
+  modifiedAt: z.string(),
+  isReadOnly: z.boolean().optional(),
+});
+export type DevelopmentFileStatDto = z.infer<typeof DevelopmentFileStatSchema>;
+
+export const DevelopmentFileTreeSchema = z.object({
+  relativePath: z.string().min(1).max(512),
+  entries: z.array(DevelopmentFileEntrySchema),
+});
+export type DevelopmentFileTreeDto = z.infer<typeof DevelopmentFileTreeSchema>;
+
+export const DevelopmentFileContentSchema = z.object({
+  relativePath: z.string().min(1).max(512),
+  content: z.string(),
+  byteSize: z.number().int().min(0),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/i),
+});
+export type DevelopmentFileContentDto = z.infer<typeof DevelopmentFileContentSchema>;
+
+/**
+ * Write (create or overwrite) a single project file.
+ * `expectedSha256` enables optimistic concurrency: the write fails closed with
+ * FILE_MODIFIED_CONFLICT when the on-disk digest no longer matches.
+ */
+export const WriteDevelopmentFileSchema = z.object({
+  relativePath: z.string().trim().min(1).max(512),
+  content: z.string().max(2 * 1024 * 1024),
+  expectedSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
+});
+export type WriteDevelopmentFileDto = z.infer<typeof WriteDevelopmentFileSchema>;
+
+/**
+ * Deterministic exact-match patch. Every `find` block must occur exactly once in the
+ * current file content; otherwise the patch fails closed with PATCH_CONTEXT_MISMATCH.
+ */
+export const DevelopmentPatchHunkSchema = z.object({
+  find: z.string().min(1).max(64_000),
+  replace: z.string().max(64_000),
+});
+export type DevelopmentPatchHunkDto = z.infer<typeof DevelopmentPatchHunkSchema>;
+
+export const ApplyDevelopmentPatchSchema = z.object({
+  relativePath: z.string().trim().min(1).max(512),
+  hunks: z.array(DevelopmentPatchHunkSchema).min(1).max(50),
+  expectedSha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
+});
+export type ApplyDevelopmentPatchDto = z.infer<typeof ApplyDevelopmentPatchSchema>;
+
+/**
+ * Structured (shell: false) command execution request for the development plane.
+ * Workspace/project/device/execution-mode are resolved server-side from the active
+ * project-local binding so clients can never target another user's workstation.
+ */
+export const DevelopmentExecRequestSchema = z.object({
+  executable: z.string().trim().min(1).max(128),
+  args: z.array(z.string().max(4_096)).max(128).default([]),
+  workingDirRelative: z.string().trim().min(1).max(512).default("."),
+  envOverrides: z.record(z.string().min(1).max(64), z.string().max(1_024)).default({}),
+  constraints: ProcessExecutionConstraintsSchema.default({
+    timeoutMs: 120_000,
+    maxOutputBytes: 2 * 1024 * 1024,
+    shell: false,
+    envAllowlist: [],
+  }),
+});
+export type DevelopmentExecRequestDto = z.infer<typeof DevelopmentExecRequestSchema>;
+
+export const DevelopmentExecResultSchema = z.object({
+  requestId: z.string().uuid(),
+  status: ExecutionStatusSchema,
+  exitCode: z.number().int().nullable(),
+  stdout: z.string(),
+  stderr: z.string(),
+  stdoutTruncated: z.boolean(),
+  stderrTruncated: z.boolean(),
+  durationMs: z.number().int().min(0),
+});
+export type DevelopmentExecResultDto = z.infer<typeof DevelopmentExecResultSchema>;
+
+/**
+ * Connection/authorization snapshot for the Development Studio UI.
+ * Never exposes the absolute host root — only the user-supplied display label.
+ */
+export const DevelopmentStudioStatusSchema = z.object({
+  workspaceId: z.string().uuid(),
+  projectId: z.string().uuid(),
+  bindingId: z.string().uuid().nullable(),
+  deviceId: z.string().uuid().nullable(),
+  deviceName: z.string().nullable(),
+  executionMode: CompanionExecutionModeSchema.nullable(),
+  displayRootLabel: z.string().nullable(),
+  isConnected: z.boolean(),
+  lastVerifiedAt: z.string().nullable(),
+  canRead: z.boolean(),
+  canWrite: z.boolean(),
+  canExecute: z.boolean(),
+  canOpenTerminal: z.boolean(),
+});
+export type DevelopmentStudioStatusDto = z.infer<typeof DevelopmentStudioStatusSchema>;
+
+export const DevelopmentTerminalSessionSchema = z.object({
+  sessionId: z.string().uuid(),
+  workspaceId: z.string().uuid(),
+  projectId: z.string().uuid(),
+  deviceId: z.string().uuid(),
+  shellType: ShellTypeSchema,
+  status: TerminalSessionStatusSchema,
+  startedAt: z.string(),
+});
+export type DevelopmentTerminalSessionDto = z.infer<typeof DevelopmentTerminalSessionSchema>;
+
+/**
+ * Terminal creation payload. The device is optional: when omitted the API resolves the
+ * caller's most recently updated active project-local binding.
+ */
+export const CreateDevelopmentTerminalSchema = CreateTerminalSessionSchema.omit({
+  deviceId: true,
+}).extend({
+  deviceId: z.string().uuid().optional(),
+});
+export type CreateDevelopmentTerminalDto = z.infer<typeof CreateDevelopmentTerminalSchema>;
+
+export const DevelopmentCancelRequestSchema = z.object({
+  targetId: z.string().uuid(),
+  reason: z.string().trim().max(240).optional(),
+});
+export type DevelopmentCancelRequestDto = z.infer<typeof DevelopmentCancelRequestSchema>;
 
 export const ProjectIndexStatusSchema = z.enum([
   "queued",
