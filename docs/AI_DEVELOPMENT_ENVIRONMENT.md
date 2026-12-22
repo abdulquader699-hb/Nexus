@@ -1,6 +1,6 @@
 # NEXUS AI Development Environment Architecture
 
-> **Status:** **Proposed Architecture** (Staged across Phase 3 Local Companion & IDE Core → Phase 4 Coding Agents & Git → Phase 6 Repo Indexing)  
+> **Status:** **Partially Implemented (Phase 3 Stage 3.1 + Stage 3.2 Increments 1–2 Active → Stage 3.3 Preview Next → Phase 4 OpenCode & Agent Builder)**
 > **Non-Negotiable Principle:** NEXUS owns the IDE experience, project context, diffs, checkpoints, terminal UI, preview verification loop, and Git approvals. Coding engines like `opencode serve` remain replaceable execution adapters.
 
 ---
@@ -103,3 +103,16 @@ sequenceDiagram
 - **Safe ZIP Import:** Stream-inspect uncompressed sizes (ZIP bomb cap e.g. 100 MB), reject symlinks (`S_IFLNK`) and `..` traversal entry names before writing any extracted byte.
 - **Parallel Development Agents (Phase 10):** Spin up **N distinct Git worktrees** (`nexus/wt/<runId>`) with explicit disjoint path scopes enforced by the worktree write interceptor; merge only after automated `typecheck` + `test` validation passes.
 - **Preview Origin Isolation:** Embedded web previews execute on a distinct localhost/sandbox port/subdomain (never sharing cookies or `localStorage` with `apps/web` session origins).
+
+---
+
+## 5. Windows 11 Local Database Startup & Troubleshooting
+
+- **PostgreSQL 17 Container (`infra/docker-compose.yml`):** Uses `pgvector/pgvector:pg17` (`nexus-postgres`), named persistent volume `nexus_pgdata`, localhost-only binding (`127.0.0.1:${POSTGRES_PORT:-5432}:5432`), bounded memory (`512m`) and CPU (`1.0`), and `restart: unless-stopped` so `nexus-postgres` automatically starts whenever Docker Desktop's WSL2 engine starts unless explicitly stopped via `corepack pnpm db:down`.
+- **Docker Desktop Sign-In Auto-Start:** On Windows 11, Docker Desktop (`EngineTypeWindows: "wsl2"`) is configured with `AutoStart: true` (`%APPDATA%\Docker\settings-store.json`) and enabled under Windows Startup Apps (`HKCU\...\StartupApproved\Run`) so Docker Engine initializes on Windows sign-in and automatically brings `nexus-postgres` online (full post-reboot OS sign-in behavior must be verified manually across a Windows reboot).
+- **Idempotent Startup Helper (`infra/scripts/ensure-db.ps1`):**
+  - Run `corepack pnpm db:ensure` (or `powershell -NoProfile -ExecutionPolicy Bypass -File infra/scripts/ensure-db.ps1`) to safely verify Docker Engine, launch Docker Desktop if closed, start/reuse `nexus-postgres`, and wait for `pg_isready` without touching volumes or data.
+  - Other safe lifecycle commands: `corepack pnpm db:health`, `corepack pnpm db:up`, and `corepack pnpm db:down` (never `docker compose down -v` on non-disposable data).
+- **Troubleshooting:**
+  - If `ensure-db.ps1` times out waiting for Docker Engine, check `wsl --status` and `docker desktop status`, verify virtualization / WSL2 are healthy, and inspect Docker Desktop logs via `docker desktop logs`.
+  - If `nexus-postgres` fails health checks, run `docker logs nexus-postgres --tail 50` and verify port `5432` on `127.0.0.1` is not occupied by another local PostgreSQL service.

@@ -22,6 +22,28 @@ import type { PersistedLocalProjectGrant } from "./grants.js";
 const DEFAULT_MAX_FILE_READ_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_DIR_ENTRIES = 500;
 const DEFAULT_MAX_FILE_WRITE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_DELETE_ENTRIES = 1_000;
+const DEFAULT_MAX_SEARCH_FILES = 2_000;
+const DEFAULT_MAX_SEARCH_FILE_BYTES = 512 * 1024;
+const utf8StrictDecoder = new TextDecoder("utf-8", { fatal: true });
+
+export function isBufferBinary(buf: Buffer): boolean {
+  const probeLen = Math.min(buf.length, 8_192);
+  for (let i = 0; i < probeLen; i++) {
+    if (buf[i] === 0) return true;
+  }
+  try {
+    utf8StrictDecoder.decode(buf);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function isGitInternalPath(canonicalRelativePath: string): boolean {
+  const norm = canonicalRelativePath.toLowerCase();
+  return norm === ".git" || norm.startsWith(".git/");
+}
 
 /** Windows exposes WSL2 distributions through the `\\wsl$` UNC share. */
 const WSL2_UNC_DISTRO_ROOT = "\\\\wsl$\\Ubuntu-24.04";
@@ -372,6 +394,9 @@ export async function statGrantedProjectPath(params: {
   byteSize: number;
   modifiedAt: string;
   isReadOnly: boolean;
+  sha256?: string;
+  isBinary?: boolean;
+  tooLargeForEditor?: boolean;
 }> {
   const resolved = await resolveHostProjectPath({
     grant: params.grant,
@@ -384,12 +409,32 @@ export async function statGrantedProjectPath(params: {
   if (st.isSymbolicLink() || (!st.isFile() && !st.isDirectory())) {
     throw new HostFilesystemError("Target is not a regular file or directory.", "NOT_REGULAR_ENTRY");
   }
+  if (st.isDirectory()) {
+    return {
+      relativePath: resolved.canonicalRelativePath,
+      kind: "directory",
+      byteSize: 0,
+      modifiedAt: st.mtime.toISOString(),
+      isReadOnly: (st.mode & 0o222) === 0,
+    };
+  }
+  const tooLargeForEditor = st.size > DEFAULT_MAX_FILE_READ_BYTES;
+  let sha256: string | undefined;
+  let isBinary: boolean | undefined;
+  if (!tooLargeForEditor) {
+    const bytes = await fs.readFile(resolved.hostIoPath);
+    sha256 = createHash("sha256").update(bytes).digest("hex");
+    isBinary = isBufferBinary(bytes);
+  }
   return {
     relativePath: resolved.canonicalRelativePath,
-    kind: st.isDirectory() ? "directory" : "file",
-    byteSize: st.isDirectory() ? 0 : st.size,
+    kind: "file",
+    byteSize: st.size,
     modifiedAt: st.mtime.toISOString(),
     isReadOnly: (st.mode & 0o222) === 0,
+    sha256,
+    isBinary,
+    tooLargeForEditor,
   };
 }
 
@@ -418,6 +463,12 @@ export async function readGrantedProjectFile(params: {
     );
   }
   const bytes = await fs.readFile(resolved.hostIoPath);
+  if (isBufferBinary(bytes)) {
+    throw new HostFilesystemError(
+      "File appears to be binary or non-UTF-8 and cannot be opened in the code editor.",
+      "BINARY_FILE_UNSUPPORTED"
+    );
+  }
   return {
     relativePath: resolved.canonicalRelativePath,
     content: bytes.toString("utf8"),
@@ -466,6 +517,18 @@ export async function writeGrantedProjectFile(params: {
     allowNonExistentLeaf: true,
     wslResolver: params.wslResolver,
   });
+
+  const resolvedRealRel = resolveCanonicalTargetRelativePath(
+    resolved.realRoot,
+    resolved.realTarget,
+    platformForExecutionMode(params.grant.executionMode)
+  );
+  if (isGitInternalPath(resolved.canonicalRelativePath) || (resolvedRealRel && isGitInternalPath(resolvedRealRel))) {
+    throw new HostFilesystemError(
+      "Direct modification inside .git metadata directories is forbidden.",
+      "IMMUTABLE_GIT_METADATA_BLOCKED"
+    );
+  }
 
   const existingStat = await fs.lstat(resolved.hostIoLexicalPath).catch(() => null);
   if (existingStat?.isSymbolicLink()) {
@@ -599,4 +662,381 @@ export async function applyGrantedProjectPatch(params: {
     sha256: written.sha256,
     appliedHunks: params.hunks.length,
   };
+}
+
+/**
+ * Safely creates a new file or directory inside the granted project root.
+ * Creates missing parent folders only after verifying each segment against
+ * canonical containment and sensitive-file protections.
+ */
+export async function createGrantedProjectPath(params: {
+  grant: PersistedLocalProjectGrant;
+  kind: "file" | "directory";
+  relativePath: string;
+  content?: string;
+  wslResolver?: WslRealpathResolver;
+}): Promise<{
+  relativePath: string;
+  kind: "file" | "directory";
+  byteSize: number;
+  sha256?: string;
+}> {
+  const platform = platformForExecutionMode(params.grant.executionMode);
+  const validated = validateProjectRelativePath(params.relativePath, {
+    allowRootItself: false,
+    platform,
+  });
+  if (!validated.valid || !validated.canonicalRelativePath) {
+    throw new HostFilesystemError(validated.reason, validated.code);
+  }
+  if (isGitInternalPath(validated.canonicalRelativePath)) {
+    throw new HostFilesystemError(
+      "Direct creation inside .git metadata directories is forbidden.",
+      "IMMUTABLE_GIT_METADATA_BLOCKED"
+    );
+  }
+
+  // Ensure every intermediate parent directory exists safely without symlink traversal.
+  const segments = validated.canonicalRelativePath.split("/");
+  const parentCount = params.kind === "directory" ? segments.length : segments.length - 1;
+  for (let i = 1; i <= parentCount; i++) {
+    const prefix = segments.slice(0, i).join("/");
+    const resolvedPrefix = await resolveHostProjectPath({
+      grant: params.grant,
+      candidateRelativePath: prefix,
+      allowRootItself: false,
+      allowNonExistentLeaf: true,
+      wslResolver: params.wslResolver,
+    });
+    const st = await fs.lstat(resolvedPrefix.hostIoLexicalPath).catch(() => null);
+    if (st) {
+      if (st.isSymbolicLink()) {
+        throw new HostFilesystemError("Refusing to traverse or create through a symlink.", "SYMLINK_CREATE_BLOCKED");
+      }
+      if (i === segments.length && params.kind === "directory") {
+        throw new HostFilesystemError("Directory already exists.", "FILE_ALREADY_EXISTS");
+      }
+      if (!st.isDirectory()) {
+        throw new HostFilesystemError("Parent path exists and is not a directory.", "PARENT_NOT_DIRECTORY");
+      }
+      continue;
+    }
+    await fs.mkdir(resolvedPrefix.hostIoPath);
+  }
+
+  if (params.kind === "directory") {
+    return {
+      relativePath: validated.canonicalRelativePath,
+      kind: "directory",
+      byteSize: 0,
+    };
+  }
+
+  const target = await resolveHostProjectPath({
+    grant: params.grant,
+    candidateRelativePath: validated.canonicalRelativePath,
+    allowRootItself: false,
+    allowNonExistentLeaf: true,
+    wslResolver: params.wslResolver,
+  });
+  const existing = await fs.lstat(target.hostIoLexicalPath).catch(() => null);
+  if (existing) {
+    throw new HostFilesystemError("Target file already exists.", "FILE_ALREADY_EXISTS");
+  }
+
+  const bytes = Buffer.from(params.content ?? "", "utf8");
+  if (bytes.byteLength > DEFAULT_MAX_FILE_WRITE_BYTES) {
+    throw new HostFilesystemError(
+      `File exceeds bounded write cap (${DEFAULT_MAX_FILE_WRITE_BYTES} bytes).`,
+      "FILE_TOO_LARGE"
+    );
+  }
+  await fs.writeFile(target.hostIoPath, bytes, { flag: "wx" });
+  return {
+    relativePath: target.canonicalRelativePath,
+    kind: "file",
+    byteSize: bytes.byteLength,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+}
+
+/**
+ * Atomically renames or moves a regular file or directory within the same granted project root.
+ * Both source and destination undergo full containment, symlink, and sensitive-path verification.
+ */
+export async function renameGrantedProjectPath(params: {
+  grant: PersistedLocalProjectGrant;
+  fromRelativePath: string;
+  toRelativePath: string;
+  wslResolver?: WslRealpathResolver;
+}): Promise<{ fromRelativePath: string; toRelativePath: string }> {
+  const src = await resolveHostProjectPath({
+    grant: params.grant,
+    candidateRelativePath: params.fromRelativePath,
+    allowRootItself: false,
+    allowNonExistentLeaf: false,
+    wslResolver: params.wslResolver,
+  });
+  const dst = await resolveHostProjectPath({
+    grant: params.grant,
+    candidateRelativePath: params.toRelativePath,
+    allowRootItself: false,
+    allowNonExistentLeaf: true,
+    wslResolver: params.wslResolver,
+  });
+
+  if (isGitInternalPath(src.canonicalRelativePath) || isGitInternalPath(dst.canonicalRelativePath)) {
+    throw new HostFilesystemError(
+      "Direct renaming inside .git metadata directories is forbidden.",
+      "IMMUTABLE_GIT_METADATA_BLOCKED"
+    );
+  }
+  if (src.canonicalRelativePath === dst.canonicalRelativePath) {
+    throw new HostFilesystemError("Source and destination paths are identical.", "SAME_PATH");
+  }
+  if (dst.canonicalRelativePath.startsWith(`${src.canonicalRelativePath}/`)) {
+    throw new HostFilesystemError("Cannot move a directory inside itself.", "INVALID_MOVE_INTO_SELF");
+  }
+
+  const srcStat = await fs.lstat(src.hostIoLexicalPath);
+  if (srcStat.isSymbolicLink() || (!srcStat.isFile() && !srcStat.isDirectory())) {
+    throw new HostFilesystemError("Refusing to rename a symbolic link or special file.", "SYMLINK_RENAME_BLOCKED");
+  }
+  const dstStat = await fs.lstat(dst.hostIoLexicalPath).catch(() => null);
+  if (dstStat) {
+    throw new HostFilesystemError("Destination path already exists.", "FILE_ALREADY_EXISTS");
+  }
+
+  const dstParent = await fs.lstat(path.dirname(dst.hostIoPath)).catch(() => null);
+  if (!dstParent || dstParent.isSymbolicLink() || !dstParent.isDirectory()) {
+    throw new HostFilesystemError("Destination parent directory does not exist.", "PARENT_DIRECTORY_NOT_FOUND");
+  }
+
+  await fs.rename(src.hostIoPath, dst.hostIoPath);
+  return {
+    fromRelativePath: src.canonicalRelativePath,
+    toRelativePath: dst.canonicalRelativePath,
+  };
+}
+
+async function collectSafeDeletePlan(params: {
+  grant: PersistedLocalProjectGrant;
+  hostDirPath: string;
+  relDirPath: string;
+  counter: { count: number };
+  filesToUnlink: string[];
+  dirsToRemove: string[];
+}): Promise<void> {
+  const entries = await fs.readdir(params.hostDirPath, { withFileTypes: true });
+  for (const entry of entries) {
+    params.counter.count += 1;
+    if (params.counter.count > DEFAULT_MAX_DELETE_ENTRIES) {
+      throw new HostFilesystemError(
+        `Directory deletion exceeds safety cap (${DEFAULT_MAX_DELETE_ENTRIES} entries).`,
+        "DELETE_ENTRY_LIMIT_EXCEEDED"
+      );
+    }
+    const childRel = `${params.relDirPath}/${entry.name}`;
+    const childHost = path.join(params.hostDirPath, entry.name);
+    const st = await fs.lstat(childHost);
+    if (st.isSymbolicLink()) {
+      throw new HostFilesystemError(
+        "Refusing recursive deletion across a symbolic link or junction.",
+        "SYMLINK_DELETE_BLOCKED"
+      );
+    }
+    const sens = checkImmutableSensitivePath(childRel);
+    if (sens.blocked || isGitInternalPath(childRel)) {
+      throw new HostFilesystemError(
+        "Refusing deletion of protected or sensitive descendant path.",
+        sens.blocked ? sens.code : "IMMUTABLE_GIT_METADATA_BLOCKED"
+      );
+    }
+    if (st.isDirectory()) {
+      await collectSafeDeletePlan({
+        grant: params.grant,
+        hostDirPath: childHost,
+        relDirPath: childRel,
+        counter: params.counter,
+        filesToUnlink: params.filesToUnlink,
+        dirsToRemove: params.dirsToRemove,
+      });
+      params.dirsToRemove.push(childHost);
+    } else if (st.isFile()) {
+      params.filesToUnlink.push(childHost);
+    } else {
+      throw new HostFilesystemError("Encountered non-regular entry during delete.", "NOT_REGULAR_ENTRY");
+    }
+  }
+}
+
+/**
+ * Deletes a file or bounded directory inside the granted project root.
+ * Never follows symlinks/junctions, blocks `.git` and sensitive targets, and inspects descendants before unlinking.
+ */
+export async function deleteGrantedProjectPath(params: {
+  grant: PersistedLocalProjectGrant;
+  relativePath: string;
+  recursive?: boolean;
+  wslResolver?: WslRealpathResolver;
+}): Promise<{ deletedRelativePath: string; deletedCount: number }> {
+  const resolved = await resolveHostProjectPath({
+    grant: params.grant,
+    candidateRelativePath: params.relativePath,
+    allowRootItself: false,
+    allowNonExistentLeaf: false,
+    wslResolver: params.wslResolver,
+  });
+
+  if (isGitInternalPath(resolved.canonicalRelativePath)) {
+    throw new HostFilesystemError("Refusing deletion inside .git metadata.", "IMMUTABLE_GIT_METADATA_BLOCKED");
+  }
+
+  const st = await fs.lstat(resolved.hostIoLexicalPath);
+  if (st.isSymbolicLink() || (!st.isFile() && !st.isDirectory())) {
+    throw new HostFilesystemError("Refusing to delete a symbolic link or special file.", "SYMLINK_DELETE_BLOCKED");
+  }
+
+  if (st.isFile()) {
+    await fs.unlink(resolved.hostIoPath);
+    return { deletedRelativePath: resolved.canonicalRelativePath, deletedCount: 1 };
+  }
+
+  if (!params.recursive) {
+    const entries = await fs.readdir(resolved.hostIoPath);
+    if (entries.length > 0) {
+      throw new HostFilesystemError(
+        "Directory is non-empty; recursive deletion confirmation is required.",
+        "DIRECTORY_NOT_EMPTY"
+      );
+    }
+    await fs.rmdir(resolved.hostIoPath);
+    return { deletedRelativePath: resolved.canonicalRelativePath, deletedCount: 1 };
+  }
+
+  const filesToUnlink: string[] = [];
+  const dirsToRemove: string[] = [];
+  await collectSafeDeletePlan({
+    grant: params.grant,
+    hostDirPath: resolved.hostIoPath,
+    relDirPath: resolved.canonicalRelativePath,
+    counter: { count: 1 },
+    filesToUnlink,
+    dirsToRemove,
+  });
+  dirsToRemove.push(resolved.hostIoPath);
+
+  for (const fileHost of filesToUnlink) {
+    await fs.unlink(fileHost);
+  }
+  for (const dirHost of dirsToRemove) {
+    await fs.rmdir(dirHost);
+  }
+
+  return {
+    deletedRelativePath: resolved.canonicalRelativePath,
+    deletedCount: filesToUnlink.length + dirsToRemove.length,
+  };
+}
+
+/**
+ * Bounded substring search across text files inside the granted project root.
+ * Skips symlinks, sensitive files, binary files, `.git`, and heavy build directories.
+ */
+export async function searchGrantedProjectFiles(params: {
+  grant: PersistedLocalProjectGrant;
+  query: string;
+  caseSensitive?: boolean;
+  maxResults?: number;
+  wslResolver?: WslRealpathResolver;
+}): Promise<{
+  query: string;
+  matches: Array<{ relativePath: string; lineNumber: number; column: number; lineText: string }>;
+  truncated: boolean;
+  scannedFiles: number;
+}> {
+  const rootRes = await resolveHostProjectPath({
+    grant: params.grant,
+    candidateRelativePath: ".",
+    allowRootItself: true,
+    wslResolver: params.wslResolver,
+  });
+
+  const maxResults = Math.min(params.maxResults ?? 100, 200);
+  const needle = params.caseSensitive ? params.query : params.query.toLowerCase();
+  const matches: Array<{ relativePath: string; lineNumber: number; column: number; lineText: string }> = [];
+  let scannedFiles = 0;
+  let truncated = false;
+
+  const skippedDirs = new Set([".git", "node_modules", ".next", "dist", "coverage", ".turbo"]);
+
+  const walk = async (dirHost: string, relPrefix: string): Promise<void> => {
+    if (truncated || scannedFiles >= DEFAULT_MAX_SEARCH_FILES) {
+      truncated = true;
+      return;
+    }
+    const entries = await fs.readdir(dirHost, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (truncated || scannedFiles >= DEFAULT_MAX_SEARCH_FILES) {
+        truncated = true;
+        return;
+      }
+      if (entry.name.startsWith(ATOMIC_WRITE_TMP_PREFIX)) continue;
+      if (entry.isDirectory() && skippedDirs.has(entry.name)) continue;
+
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const sens = checkImmutableSensitivePath(rel);
+      if (sens.blocked) continue;
+
+      const hostChild = path.join(dirHost, entry.name);
+      const st = await fs.lstat(hostChild).catch(() => null);
+      if (!st || st.isSymbolicLink()) continue;
+
+      let realChild: string;
+      try {
+        realChild = realpathNativeSync(hostChild);
+      } catch {
+        continue;
+      }
+      const realRel = resolveCanonicalTargetRelativePath(
+        rootRes.realRoot,
+        realChild,
+        platformForExecutionMode(params.grant.executionMode)
+      );
+      if (!realRel || checkImmutableSensitivePath(realRel).blocked) {
+        continue;
+      }
+
+      if (st.isDirectory()) {
+        await walk(realChild, rel);
+      } else if (st.isFile() && st.size <= DEFAULT_MAX_SEARCH_FILE_BYTES) {
+        scannedFiles += 1;
+        const buf = await fs.readFile(realChild).catch(() => null);
+        if (!buf || isBufferBinary(buf)) continue;
+        const text = buf.toString("utf8");
+        const lines = text.split(/\r?\n/);
+        for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+          const line = lines[lineIdx]!;
+          const hay = params.caseSensitive ? line : line.toLowerCase();
+          const col = hay.indexOf(needle);
+          if (col !== -1) {
+            matches.push({
+              relativePath: rel,
+              lineNumber: lineIdx + 1,
+              column: col + 1,
+              lineText: line.slice(0, 500),
+            });
+            if (matches.length >= maxResults) {
+              truncated = true;
+              return;
+            }
+          }
+        }
+      }
+    }
+  };
+
+  await walk(rootRes.hostIoPath, "");
+  return { query: params.query, matches, truncated, scannedFiles };
 }

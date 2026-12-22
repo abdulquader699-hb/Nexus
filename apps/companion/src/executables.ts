@@ -34,6 +34,42 @@ const JS_TOOL_ENTRYPOINTS: Record<string, string[]> = {
   npx: ["node_modules/npm/bin/npx-cli.js"],
 };
 
+const WSL_FORWARDED_SAFE_VARS = new Set([
+  "LANG",
+  "LC_ALL",
+  "TERM",
+  "TZ",
+  "NODE_ENV",
+  "CI",
+  "FORCE_COLOR",
+  "NO_COLOR",
+  "NEXUS_TEST_MODE",
+  "GIT_TERMINAL_PROMPT",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_INDEX_FILE",
+  "GIT_AUTHOR_NAME",
+  "GIT_AUTHOR_EMAIL",
+  "GIT_COMMITTER_NAME",
+  "GIT_COMMITTER_EMAIL",
+]);
+
+/**
+ * Populates Windows `WSLENV` with only explicitly allowlisted Linux-safe variable names
+ * already present in `env`, ensuring `wsl.exe` forwards sanitized Git/runtime overrides
+ * into Ubuntu 24.04 without leaking host Windows environment variables.
+ */
+export function applyWslEnvForwarding(env: Record<string, string>): Record<string, string> {
+  const keysToForward = Object.keys(env)
+    .filter((key) => key !== "WSLENV" && env[key] !== undefined && WSL_FORWARDED_SAFE_VARS.has(key))
+    .sort();
+  if (keysToForward.length > 0) {
+    env.WSLENV = keysToForward.join(":");
+  } else {
+    delete env.WSLENV;
+  }
+  return env;
+}
+
 function resolveTrustedSearchDirs(): string[] {
   const dirs = new Set<string>();
   dirs.add(path.dirname(process.execPath));
@@ -143,6 +179,20 @@ export async function resolveTrustedExecutable(params: {
   // Harden Git against malicious repository config, hooks, fsmonitor, or ext transport triggers
   let effectiveArgs = [...params.args];
   if (normExec === "git") {
+    const firstSubIdx = effectiveArgs.findIndex((t) => !t.startsWith("-"));
+    if (firstSubIdx > 0) {
+      for (let i = 0; i < firstSubIdx; i++) {
+        const lower = effectiveArgs[i]!.toLowerCase();
+        if (
+          !["--no-pager", "--no-replace-objects", "--no-lazy-fetch", "--no-optional-locks"].includes(lower)
+        ) {
+          throw new ExecutableResolutionError(
+            `Global Git flag '${effectiveArgs[i]}' prior to subcommand is prohibited.`,
+            "IMMUTABLE_GIT_DANGEROUS_FLAG"
+          );
+        }
+      }
+    }
     const nullHooksPath = params.executionMode === "windows_native" ? "NUL" : "/dev/null";
     effectiveArgs = [
       "-c",
@@ -171,13 +221,19 @@ export async function resolveTrustedExecutable(params: {
         "TRUSTED_EXECUTABLE_NOT_FOUND"
       );
     }
+    const relCwd = (params.workingDirRelative || ".").replaceAll("\\", "/");
+    const linuxWorkdir =
+      relCwd === "."
+        ? params.projectRootCanonical
+        : path.posix.resolve(params.projectRootCanonical, relCwd);
     const sha256 = await computeFileSha256(realWsl);
+    applyWslEnvForwarding(sanitizedEnv);
     return {
       logicalExecutable: normExec,
       resolvedExecutablePath: realWsl,
       executableSha256: sha256,
       spawnCommand: realWsl,
-      spawnArgs: ["-d", "Ubuntu-24.04", "--exec", normExec, ...effectiveArgs],
+      spawnArgs: ["-d", "Ubuntu-24.04", "--cd", linuxWorkdir, "--exec", normExec, ...effectiveArgs],
       sanitizedEnv,
     };
   }

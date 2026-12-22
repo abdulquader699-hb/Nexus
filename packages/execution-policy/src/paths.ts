@@ -388,6 +388,11 @@ export function evaluateSymlinkContainmentContract(
 /**
  * Immutable denylist of sensitive files and internal system directories that no approval may bypass.
  */
+export function isGitInternalMetadataPath(canonicalRelativePath: string): boolean {
+  const norm = canonicalRelativePath.replaceAll("\\", "/").toLowerCase();
+  return norm === ".git" || norm.startsWith(".git/");
+}
+
 export function checkImmutableSensitivePath(canonicalRelativePath: string): SensitivePathCheckResult {
   if (!canonicalRelativePath || canonicalRelativePath === ".") {
     return {
@@ -414,12 +419,12 @@ export function checkImmutableSensitivePath(canonicalRelativePath: string): Sens
     if (
       seg === ".git" &&
       i + 1 < lowerSegments.length &&
-      (lowerSegments[i + 1] === "hooks" || lowerSegments[i + 1] === "config")
+      (lowerSegments[i + 1] === "hooks" || lowerSegments.slice(i + 1).includes("config"))
     ) {
       return {
         blocked: true,
         code: "IMMUTABLE_GIT_INTERNALS_BLOCKED",
-        reason: `Access to '.git/${lowerSegments[i + 1]}' is immutably prohibited.`,
+        reason: `Access to '.git' configuration/hook metadata is immutably prohibited.`,
       };
     }
 

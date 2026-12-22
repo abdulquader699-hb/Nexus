@@ -3,7 +3,11 @@ import type {
   ExecutionRiskTier,
   ProcessExecutionConstraints,
 } from "@nexus/shared-types";
-import { validateProjectRelativePath } from "./paths.js";
+import {
+  checkImmutableSensitivePath,
+  isGitInternalMetadataPath,
+  validateProjectRelativePath,
+} from "./paths.js";
 
 export interface StructuredCommandPolicyInput {
   executionMode: CompanionExecutionMode;
@@ -133,25 +137,113 @@ export const SAFE_ENV_VAR_ALLOWLIST = new Set([
   "NEXUS_TEST_MODE",
 ]);
 
-const GIT_READ_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "rev-parse"]);
+const GIT_READ_SUBCOMMANDS = new Set(["status", "diff", "log", "show", "rev-parse", "ls-files"]);
 const GIT_REVERSIBLE_SUBCOMMANDS = new Set(["add", "commit", "switch"]);
-const GIT_PRIVILEGED_SUBCOMMANDS = new Set(["checkout", "reset", "clean", "rebase", "merge", "tag", "branch"]);
+const GIT_PRIVILEGED_SUBCOMMANDS = new Set([
+  "checkout",
+  "reset",
+  "clean",
+  "rebase",
+  "merge",
+  "tag",
+  "branch",
+  "restore",
+  "stash",
+  "cherry-pick",
+]);
 const GIT_EXTERNAL_SUBCOMMANDS = new Set(["push", "fetch", "pull", "remote", "clone", "submodule"]);
 
 const GIT_DANGEROUS_FLAGS = [
   "core.sshcommand",
   "credential.helper",
   "core.fsmonitor",
+  "core.hookspath",
+  "core.pager",
+  "core.autocrlf",
+  "protocol.",
+  "diff.external",
+  "alias.",
+  "http.proxy",
+  "uploadpack",
+  "receivepack",
   "--upload-pack",
   "--receive-pack",
   "--exec",
+  "--exec-path",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--no-index",
+  "--output",
+  "--ext-diff",
+  "--config-env",
 ];
+
+const GIT_SAFE_GLOBAL_FLAGS = new Set([
+  "--no-pager",
+  "--no-replace-objects",
+  "--no-lazy-fetch",
+  "--no-optional-locks",
+]);
+
+function checkGitArgSensitiveTarget(
+  rawArg: string,
+  executionMode: CompanionExecutionMode,
+  isMutatingCommand: boolean
+): { blocked: boolean; code: string; reason: string } {
+  const platform = executionMode === "windows_native" ? "windows" : "posix";
+  const candidates = [rawArg];
+  const colonIdx = rawArg.indexOf(":");
+  if (colonIdx !== -1 && colonIdx + 1 < rawArg.length) {
+    // Handles revision specs like HEAD:.env, :0:.env, or :/.git/hooks/pre-commit
+    candidates.push(rawArg.slice(colonIdx + 1));
+  }
+  if (rawArg.startsWith(":(")) {
+    return {
+      blocked: true,
+      code: "IMMUTABLE_GIT_DANGEROUS_FLAG",
+      reason: "Git pathspec magic modifiers (:(...)) are prohibited.",
+    };
+  }
+  for (const cand of candidates) {
+    const clean = cand.replace(/^\/+/, "");
+    if (!clean) continue;
+    if (/(^|[\\/])\.\.([\\/]|$)/.test(clean) || /^[a-zA-Z]:/.test(clean) || rawArg.startsWith("/") || rawArg.startsWith("\\")) {
+      return {
+        blocked: true,
+        code: "PATH_TRAVERSAL_BLOCKED",
+        reason: `Git path argument '${rawArg}' cannot traverse outside or use absolute host paths.`,
+      };
+    }
+    const relCheck = validateProjectRelativePath(clean, {
+      allowRootItself: true,
+      platform,
+    });
+    const toInspect = relCheck.canonicalRelativePath ?? clean.replaceAll("\\", "/");
+    const sens = checkImmutableSensitivePath(toInspect);
+    if (sens.blocked) {
+      return { blocked: true, code: sens.code, reason: sens.reason };
+    }
+    if (isMutatingCommand && isGitInternalMetadataPath(toInspect)) {
+      return {
+        blocked: true,
+        code: "IMMUTABLE_GIT_METADATA_BLOCKED",
+        reason: "Direct structured Git path arguments targeting .git metadata are prohibited.",
+      };
+    }
+  }
+  return { blocked: false, code: "OK", reason: "OK" };
+}
 
 function normalizeExecutableName(raw: string): string {
   return raw.trim().toLowerCase().replace(/\.exe$/, "");
 }
 
-function classifyGitArgs(args: readonly string[]): {
+function classifyGitArgs(
+  args: readonly string[],
+  executionMode: CompanionExecutionMode
+): {
   tier: ExecutionRiskTier;
   immutableViolation: boolean;
   code: string;
@@ -159,25 +251,66 @@ function classifyGitArgs(args: readonly string[]): {
 } {
   const lowered = args.map((a) => a.toLowerCase());
   for (const arg of lowered) {
-    if (GIT_DANGEROUS_FLAGS.some((flag) => arg.includes(flag))) {
+    if (
+      GIT_DANGEROUS_FLAGS.some((flag) => arg.includes(flag)) ||
+      arg === "-o" ||
+      arg.startsWith("-o=") ||
+      arg.startsWith("--config=") ||
+      arg === "--config"
+    ) {
       return {
         tier: "T3",
         immutableViolation: true,
         code: "IMMUTABLE_GIT_DANGEROUS_FLAG",
-        reason: "Git execution overrides (sshCommand, credential.helper, upload-pack, fsmonitor) are prohibited.",
+        reason: "Git execution/config/output/repo-override flags are immutably prohibited.",
       };
     }
   }
 
-  // Locate first non-option token as git subcommand.
-  const subcommand = lowered.find((token) => !token.startsWith("-")) ?? "";
-  if (!subcommand) {
+  // Strictly validate any global flags preceding the Git subcommand (blocks -c, -C, --git-dir, etc.)
+  const firstSubcmdIdx = args.findIndex((token) => !token.startsWith("-"));
+  if (firstSubcmdIdx === -1) {
     return {
       tier: "T2",
       immutableViolation: false,
       code: "GIT_SUBCOMMAND_REQUIRED",
       reason: "Git invocation requires an explicit subcommand.",
     };
+  }
+  for (let i = 0; i < firstSubcmdIdx; i++) {
+    const globalFlag = lowered[i]!;
+    if (!GIT_SAFE_GLOBAL_FLAGS.has(globalFlag)) {
+      return {
+        tier: "T3",
+        immutableViolation: true,
+        code: "IMMUTABLE_GIT_DANGEROUS_FLAG",
+        reason: `Global Git flag '${args[i]}' prior to subcommand is immutably prohibited.`,
+      };
+    }
+  }
+
+  const subcommand = lowered[firstSubcmdIdx]!;
+
+  const isMutatingCommand = !GIT_READ_SUBCOMMANDS.has(subcommand) && subcommand !== "branch";
+  // Validate every post-subcommand non-flag token against path traversal & immutable sensitive-file exclusions.
+  for (let i = firstSubcmdIdx + 1; i < args.length; i++) {
+    const rawToken = args[i]!;
+    if (rawToken === "--") continue;
+    const valPart = rawToken.startsWith("-") && rawToken.includes("=")
+      ? rawToken.slice(rawToken.indexOf("=") + 1)
+      : rawToken.startsWith("-")
+        ? null
+        : rawToken;
+    if (valPart === null) continue;
+    const targetCheck = checkGitArgSensitiveTarget(valPart, executionMode, isMutatingCommand);
+    if (targetCheck.blocked) {
+      return {
+        tier: "T3",
+        immutableViolation: true,
+        code: targetCheck.code,
+        reason: targetCheck.reason,
+      };
+    }
   }
 
   if (subcommand === "config") {
@@ -188,12 +321,82 @@ function classifyGitArgs(args: readonly string[]): {
       reason: "Direct mutation/reading via 'git config' is immutably blocked in structured commands.",
     };
   }
-  if (GIT_EXTERNAL_SUBCOMMANDS.has(subcommand) || lowered.includes("--force") || lowered.includes("-f")) {
+  if (
+    GIT_EXTERNAL_SUBCOMMANDS.has(subcommand) ||
+    lowered.includes("--force") ||
+    lowered.includes("-f") ||
+    lowered.includes("--discard-changes")
+  ) {
     return {
       tier: "T3",
       immutableViolation: false,
       code: "GIT_REMOTE_OR_FORCE_T3",
       reason: `Git operation '${subcommand}' requires mandatory T3 human approval.`,
+    };
+  }
+  if (subcommand === "branch") {
+    const hasMutationFlag = lowered.some(
+      (arg, idx) =>
+        idx > 0 &&
+        (["-d", "-dd", "-m", "-mm", "-c", "-cc", "--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream"].includes(
+          arg.toLowerCase()
+        ) ||
+          (!arg.startsWith("-") && !["--list", "-l"].includes(lowered[idx - 1] ?? "")))
+    );
+    if (!hasMutationFlag) {
+      return {
+        tier: "T0",
+        immutableViolation: false,
+        code: "OK",
+        reason: "Read-only git 'branch' listing classified as T0.",
+      };
+    }
+    return {
+      tier: "T2",
+      immutableViolation: false,
+      code: "OK",
+      reason: "Git branch mutation requires T2 approval.",
+    };
+  }
+  if (subcommand === "restore") {
+    const stagedOnly = lowered.includes("--staged") && !lowered.includes("--worktree");
+    return stagedOnly
+      ? {
+          tier: "T1",
+          immutableViolation: false,
+          code: "OK",
+          reason: "Reversible git 'restore --staged' classified as T1.",
+        }
+      : {
+          tier: "T2",
+          immutableViolation: false,
+          code: "OK",
+          reason: "Working-tree 'git restore' overwrites files and requires T2 approval.",
+        };
+  }
+  if (subcommand === "stash") {
+    const subAction = lowered.find((t, idx) => idx > 0 && !t.startsWith("-")) ?? "push";
+    if (subAction === "list" || subAction === "show") {
+      return {
+        tier: "T0",
+        immutableViolation: false,
+        code: "OK",
+        reason: `Read-only git 'stash ${subAction}' classified as T0.`,
+      };
+    }
+    if (subAction === "create") {
+      return {
+        tier: "T1",
+        immutableViolation: false,
+        code: "OK",
+        reason: "Non-destructive git 'stash create' classified as T1.",
+      };
+    }
+    return {
+      tier: "T2",
+      immutableViolation: false,
+      code: "OK",
+      reason: `Git 'stash ${subAction}' modifies working tree/stash stack and requires T2 approval.`,
     };
   }
   if (GIT_READ_SUBCOMMANDS.has(subcommand)) {
@@ -205,6 +408,14 @@ function classifyGitArgs(args: readonly string[]): {
     };
   }
   if (GIT_REVERSIBLE_SUBCOMMANDS.has(subcommand)) {
+    if (subcommand === "switch" && (args.includes("-C") || lowered.includes("--force-create"))) {
+      return {
+        tier: "T2",
+        immutableViolation: false,
+        code: "OK",
+        reason: "Force-resetting a branch with 'git switch -C' requires T2 approval.",
+      };
+    }
     return {
       tier: "T1",
       immutableViolation: false,
@@ -447,7 +658,7 @@ export function validateStructuredCommand(
 
   const classification =
     normExec === "git"
-      ? classifyGitArgs(input.args)
+      ? classifyGitArgs(input.args, input.executionMode)
       : classifyPackageToolArgs(normExec, input.args);
 
   if (classification.immutableViolation) {

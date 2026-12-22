@@ -1,11 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import {
   auditEvents,
   drainAttachmentPurgeQueue,
+  humanApprovalRequests,
   removeWorkspaceMember,
   user,
   withWorkspaceScope,
@@ -48,12 +49,17 @@ export function registerMembershipRoutes(
     db: NexusDatabase;
     attachmentStorage: AttachmentStorage;
     onMemberRemoved?: (workspaceId: string, targetUserId: string) => void;
+    onMemberRoleChanged?: (
+      workspaceId: string,
+      targetUserId: string,
+      newRole: "admin" | "member" | "viewer"
+    ) => void;
     requireSession: (
       request: FastifyRequest
     ) => Promise<{ user: { id: string; name: string; email: string } }>;
   }
 ): void {
-  const { db, attachmentStorage, onMemberRemoved, requireSession } = deps;
+  const { db, attachmentStorage, onMemberRemoved, onMemberRoleChanged, requireSession } = deps;
   const typed = app.withTypeProvider<ZodTypeProvider>();
 
   typed.get(
@@ -616,6 +622,34 @@ export function registerMembershipRoutes(
             throw new Error("Failed to update workspace member.");
           }
 
+          if (saved.role === "viewer" && targetRow.role !== "viewer") {
+            await tx.execute(
+              sql`SELECT set_config('app.current_user_id', ${targetRow.userId}, true)`
+            );
+            await tx
+              .update(humanApprovalRequests)
+              .set({
+                status: "denied",
+                decisionReason: "Workspace role demoted to viewer.",
+                decidedAt: new Date(),
+                claimToken: null,
+                replayPayload: null,
+                replayPayloadEnc: null,
+                replayEncryptionVersion: null,
+                replayKeyVersion: null,
+              })
+              .where(
+                and(
+                  eq(humanApprovalRequests.workspaceId, workspaceId),
+                  eq(humanApprovalRequests.userId, targetRow.userId),
+                  inArray(humanApprovalRequests.status, ["pending", "approved"])
+                )
+              );
+            await tx.execute(
+              sql`SELECT set_config('app.current_user_id', ${actorUserId}, true)`
+            );
+          }
+
           await tx.insert(auditEvents).values({
             workspaceId,
             userId: actorUserId,
@@ -642,6 +676,10 @@ export function registerMembershipRoutes(
           };
         }
       );
+
+      if (updated.role === "viewer" || updated.role === "member" || updated.role === "admin") {
+        onMemberRoleChanged?.(request.params.workspaceId, updated.userId, updated.role);
+      }
 
       return { member: updated };
     }

@@ -85,6 +85,18 @@ export class DevelopmentWsTicketStore {
     return found;
   }
 
+  /** Revokes all unconsumed tickets owned by a user inside a workspace (e.g. role demotion/removal). */
+  revokeForWorkspaceUser(workspaceId: string, userId: string): number {
+    let removed = 0;
+    for (const [ticket, context] of this.tickets.entries()) {
+      if (context.workspaceId === workspaceId && context.userId === userId) {
+        this.tickets.delete(ticket);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   /** Removes expired tickets. Called opportunistically on issue/consume. */
   sweep(): void {
     const nowMs = Date.now();

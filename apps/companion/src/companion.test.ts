@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   createHash,
   generateKeyPairSync,
@@ -11,18 +12,35 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { computeCanonicalArgsSha256 } from "@nexus/execution-policy";
 import {
+  applyWslEnvForwarding,
   canonicalizeRpcEnvelopeForSignature,
+  commitGitChanges,
+  compareGitCheckpoint,
   CompanionDaemon,
   CompanionProcessManager,
+  createGitCheckpoint,
+  createGrantedProjectPath,
+  deleteGrantedProjectPath,
+  discardGitPaths,
   DpapiProtectedStore,
+  getGitDiff,
+  getGitLog,
+  getGitStatus,
   applyGrantedProjectPatch,
+  listGitBranches,
   listGrantedProjectDirectory,
   LocalStateManager,
   probePtyCapability,
   readGrantedProjectFile,
+  renameGrantedProjectPath,
   resolveHostProjectPath,
   resolveTrustedExecutable,
+  restoreGitCheckpoint,
+  searchGrantedProjectFiles,
+  stageGitPaths,
   statGrantedProjectPath,
+  switchGitBranch,
+  unstageGitPaths,
   validateApiTransportUrl,
   writeGrantedProjectFile,
   type SignedRpcTaskEnvelope,
@@ -633,4 +651,544 @@ describe("@nexus/companion — Trusted Executables, Process Tree Cancel, PTY Pro
     await daemon.shutdown();
     expect(logs).toEqual([]);
   });
+});
+
+describe("@nexus/companion — Stage 3.2.2 Filesystem Lifecycle, Binary Guard, Real Git & Non-Destructive Checkpoints", () => {
+  it("supports create, rename, safe delete, search, binary rejection, and symlink delete blocking", async () => {
+    const projectDir = await makeTempDir("nexus-comp-fs2-");
+    const outsideFile = path.join(await makeTempDir("nexus-comp-fs2-out-"), "secret.txt");
+    await fs.writeFile(outsideFile, "TOP_SECRET", "utf8");
+    const grant = {
+      workspaceId: TEST_WS_ID,
+      projectId: TEST_PROJ_ID,
+      deviceId: TEST_DEV_ID,
+      executionMode: "windows_native" as const,
+      wslDistro: null,
+      rootPathCanonical: projectDir,
+      rootPathHash: "b".repeat(64),
+      displayRootLabel: "FS2 Test",
+      grantedLocally: true as const,
+      isActive: true,
+      grantedAt: new Date().toISOString(),
+      revokedAt: null,
+    };
+
+    const createdDir = await createGrantedProjectPath({
+      grant,
+      kind: "directory",
+      relativePath: "src/utils",
+    });
+    expect(createdDir.kind).toBe("directory");
+
+    const createdFile = await createGrantedProjectPath({
+      grant,
+      kind: "file",
+      relativePath: "src/utils/helper.ts",
+      content: "export const greeting = 'nexus-search-token';\n",
+    });
+    expect(createdFile.sha256).toHaveLength(64);
+
+    // Search skips binary/sensitive files and locates exact token
+    await fs.writeFile(path.join(projectDir, ".env"), "nexus-search-token=secret", "utf8");
+    await fs.writeFile(path.join(projectDir, "blob.bin"), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+    const search = await searchGrantedProjectFiles({ grant, query: "nexus-search-token" });
+    expect(search.matches.map((m) => m.relativePath)).toEqual(["src/utils/helper.ts"]);
+
+    const binStat = await statGrantedProjectPath({ grant, relativePath: "blob.bin" });
+    expect(binStat.isBinary).toBe(true);
+    await expect(readGrantedProjectFile({ grant, relativePath: "blob.bin" })).rejects.toMatchObject({
+      code: "BINARY_FILE_UNSUPPORTED",
+    });
+
+    const renamed = await renameGrantedProjectPath({
+      grant,
+      fromRelativePath: "src/utils/helper.ts",
+      toRelativePath: "src/utils/renamed.ts",
+    });
+    expect(renamed.toRelativePath).toBe("src/utils/renamed.ts");
+
+    // Symlink inside directory blocks recursive delete
+    await fs.mkdir(path.join(projectDir, "trap"), { recursive: true });
+    let symlinkCreated = false;
+    try {
+      await fs.symlink(outsideFile, path.join(projectDir, "trap", "leak.txt"), "file");
+      symlinkCreated = true;
+    } catch {
+      // Unprivileged Windows without Developer Mode may disallow file symlink
+    }
+    if (symlinkCreated) {
+      await expect(
+        deleteGrantedProjectPath({ grant, relativePath: "trap", recursive: true })
+      ).rejects.toMatchObject({ code: "SYMLINK_DELETE_BLOCKED" });
+    }
+
+    const del = await deleteGrantedProjectPath({
+      grant,
+      relativePath: "src",
+      recursive: true,
+    });
+    expect(del.deletedCount).toBeGreaterThanOrEqual(3);
+  });
+
+  it("operates a real Git repo (status, diff, sensitive filtering, stage, unstage, commit, switch, checkpoint & restore w/ safety snapshot)", async () => {
+    const repoDir = await makeTempDir("nexus-comp-git-");
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Git Test"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "git-test@localhost"], { cwd: repoDir });
+    await fs.writeFile(path.join(repoDir, "app.ts"), "export const v = 1;\n", "utf8");
+    await fs.writeFile(path.join(repoDir, "keep.txt"), "baseline\n", "utf8");
+    execFileSync("git", ["add", "app.ts", "keep.txt"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: repoDir });
+
+    const grant = {
+      workspaceId: TEST_WS_ID,
+      projectId: TEST_PROJ_ID,
+      deviceId: TEST_DEV_ID,
+      executionMode: "windows_native" as const,
+      wslDistro: null,
+      rootPathCanonical: repoDir,
+      rootPathHash: "c".repeat(64),
+      displayRootLabel: "Git Test Repo",
+      grantedLocally: true as const,
+      isActive: true,
+      grantedAt: new Date().toISOString(),
+      revokedAt: null,
+    };
+    const pm = new CompanionProcessManager({ maxConcurrent: 2 });
+
+    // Sensitive .env is excluded from status and blocked from diff/stage
+    await fs.writeFile(path.join(repoDir, ".env"), "API_KEY=do_not_leak\n", "utf8");
+    await fs.writeFile(path.join(repoDir, "app.ts"), "export const v = 2;\n", "utf8");
+    await fs.writeFile(path.join(repoDir, "notes.md"), "untracked note\n", "utf8");
+
+    const st1 = await getGitStatus({ grant, processManager: pm });
+    expect(st1.isGitRepo).toBe(true);
+    expect(st1.skippedSensitiveCount).toBe(1);
+    expect(st1.unstaged.map((e) => e.relativePath)).toEqual(["app.ts"]);
+    expect(st1.untracked.map((e) => e.relativePath)).toEqual(["notes.md"]);
+
+    await expect(
+      getGitDiff({ grant, processManager: pm, relativePath: ".env", mode: "working" })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_SENSITIVE_FILE" });
+
+    const diffWorking = await getGitDiff({
+      grant,
+      processManager: pm,
+      relativePath: "app.ts",
+      mode: "working",
+    });
+    expect(diffWorking.originalContent).toContain("v = 1");
+    expect(diffWorking.modifiedContent).toContain("v = 2");
+
+    // Stage app.ts, verify staged diff & unstage
+    await stageGitPaths({ grant, processManager: pm, paths: ["app.ts"] });
+    const stStaged = await getGitStatus({ grant, processManager: pm });
+    expect(stStaged.staged.map((e) => e.relativePath)).toEqual(["app.ts"]);
+    await unstageGitPaths({ grant, processManager: pm, paths: ["app.ts"] });
+    expect((await getGitStatus({ grant, processManager: pm })).staged).toHaveLength(0);
+
+    // Stage & commit app.ts
+    await stageGitPaths({ grant, processManager: pm, paths: ["app.ts"] });
+    const committed = await commitGitChanges({
+      grant,
+      processManager: pm,
+      message: "feat: bump v to 2",
+    });
+    expect(committed.branch).toBe("main");
+    expect((await getGitLog({ grant, processManager: pm, limit: 5 })).length).toBe(2);
+
+    // Prepare mixed state for checkpoint: HEAD=v2, keep.txt STAGED, app.ts UNSTAGED, draft.txt UNTRACKED
+    await fs.writeFile(path.join(repoDir, "keep.txt"), "staged-change\n", "utf8");
+    await stageGitPaths({ grant, processManager: pm, paths: ["keep.txt"] });
+    await fs.writeFile(path.join(repoDir, "app.ts"), "export const v = 3;\n", "utf8");
+    await fs.writeFile(path.join(repoDir, "draft.txt"), "untracked-checkpoint-file\n", "utf8");
+
+    const ckptId = randomUUID();
+    const ckpt = await createGitCheckpoint({
+      grant,
+      processManager: pm,
+      checkpointId: ckptId,
+      label: "Mixed state snapshot",
+    });
+    expect(ckpt.hasStagedChanges).toBe(true);
+    expect(ckpt.hasUnstagedChanges).toBe(true);
+    expect(ckpt.untrackedFileCount).toBe(2); // notes.md + draft.txt
+
+    // Verify checkpoint creation did NOT touch working tree or real index!
+    expect(await fs.readFile(path.join(repoDir, "app.ts"), "utf8")).toContain("v = 3");
+    expect(await fs.readFile(path.join(repoDir, "draft.txt"), "utf8")).toContain("untracked-checkpoint-file");
+    expect((await getGitStatus({ grant, processManager: pm })).staged.map((e) => e.relativePath)).toEqual(["keep.txt"]);
+
+    // Mutate after checkpoint: remove draft.txt, add new-after.txt, modify app.ts, switch branch
+    await fs.unlink(path.join(repoDir, "draft.txt"));
+    await fs.writeFile(path.join(repoDir, "new-after.txt"), "post-checkpoint\n", "utf8");
+    await fs.writeFile(path.join(repoDir, "app.ts"), "export const v = 999;\n", "utf8");
+    const branches = await listGitBranches({ grant, processManager: pm });
+    expect(branches.some((b) => b.name === "main" && b.isCurrent)).toBe(true);
+    await unstageGitPaths({ grant, processManager: pm, paths: ["keep.txt"] });
+    await switchGitBranch({ grant, processManager: pm, branch: "feature-test", create: true });
+
+    const cmp = await compareGitCheckpoint({
+      grant,
+      processManager: pm,
+      gitRef: ckpt.gitRef,
+      commitSha: ckpt.commitSha,
+      baseHeadSha: ckpt.baseHeadSha,
+    });
+    expect(cmp.newlyCreatedFiles).toContain("new-after.txt");
+    expect(cmp.conflictingFiles).toContain("app.ts");
+
+    // Restore checkpoint (auto-creates safety snapshot first!)
+    const safetyId = randomUUID();
+    const restored = await restoreGitCheckpoint({
+      grant,
+      processManager: pm,
+      gitRef: ckpt.gitRef,
+      commitSha: ckpt.commitSha,
+      baseHeadSha: ckpt.baseHeadSha,
+      branchName: ckpt.branchName,
+      createSafetyCheckpoint: true,
+      safetyCheckpointId: safetyId,
+      safetyLabel: "Safety before restore",
+    });
+    expect(restored.restored).toBe(true);
+    expect(restored.safetyCheckpoint?.commitSha).toHaveLength(40);
+    expect(await fs.readFile(path.join(repoDir, "app.ts"), "utf8")).toContain("v = 3");
+    expect(await fs.readFile(path.join(repoDir, "draft.txt"), "utf8")).toContain("untracked-checkpoint-file");
+    // Sensitive .env remained untouched; post-checkpoint new-after.txt cleaned up
+    expect(await fs.readFile(path.join(repoDir, ".env"), "utf8")).toContain("API_KEY=do_not_leak");
+    await expect(fs.stat(path.join(repoDir, "new-after.txt"))).rejects.toThrow();
+
+    // Verify staged state of keep.txt AND discard T2 helper
+    const stAfter = await getGitStatus({ grant, processManager: pm });
+    expect(stAfter.branch).toBe("main");
+    expect(stAfter.staged.map((e) => e.relativePath)).toEqual(["keep.txt"]);
+    await discardGitPaths({ grant, processManager: pm, paths: ["app.ts"] });
+    expect(await fs.readFile(path.join(repoDir, "app.ts"), "utf8")).toContain("v = 2");
+
+    await pm.terminateAll();
+  }, 45_000);
+
+  it("blocks .git/* FS writes/patches, directory stage/discard w/ .env, forced no-safety restore, and uses wsl --cd", async () => {
+    const {
+      resolveTrustedExecutable,
+      writeGrantedProjectFile,
+      applyGrantedProjectPatch,
+    } = await import("./index.js");
+
+    const repoDir = await makeTempDir("nexus-remediation-");
+    const pm = new CompanionProcessManager({ maxConcurrent: 2 });
+
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Nexus Tester"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "tester@nexus.local"], { cwd: repoDir });
+    await fs.mkdir(path.join(repoDir, "nested"), { recursive: true });
+    await fs.writeFile(path.join(repoDir, "nested", "safe.ts"), "export const s = 1;\n", "utf8");
+    await fs.writeFile(path.join(repoDir, "nested", ".env"), "SECRET=keep_out\n", "utf8");
+    await fs.writeFile(path.join(repoDir, "base.txt"), "one\n", "utf8");
+    execFileSync("git", ["add", "base.txt", "nested/safe.ts"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+    const grant = {
+      workspaceId: TEST_WS_ID,
+      projectId: TEST_PROJ_ID,
+      deviceId: TEST_DEV_ID,
+      executionMode: "windows_native" as const,
+      wslDistro: null,
+      rootPathCanonical: repoDir,
+      rootPathHash: "b".repeat(64),
+      displayRootLabel: "Rem Test Repo",
+      grantedLocally: true as const,
+      isActive: true,
+      grantedAt: new Date().toISOString(),
+      revokedAt: null,
+    };
+
+    // P1 #2: Cannot write or patch internal .git/* metadata directly
+    await expect(
+      writeGrantedProjectFile({ grant, relativePath: ".git/HEAD", content: "ref: refs/heads/evil\n" })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_GIT_METADATA_BLOCKED" });
+    await expect(
+      applyGrantedProjectPatch({
+        grant,
+        relativePath: ".git/HEAD",
+        hunks: [{ find: "main", replace: "evil" }],
+      })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_GIT_METADATA_BLOCKED" });
+
+    // P1 #1: resolveTrustedExecutable rejects pre-subcommand git overrides
+    await expect(
+      resolveTrustedExecutable({
+        executionMode: "windows_native",
+        executable: "git",
+        args: ["-c", "protocol.ext.allow=always", "status"],
+        workingDirRelative: ".",
+        projectRootCanonical: repoDir,
+      })
+    ).rejects.toMatchObject({ code: "IMMUTABLE_GIT_DANGEROUS_FLAG" });
+
+    // P1 #3: Directory stage/discard cannot smuggle nested/.env
+    await fs.writeFile(path.join(repoDir, "nested", "safe.ts"), "export const s = 2;\n", "utf8");
+    await expect(stageGitPaths({ grant, processManager: pm, paths: ["nested"] })).rejects.toMatchObject({
+      code: "DIRECTORY_GIT_MUTATION_BLOCKED",
+    });
+    await expect(discardGitPaths({ grant, processManager: pm, paths: ["nested"] })).rejects.toMatchObject({
+      code: "DIRECTORY_GIT_MUTATION_BLOCKED",
+    });
+    await expect(stageGitPaths({ grant, processManager: pm, paths: ["nested/*"] })).rejects.toMatchObject({
+      code: "GIT_PATHSPEC_WILDCARD_BLOCKED",
+    });
+
+    // Individual validated file succeeds and leaves nested/.env unstaged
+    const stSafe = await stageGitPaths({ grant, processManager: pm, paths: ["nested/safe.ts"] });
+    expect(stSafe.pathCount).toBe(1);
+    const gitSt = await getGitStatus({ grant, processManager: pm });
+    expect(gitSt.staged.map((e) => e.relativePath)).toEqual(["nested/safe.ts"]);
+
+    // P1 #4: restoreGitCheckpoint unconditionally creates safetyCheckpoint even if false forced
+    const ckpt = await createGitCheckpoint({
+      grant,
+      processManager: pm,
+      checkpointId: randomUUID(),
+      label: "Before forced no-safety",
+    });
+    await fs.writeFile(path.join(repoDir, "nested", "safe.ts"), "export const s = 9;\n", "utf8");
+    const forcedRestore = await restoreGitCheckpoint({
+      grant,
+      processManager: pm,
+      gitRef: ckpt.gitRef,
+      commitSha: ckpt.commitSha,
+      baseHeadSha: ckpt.baseHeadSha,
+      branchName: ckpt.branchName,
+      createSafetyCheckpoint: false,
+      safetyCheckpointId: randomUUID(),
+      safetyLabel: "Mandatory safety",
+    });
+    expect(forcedRestore.safetyCheckpoint?.commitSha).toHaveLength(40);
+    expect(await fs.readFile(path.join(repoDir, "nested", "safe.ts"), "utf8")).toContain("s = 2");
+
+    // P2 #10: wsl2_ubuntu_2404 invocation passes --cd <linuxWorkdir>
+    const fakeWslBin = path.join(repoDir, "fake-wsl.exe");
+    await fs.writeFile(fakeWslBin, "stub", "utf8");
+    const wslInv = await resolveTrustedExecutable({
+      executionMode: "wsl2_ubuntu_2404",
+      executable: "git",
+      args: ["status"],
+      workingDirRelative: "nested",
+      projectRootCanonical: "/home/dev/proj",
+      trustedOverrideMap: { wsl: fakeWslBin },
+    });
+    expect(wslInv.spawnArgs.slice(0, 5)).toEqual(["-d", "Ubuntu-24.04", "--cd", "/home/dev/proj/nested", "--exec"]);
+
+    await pm.terminateAll();
+  }, 45_000);
+
+  it("live Ubuntu-24.04 WSL2 forwards approved WSLENV vars & GIT_INDEX_FILE, isolates host secrets, and preserves real .git/index during checkpoints", async () => {
+    if (process.platform !== "win32") return;
+
+    let hasUbuntu2404: boolean;
+    try {
+      const list = execFileSync("wsl.exe", ["--list", "--quiet"], { encoding: "utf16le", timeout: 10_000 });
+      hasUbuntu2404 = /Ubuntu-24\.04/i.test(list);
+    } catch {
+      hasUbuntu2404 = false;
+    }
+    if (!hasUbuntu2404) {
+      return;
+    }
+
+    const { createUbuntuWslRealpathResolver } = await import("./index.js");
+    const pm = new CompanionProcessManager({ maxConcurrent: 2 });
+    const wslResolver = createUbuntuWslRealpathResolver();
+    const wslRepo = `/tmp/nexus-wsl-live-${randomUUID()}`;
+    const prevHostSecret = process.env.NEXUS_HOST_UNAPPROVED_WSL_SECRET;
+    process.env.NEXUS_HOST_UNAPPROVED_WSL_SECRET = "host_secret_must_never_cross";
+
+    try {
+      // Seed real Git repository inside Ubuntu-24.04 without local user.name/user.email
+      execFileSync(
+        "wsl.exe",
+        [
+          "-d",
+          "Ubuntu-24.04",
+          "--exec",
+          "/bin/sh",
+          "-c",
+          `mkdir -p "$1" && cd "$1" && git init -b main && echo base > tracked.txt && git -c user.name=Init -c user.email=init@local add tracked.txt && git -c user.name=Init -c user.email=init@local commit -m init && echo staged > staged.txt && git add staged.txt && echo mod > tracked.txt && echo extra > untracked.txt && echo 'SECRET=wsl_keep_out' > .env`,
+          "nexus-wsl-seed",
+          wslRepo,
+        ],
+        { timeout: 20_000 }
+      );
+
+      // Verify applyWslEnvForwarding forwards only explicitly allowlisted keys
+      const testEnv = applyWslEnvForwarding({
+        SystemRoot: "C:\\Windows",
+        NEXUS_HOST_UNAPPROVED_WSL_SECRET: "host_secret_must_never_cross",
+        NEXUS_TEST_MODE: "wsl_approved_value",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_INDEX_FILE: "/tmp/nexus-fake-idx",
+      });
+      expect(testEnv.WSLENV).toBe("GIT_CONFIG_NOSYSTEM:GIT_INDEX_FILE:GIT_TERMINAL_PROMPT:NEXUS_TEST_MODE");
+      expect(testEnv.WSLENV).not.toContain("SystemRoot");
+      expect(testEnv.WSLENV).not.toContain("NEXUS_HOST_UNAPPROVED_WSL_SECRET");
+
+      // Verify approved GIT_TERMINAL_PROMPT/GIT_CONFIG_NOSYSTEM/NEXUS_TEST_MODE reach Ubuntu-24.04 and unapproved host var does NOT
+      const printEnvOut = execFileSync(
+        "wsl.exe",
+        [
+          "-d",
+          "Ubuntu-24.04",
+          "--cd",
+          wslRepo,
+          "--exec",
+          "/bin/sh",
+          "-c",
+          'printf "%s|%s|%s|%s" "${GIT_TERMINAL_PROMPT:-missing}" "${GIT_CONFIG_NOSYSTEM:-missing}" "${NEXUS_TEST_MODE:-missing}" "${NEXUS_HOST_UNAPPROVED_WSL_SECRET:-blocked}"',
+        ],
+        {
+          env: applyWslEnvForwarding({
+            SystemRoot: process.env.SystemRoot ?? "C:\\Windows",
+            GIT_TERMINAL_PROMPT: "0",
+            GIT_CONFIG_NOSYSTEM: "1",
+            NEXUS_TEST_MODE: "wsl_approved_value",
+            NEXUS_HOST_UNAPPROVED_WSL_SECRET: "host_secret_must_never_cross",
+          }),
+          encoding: "utf8",
+          timeout: 15_000,
+        }
+      );
+      expect(printEnvOut).toBe("0|1|wsl_approved_value|blocked");
+
+      const grant = {
+        workspaceId: TEST_WS_ID,
+        projectId: TEST_PROJ_ID,
+        deviceId: TEST_DEV_ID,
+        executionMode: "wsl2_ubuntu_2404" as const,
+        wslDistro: "Ubuntu-24.04" as const,
+        rootPathCanonical: wslRepo,
+        rootPathHash: "c".repeat(64),
+        displayRootLabel: "Live WSL2 Repo",
+        grantedLocally: true as const,
+        isActive: true,
+        grantedAt: new Date().toISOString(),
+        revokedAt: null,
+      };
+
+      // Verify GIT_AUTHOR_* variables forward cleanly via commitGitChanges or GIT_INDEX_FILE checkpoint isolation
+      const ckpt = await createGitCheckpoint({
+        grant,
+        processManager: pm,
+        checkpointId: randomUUID(),
+        label: "Live WSL2 Checkpoint",
+        authorName: "WSL Author",
+        authorEmail: "wsl-author@nexus.local",
+        wslResolver,
+      });
+      expect(ckpt.commitSha).toHaveLength(40);
+      expect(ckpt.hasStagedChanges).toBe(true);
+      expect(ckpt.hasUnstagedChanges).toBe(true);
+      expect(ckpt.untrackedFileCount).toBe(1); // untracked.txt included, .env excluded
+
+      // Crucial check: real .git/index inside Ubuntu-24.04 MUST still only contain staged.txt
+      const realStaged = execFileSync(
+        "wsl.exe",
+        ["-d", "Ubuntu-24.04", "--cd", wslRepo, "--exec", "git", "diff", "--cached", "--name-only"],
+        { encoding: "utf8", timeout: 10_000 }
+      )
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean);
+      expect(realStaged).toEqual(["staged.txt"]);
+
+      // Temporary checkpoint index in WSL /tmp must have been removed cleanly
+      const leftoverIdx = execFileSync(
+        "wsl.exe",
+        [
+          "-d",
+          "Ubuntu-24.04",
+          "--exec",
+          "/bin/sh",
+          "-c",
+          "ls -1 /tmp/nexus-ckpt-idx-* 2>/dev/null || true",
+        ],
+        { encoding: "utf8", timeout: 10_000 }
+      ).trim();
+      expect(leftoverIdx).toBe("");
+
+      // Mutate files inside Ubuntu-24.04 and restore with forced safety checkpoint
+      execFileSync(
+        "wsl.exe",
+        [
+          "-d",
+          "Ubuntu-24.04",
+          "--cd",
+          wslRepo,
+          "--exec",
+          "/bin/sh",
+          "-c",
+          "echo overwritten > tracked.txt && echo after > after-ckpt.txt",
+        ],
+        { timeout: 10_000 }
+      );
+      const restored = await restoreGitCheckpoint({
+        grant,
+        processManager: pm,
+        gitRef: ckpt.gitRef,
+        commitSha: ckpt.commitSha,
+        baseHeadSha: ckpt.baseHeadSha,
+        branchName: ckpt.branchName,
+        createSafetyCheckpoint: false,
+        safetyCheckpointId: randomUUID(),
+        safetyLabel: "Live WSL2 Safety",
+        authorName: "WSL Author",
+        authorEmail: "wsl-author@nexus.local",
+        wslResolver,
+      });
+      expect(restored.restored).toBe(true);
+      expect(restored.safetyCheckpoint?.commitSha).toHaveLength(40);
+      expect(restored.removedNewlyCreatedCount).toBe(1);
+
+      const restoredTracked = execFileSync(
+        "wsl.exe",
+        ["-d", "Ubuntu-24.04", "--cd", wslRepo, "--exec", "cat", "tracked.txt"],
+        { encoding: "utf8", timeout: 10_000 }
+      ).trim();
+      expect(restoredTracked).toBe("mod");
+
+      // Approved GIT_AUTHOR_* reaches git commit inside WSL2 even without git config user.name/email
+      const commitRes = await commitGitChanges({
+        grant,
+        processManager: pm,
+        message: "WSL forwarded author commit",
+        authorName: "Forwarded WSL Author",
+        authorEmail: "forwarded@nexus.local",
+        wslResolver,
+      });
+      expect(commitRes.sha).toHaveLength(40);
+      const authorLine = execFileSync(
+        "wsl.exe",
+        ["-d", "Ubuntu-24.04", "--cd", wslRepo, "--exec", "git", "log", "-1", "--format=%an <%ae>"],
+        { encoding: "utf8", timeout: 10_000 }
+      ).trim();
+      expect(authorLine).toBe("Forwarded WSL Author <forwarded@nexus.local>");
+    } finally {
+      if (prevHostSecret === undefined) {
+        delete process.env.NEXUS_HOST_UNAPPROVED_WSL_SECRET;
+      } else {
+        process.env.NEXUS_HOST_UNAPPROVED_WSL_SECRET = prevHostSecret;
+      }
+      await pm.terminateAll();
+      try {
+        execFileSync(
+          "wsl.exe",
+          ["-d", "Ubuntu-24.04", "--exec", "rm", "-rf", wslRepo],
+          { timeout: 15_000 }
+        );
+      } catch {
+        // best-effort cleanup
+      }
+    }
+  }, 60_000);
 });

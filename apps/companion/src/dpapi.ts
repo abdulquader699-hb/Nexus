@@ -164,6 +164,8 @@ export class DpapiProtectedStore {
   readonly baseDir: string;
   private readonly testKey?: Buffer;
   private readonly skipWindowsAcl: boolean;
+  private readonly verifiedReadCache = new Map<string, { rawSha256: string; plainJsonText: string }>();
+  private readonly inFlightReads = new Map<string, Promise<string>>();
 
   constructor(options?: DpapiProtectedStoreOptions) {
     this.baseDir = path.resolve(options?.baseDir ?? resolveDefaultCompanionHome());
@@ -267,15 +269,20 @@ export class DpapiProtectedStore {
     }
 
     const tempPath = `${targetPath}.${randomBytes(8).toString("hex")}.tmp`;
+    const envelopeJson = JSON.stringify(envelope);
     const handle = await fs.open(tempPath, "wx", 0o600);
     try {
-      await handle.writeFile(JSON.stringify(envelope), "utf8");
+      await handle.writeFile(envelopeJson, "utf8");
       await handle.sync();
     } finally {
       await handle.close();
     }
     await this.hardenFilePermissions(tempPath);
     await fs.rename(tempPath, targetPath);
+    this.verifiedReadCache.set(targetPath, {
+      rawSha256: createHash("sha256").update(envelopeJson, "utf8").digest("hex"),
+      plainJsonText: plainBytes.toString("utf8"),
+    });
   }
 
   async readJson<T>(filename = "companion-state.dat"): Promise<T | null> {
@@ -291,12 +298,39 @@ export class DpapiProtectedStore {
       }
       raw = await fs.readFile(targetPath, "utf8");
     } catch (err) {
+      this.verifiedReadCache.delete(targetPath);
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
         return null;
       }
       throw err;
     }
 
+    const rawSha256 = createHash("sha256").update(raw, "utf8").digest("hex");
+    const cached = this.verifiedReadCache.get(targetPath);
+    if (cached && cached.rawSha256 === rawSha256) {
+      return JSON.parse(cached.plainJsonText) as T;
+    }
+
+    const inflightKey = `${targetPath}:${rawSha256}`;
+    let pending = this.inFlightReads.get(inflightKey);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const plainJsonText = await this.decryptAndVerifyEnvelope(raw);
+          this.verifiedReadCache.set(targetPath, { rawSha256, plainJsonText });
+          return plainJsonText;
+        } finally {
+          this.inFlightReads.delete(inflightKey);
+        }
+      })();
+      this.inFlightReads.set(inflightKey, pending);
+    }
+
+    const plainJsonText = await pending;
+    return JSON.parse(plainJsonText) as T;
+  }
+
+  private async decryptAndVerifyEnvelope(raw: string): Promise<string> {
     let envelope: EncryptedStoreEnvelope;
     try {
       envelope = JSON.parse(raw) as EncryptedStoreEnvelope;
@@ -350,8 +384,10 @@ export class DpapiProtectedStore {
       throw new CompanionStoreError("Companion store SHA-256 integrity check failed.", "CORRUPTED_LOCAL_STORE");
     }
 
+    const plainJsonText = plainBytes.toString("utf8");
     try {
-      return JSON.parse(plainBytes.toString("utf8")) as T;
+      JSON.parse(plainJsonText);
+      return plainJsonText;
     } catch {
       throw new CompanionStoreError("Decrypted Companion state payload is corrupted JSON.", "CORRUPTED_LOCAL_STORE");
     }

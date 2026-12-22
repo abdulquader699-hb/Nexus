@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import type { CompanionExecutionMode } from "@nexus/shared-types";
-import type { ResolvedExecutableInvocation } from "./executables.js";
+import { applyWslEnvForwarding, type ResolvedExecutableInvocation } from "./executables.js";
 
 const require = createRequire(import.meta.url);
 
@@ -191,7 +192,6 @@ const PTY_ENV_ALLOWLIST = [
   "USERNAME",
   "USER",
   "LOGNAME",
-  "WSLENV",
 ] as const;
 
 function buildPtyEnv(executionMode: CompanionExecutionMode): Record<string, string> {
@@ -209,6 +209,7 @@ function buildPtyEnv(executionMode: CompanionExecutionMode): Record<string, stri
   } else {
     env.TERM = "xterm-256color";
     env.LANG = env.LANG || "C.UTF-8";
+    applyWslEnvForwarding(env);
   }
   return env;
 }
@@ -267,12 +268,20 @@ export class CompanionProcessManager {
     const timeoutMs = Math.max(1_000, Math.min(params.timeoutMs, 600_000));
     const maxOutputBytes = Math.max(1_024, Math.min(params.maxOutputBytes, 8 * 1024 * 1024));
 
+    const isWslInvocation =
+      params.invocation.spawnCommand.toLowerCase().endsWith("wsl.exe") &&
+      params.cwdRealPath.startsWith("/");
+    const spawnCwd = isWslInvocation ? os.tmpdir() : params.cwdRealPath;
+    const spawnEnv = isWslInvocation
+      ? applyWslEnvForwarding({ ...params.invocation.sanitizedEnv })
+      : params.invocation.sanitizedEnv;
+
     return new Promise((resolvePromise) => {
       let child: ChildProcess;
       try {
         child = spawn(params.invocation.spawnCommand, params.invocation.spawnArgs, {
-          cwd: params.cwdRealPath,
-          env: params.invocation.sanitizedEnv,
+          cwd: spawnCwd,
+          env: spawnEnv,
           shell: false,
           windowsHide: true,
           detached: process.platform !== "win32",

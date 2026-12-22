@@ -51,6 +51,70 @@ export function redactSensitiveObject<T>(value: T): T {
   return result as T;
 }
 
+const CLI_INLINE_CODE_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-c"]);
+const CLI_SENSITIVE_FLAG_RE = /^(-{1,2}[a-z0-9-]*(token|secret|password|passwd|pass|api[-_]?key|auth|bearer|credential|private[-_]?key|cookie)[a-z0-9-]*)(?:=(.*))?$/i;
+const CLI_INLINE_SECRET_VALUE_RE = /^(bearer\s+.+|(?:sk|ghp|gho|ghu|ghs|github_pat|nvapi|xox[baprs]|AIza)[_-]?[A-Za-z0-9._-]{8,})$/i;
+const CLI_URL_USERINFO_RE = /^([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/i;
+
+/**
+ * Redacts inline script payloads and credential-like CLI flag values before persisting
+ * human-readable approval summaries or structured execution audit metadata.
+ */
+export function redactCommandArgsForDisplay(args: readonly string[]): string[] {
+  const sanitized: string[] = [];
+  let redactNextAsInlineCode = false;
+  let redactNextAsSecret = false;
+
+  for (const arg of args) {
+    if (redactNextAsInlineCode) {
+      sanitized.push("[REDACTED_INLINE_CODE]");
+      redactNextAsInlineCode = false;
+      continue;
+    }
+    if (redactNextAsSecret) {
+      sanitized.push("[REDACTED]");
+      redactNextAsSecret = false;
+      continue;
+    }
+
+    const lower = arg.toLowerCase();
+    if (CLI_INLINE_CODE_FLAGS.has(lower)) {
+      sanitized.push(arg);
+      redactNextAsInlineCode = true;
+      continue;
+    }
+    if (lower.startsWith("--eval=") || lower.startsWith("-e=")) {
+      sanitized.push(`${arg.slice(0, arg.indexOf("=") + 1)}[REDACTED_INLINE_CODE]`);
+      continue;
+    }
+
+    const flagMatch = CLI_SENSITIVE_FLAG_RE.exec(arg);
+    if (flagMatch) {
+      if (flagMatch[3] !== undefined) {
+        sanitized.push(`${flagMatch[1]}=[REDACTED]`);
+      } else {
+        sanitized.push(arg);
+        redactNextAsSecret = true;
+      }
+      continue;
+    }
+
+    if (CLI_INLINE_SECRET_VALUE_RE.test(arg)) {
+      sanitized.push("[REDACTED]");
+      continue;
+    }
+
+    if (CLI_URL_USERINFO_RE.test(arg)) {
+      sanitized.push(arg.replace(CLI_URL_USERINFO_RE, "$1[REDACTED]@"));
+      continue;
+    }
+
+    sanitized.push(arg);
+  }
+
+  return sanitized;
+}
+
 const ROLE_WEIGHT: Record<WorkspaceRole, number> = {
   viewer: 1,
   member: 2,

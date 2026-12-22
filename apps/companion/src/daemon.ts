@@ -8,10 +8,13 @@ import {
   verify,
 } from "node:crypto";
 import os from "node:os";
+import path from "node:path";
 import { WebSocket, type RawData } from "ws";
 import {
   computeCanonicalArgsSha256,
   evaluateExecutionPolicy,
+  platformForExecutionMode,
+  validateProjectRelativePath,
   type PolicyOperationKind,
 } from "@nexus/execution-policy";
 import { redactSensitiveObject } from "@nexus/security";
@@ -20,13 +23,32 @@ import { resolveTrustedExecutable } from "./executables.js";
 import {
   HostFilesystemError,
   applyGrantedProjectPatch,
+  createGrantedProjectPath,
+  deleteGrantedProjectPath,
   listGrantedProjectDirectory,
   readGrantedProjectFile,
+  renameGrantedProjectPath,
   resolveHostProjectPath,
+  searchGrantedProjectFiles,
   statGrantedProjectPath,
   writeGrantedProjectFile,
   type WslRealpathResolver,
 } from "./filesystem.js";
+import {
+  CompanionGitError,
+  commitGitChanges,
+  compareGitCheckpoint,
+  createGitCheckpoint,
+  discardGitPaths,
+  getGitDiff,
+  getGitLog,
+  getGitStatus,
+  listGitBranches,
+  restoreGitCheckpoint,
+  stageGitPaths,
+  switchGitBranch,
+  unstageGitPaths,
+} from "./git.js";
 import { type LocalStateManager, toPolicyGrantDto, type LocalDeviceIdentity } from "./grants.js";
 import { CompanionProcessManager } from "./process-manager.js";
 import { createUbuntuWslRealpathResolver } from "./wsl.js";
@@ -78,6 +100,68 @@ export interface SignedRpcTaskEnvelope {
         expectedSha256?: string | null;
       }
     | {
+        kind: "create_path";
+        entryKind: "file" | "directory";
+        relativePath: string;
+        content?: string;
+      }
+    | {
+        kind: "rename_path";
+        fromRelativePath: string;
+        toRelativePath: string;
+      }
+    | {
+        kind: "delete_path";
+        relativePath: string;
+        recursive?: boolean;
+      }
+    | {
+        kind: "search_files";
+        query: string;
+        caseSensitive?: boolean;
+        maxResults?: number;
+      }
+    | { kind: "git_status" }
+    | {
+        kind: "git_diff";
+        relativePath: string;
+        mode: "working" | "staged" | "commit" | "checkpoint";
+        commitSha?: string;
+      }
+    | { kind: "git_log"; limit?: number }
+    | { kind: "git_stage"; paths?: string[]; all?: boolean }
+    | { kind: "git_unstage"; paths?: string[]; all?: boolean }
+    | { kind: "git_commit"; message: string; authorName?: string; authorEmail?: string }
+    | { kind: "git_branches" }
+    | { kind: "git_switch"; branch: string; create?: boolean }
+    | { kind: "git_discard"; paths: string[]; includeUntracked?: boolean }
+    | {
+        kind: "git_checkpoint_create";
+        checkpointId: string;
+        label: string;
+        authorName?: string;
+        authorEmail?: string;
+      }
+    | {
+        kind: "git_checkpoint_compare";
+        gitRef: string;
+        commitSha: string;
+        baseHeadSha: string;
+      }
+    | {
+        kind: "git_checkpoint_restore";
+        checkpointId: string;
+        gitRef: string;
+        commitSha: string;
+        baseHeadSha: string;
+        branchName: string;
+        createSafetyCheckpoint: boolean;
+        safetyCheckpointId: string;
+        safetyLabel: string;
+        authorName?: string;
+        authorEmail?: string;
+      }
+    | {
         kind: "exec_structured";
         executable: string;
         args: string[];
@@ -102,7 +186,7 @@ export interface SignedRpcTaskEnvelope {
     toolKey: string;
     riskTier: "T0" | "T1" | "T2" | "T3";
     argsSha256: string;
-    status: "pending" | "approved" | "denied" | "expired";
+    status: "pending" | "approved" | "executing" | "consumed" | "denied" | "expired";
     expiresAt: string;
   } | null;
   signatureBase64: string;
@@ -539,7 +623,6 @@ export class CompanionDaemon {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    await this.cancelInFlightOnDisconnect();
     if (this.ws) {
       try {
         this.ws.close(1000, "Companion shutdown");
@@ -550,6 +633,7 @@ export class CompanionDaemon {
     }
     this.cleanupSocketState();
     this.connectionState = "disconnected";
+    await this.cancelInFlightOnDisconnect();
   }
 
   private sendJson(payload: Record<string, unknown>): void {
@@ -916,6 +1000,422 @@ export class CompanionDaemon {
         return;
       }
 
+      if (op.kind === "create_path") {
+        const platform = platformForExecutionMode(grant.executionMode);
+        const relCheck = validateProjectRelativePath(op.relativePath, {
+          allowRootItself: false,
+          platform,
+        });
+        if (!relCheck.valid || !relCheck.canonicalRelativePath) {
+          this.sendRpcError(frame.requestId, relCheck.code, relCheck.reason);
+          return;
+        }
+        const segments = relCheck.canonicalRelativePath.split("/");
+        let deepest = await resolveHostProjectPath({
+          grant,
+          candidateRelativePath: ".",
+          allowRootItself: true,
+          wslResolver: this.wslResolver,
+        });
+        let firstMissingIdx = segments.length;
+        for (let i = 0; i < segments.length; i++) {
+          const prefix = segments.slice(0, i + 1).join("/");
+          try {
+            deepest = await resolveHostProjectPath({
+              grant,
+              candidateRelativePath: prefix,
+              allowRootItself: false,
+              allowNonExistentLeaf: false,
+              wslResolver: this.wslResolver,
+            });
+          } catch (err) {
+            if (err instanceof HostFilesystemError && err.code === "TARGET_NOT_FOUND") {
+              firstMissingIdx = i;
+              break;
+            }
+            throw err;
+          }
+        }
+        const remaining = segments.slice(firstMissingIdx);
+        const targetSep = grant.executionMode === "windows_native" ? path.win32 : path.posix;
+        const syntheticTarget =
+          remaining.length > 0 ? targetSep.join(deepest.realTarget, ...remaining) : deepest.realTarget;
+
+        const decision = evaluateExecutionPolicy({
+          workspaceId: frame.workspaceId,
+          projectId: frame.projectId,
+          actorType: "human_user",
+          actorRole: frame.actorRole,
+          toolKey: frame.toolKey,
+          argsSha256: frame.argsSha256,
+          executionMode: frame.executionMode,
+          companionGrant: dtoGrant,
+          hostVerificationRequired: true,
+          operation: {
+            kind: "filesystem",
+            operation: op.entryKind === "directory" ? "create_dir" : "write_file",
+            candidateRelativePath: relCheck.canonicalRelativePath,
+            rootPath: grant.rootPathCanonical,
+            resolvedHostRealRoot: deepest.realRoot,
+            resolvedHostRealTarget: syntheticTarget,
+            allowRootItself: false,
+          },
+          approval: frame.approval,
+        });
+        if (decision.outcome !== "allow") {
+          this.sendRpcError(frame.requestId, decision.code, decision.reason);
+          return;
+        }
+        const created = await createGrantedProjectPath({
+          grant,
+          kind: op.entryKind,
+          relativePath: op.relativePath,
+          content: op.content,
+          wslResolver: this.wslResolver,
+        });
+        this.sendJson({
+          type: "rpc_response",
+          requestId: frame.requestId,
+          ok: true,
+          result: created,
+        });
+        return;
+      }
+
+      if (op.kind === "rename_path") {
+        const srcRes = await resolveHostProjectPath({
+          grant,
+          candidateRelativePath: op.fromRelativePath,
+          allowRootItself: false,
+          allowNonExistentLeaf: false,
+          wslResolver: this.wslResolver,
+        });
+        const dstRes = await resolveHostProjectPath({
+          grant,
+          candidateRelativePath: op.toRelativePath,
+          allowRootItself: false,
+          allowNonExistentLeaf: true,
+          wslResolver: this.wslResolver,
+        });
+        const decision = evaluateExecutionPolicy({
+          workspaceId: frame.workspaceId,
+          projectId: frame.projectId,
+          actorType: "human_user",
+          actorRole: frame.actorRole,
+          toolKey: frame.toolKey,
+          argsSha256: frame.argsSha256,
+          executionMode: frame.executionMode,
+          companionGrant: dtoGrant,
+          hostVerificationRequired: true,
+          operation: {
+            kind: "filesystem",
+            operation: "rename_path",
+            candidateRelativePath: srcRes.canonicalRelativePath,
+            rootPath: grant.rootPathCanonical,
+            resolvedHostRealRoot: srcRes.realRoot,
+            resolvedHostRealTarget: srcRes.realTarget,
+            destinationRelativePath: dstRes.canonicalRelativePath,
+            resolvedHostRealDestination: dstRes.realTarget,
+            allowRootItself: false,
+          },
+          approval: frame.approval,
+        });
+        if (decision.outcome !== "allow") {
+          this.sendRpcError(frame.requestId, decision.code, decision.reason);
+          return;
+        }
+        const renamed = await renameGrantedProjectPath({
+          grant,
+          fromRelativePath: op.fromRelativePath,
+          toRelativePath: op.toRelativePath,
+          wslResolver: this.wslResolver,
+        });
+        this.sendJson({
+          type: "rpc_response",
+          requestId: frame.requestId,
+          ok: true,
+          result: renamed,
+        });
+        return;
+      }
+
+      if (op.kind === "delete_path") {
+        const hostRes = await resolveHostProjectPath({
+          grant,
+          candidateRelativePath: op.relativePath,
+          allowRootItself: false,
+          allowNonExistentLeaf: false,
+          wslResolver: this.wslResolver,
+        });
+        const decision = evaluateExecutionPolicy({
+          workspaceId: frame.workspaceId,
+          projectId: frame.projectId,
+          actorType: "human_user",
+          actorRole: frame.actorRole,
+          toolKey: frame.toolKey,
+          argsSha256: frame.argsSha256,
+          executionMode: frame.executionMode,
+          companionGrant: dtoGrant,
+          hostVerificationRequired: true,
+          operation: {
+            kind: "filesystem",
+            operation: "delete_file",
+            candidateRelativePath: hostRes.canonicalRelativePath,
+            rootPath: grant.rootPathCanonical,
+            resolvedHostRealRoot: hostRes.realRoot,
+            resolvedHostRealTarget: hostRes.realTarget,
+            allowRootItself: false,
+          },
+          approval: frame.approval,
+        });
+        if (decision.outcome !== "allow") {
+          this.sendRpcError(frame.requestId, decision.code, decision.reason);
+          return;
+        }
+        const deleted = await deleteGrantedProjectPath({
+          grant,
+          relativePath: op.relativePath,
+          recursive: op.recursive,
+          wslResolver: this.wslResolver,
+        });
+        this.sendJson({
+          type: "rpc_response",
+          requestId: frame.requestId,
+          ok: true,
+          result: deleted,
+        });
+        return;
+      }
+
+      if (op.kind === "search_files") {
+        const rootRes = await resolveHostProjectPath({
+          grant,
+          candidateRelativePath: ".",
+          allowRootItself: true,
+          wslResolver: this.wslResolver,
+        });
+        const decision = evaluateExecutionPolicy({
+          workspaceId: frame.workspaceId,
+          projectId: frame.projectId,
+          actorType: "human_user",
+          actorRole: frame.actorRole,
+          toolKey: frame.toolKey,
+          argsSha256: frame.argsSha256,
+          executionMode: frame.executionMode,
+          companionGrant: dtoGrant,
+          hostVerificationRequired: true,
+          operation: {
+            kind: "filesystem",
+            operation: "search",
+            candidateRelativePath: ".",
+            rootPath: grant.rootPathCanonical,
+            resolvedHostRealRoot: rootRes.realRoot,
+            resolvedHostRealTarget: rootRes.realTarget,
+            allowRootItself: true,
+          },
+          approval: frame.approval,
+        });
+        if (decision.outcome !== "allow") {
+          this.sendRpcError(frame.requestId, decision.code, decision.reason);
+          return;
+        }
+        const searchResult = await searchGrantedProjectFiles({
+          grant,
+          query: op.query,
+          caseSensitive: op.caseSensitive,
+          maxResults: op.maxResults,
+          wslResolver: this.wslResolver,
+        });
+        this.sendJson({
+          type: "rpc_response",
+          requestId: frame.requestId,
+          ok: true,
+          result: searchResult,
+        });
+        return;
+      }
+
+      if (
+        op.kind === "git_status" ||
+        op.kind === "git_diff" ||
+        op.kind === "git_log" ||
+        op.kind === "git_stage" ||
+        op.kind === "git_unstage" ||
+        op.kind === "git_commit" ||
+        op.kind === "git_branches" ||
+        op.kind === "git_switch" ||
+        op.kind === "git_discard" ||
+        op.kind === "git_checkpoint_create" ||
+        op.kind === "git_checkpoint_compare" ||
+        op.kind === "git_checkpoint_restore"
+      ) {
+        const gitSubcommandMap: Record<string, { sub: string; args: string[] }> = {
+          git_status: { sub: "status", args: [] },
+          git_diff: { sub: "diff", args: [op.kind === "git_diff" ? op.relativePath : "."] },
+          git_log: { sub: "log", args: [] },
+          git_stage: { sub: "add", args: ["--"] },
+          git_unstage: { sub: "restore", args: ["--staged", "--"] },
+          git_commit: { sub: "commit", args: ["-m", "msg"] },
+          git_branches: { sub: "branch", args: ["--list"] },
+          git_switch: { sub: "switch", args: [op.kind === "git_switch" ? op.branch : ""] },
+          git_discard: { sub: "restore", args: ["--worktree", "--"] },
+          git_checkpoint_create: { sub: "stash", args: ["create"] },
+          git_checkpoint_compare: { sub: "diff", args: [] },
+          git_checkpoint_restore: { sub: "reset", args: ["--hard"] },
+        };
+        const mapped = gitSubcommandMap[op.kind]!;
+        const decision = evaluateExecutionPolicy({
+          workspaceId: frame.workspaceId,
+          projectId: frame.projectId,
+          actorType: "human_user",
+          actorRole: frame.actorRole,
+          toolKey: frame.toolKey,
+          argsSha256: frame.argsSha256,
+          executionMode: frame.executionMode,
+          companionGrant: dtoGrant,
+          hostVerificationRequired: true,
+          operation: {
+            kind: "git_operation",
+            subcommand: mapped.sub,
+            args: mapped.args,
+            rootPath: grant.rootPathCanonical,
+          },
+          approval: frame.approval,
+        });
+        if (decision.outcome !== "allow") {
+          this.sendRpcError(frame.requestId, decision.code, decision.reason);
+          return;
+        }
+
+        let result: unknown;
+        if (op.kind === "git_status") {
+          result = await getGitStatus({
+            grant,
+            processManager: this.processManager,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+        } else if (op.kind === "git_diff") {
+          result = await getGitDiff({
+            grant,
+            processManager: this.processManager,
+            relativePath: op.relativePath,
+            mode: op.mode,
+            commitSha: op.commitSha,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+        } else if (op.kind === "git_log") {
+          const entries = await getGitLog({
+            grant,
+            processManager: this.processManager,
+            limit: op.limit,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+          result = { entries };
+        } else if (op.kind === "git_stage") {
+          result = await stageGitPaths({
+            grant,
+            processManager: this.processManager,
+            paths: op.paths,
+            all: op.all,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+        } else if (op.kind === "git_unstage") {
+          result = await unstageGitPaths({
+            grant,
+            processManager: this.processManager,
+            paths: op.paths,
+            all: op.all,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+        } else if (op.kind === "git_commit") {
+          result = await commitGitChanges({
+            grant,
+            processManager: this.processManager,
+            message: op.message,
+            authorName: op.authorName,
+            authorEmail: op.authorEmail,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+        } else if (op.kind === "git_branches") {
+          const branches = await listGitBranches({
+            grant,
+            processManager: this.processManager,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+          result = { branches };
+        } else if (op.kind === "git_switch") {
+          result = await switchGitBranch({
+            grant,
+            processManager: this.processManager,
+            branch: op.branch,
+            create: op.create,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+        } else if (op.kind === "git_discard") {
+          result = await discardGitPaths({
+            grant,
+            processManager: this.processManager,
+            paths: op.paths,
+            includeUntracked: op.includeUntracked,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+        } else if (op.kind === "git_checkpoint_create") {
+          result = await createGitCheckpoint({
+            grant,
+            processManager: this.processManager,
+            checkpointId: op.checkpointId,
+            label: op.label,
+            authorName: op.authorName,
+            authorEmail: op.authorEmail,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+        } else if (op.kind === "git_checkpoint_compare") {
+          result = await compareGitCheckpoint({
+            grant,
+            processManager: this.processManager,
+            gitRef: op.gitRef,
+            commitSha: op.commitSha,
+            baseHeadSha: op.baseHeadSha,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+        } else if (op.kind === "git_checkpoint_restore") {
+          result = await restoreGitCheckpoint({
+            grant,
+            processManager: this.processManager,
+            gitRef: op.gitRef,
+            commitSha: op.commitSha,
+            baseHeadSha: op.baseHeadSha,
+            branchName: op.branchName,
+            createSafetyCheckpoint: op.createSafetyCheckpoint,
+            safetyCheckpointId: op.safetyCheckpointId,
+            safetyLabel: op.safetyLabel,
+            authorName: op.authorName,
+            authorEmail: op.authorEmail,
+            wslResolver: this.wslResolver,
+            trustedOverrideMap: this.trustedOverrideMap,
+          });
+        }
+
+        this.sendJson({
+          type: "rpc_response",
+          requestId: frame.requestId,
+          ok: true,
+          result,
+        });
+        return;
+      }
+
       if (
         op.kind === "pty_open" ||
         op.kind === "pty_write" ||
@@ -1185,7 +1685,7 @@ export class CompanionDaemon {
       });
     } catch (err) {
       const code =
-        err instanceof HostFilesystemError
+        err instanceof HostFilesystemError || err instanceof CompanionGitError
           ? err.code
           : typeof (err as { code?: string }).code === "string"
             ? (err as { code: string }).code

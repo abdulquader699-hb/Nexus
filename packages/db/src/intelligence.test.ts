@@ -10,6 +10,8 @@ import {
   FileDeletionLedger,
   LocalDiskAttachmentStorage,
 } from "@nexus/security";
+import { companionDevices, humanApprovalRequests } from "./companion-schema.js";
+import { replaceDatabaseNameInUrl } from "./backup-restore.js";
 import { createDbClient, createDbPool, type NexusDatabase } from "./client.js";
 import { runIntelligenceGarbageCollection } from "./gc.js";
 import {
@@ -35,7 +37,7 @@ import {
   transferWorkspaceOwnership,
 } from "./lifecycle.js";
 import { runMigrations } from "./migrate.js";
-import { rotateCredentialMasterKeys } from "./rotate-keys.js";
+import { rotateApprovalReplayMasterKeys, rotateCredentialMasterKeys } from "./rotate-keys.js";
 import {
   auditEvents,
   deletionTombstones,
@@ -1500,4 +1502,348 @@ describe.skipIf(!dbUrl)("Phase 2 Stage 1 PostgreSQL 17 Schema, FKs, RLS, Rotatio
       await adminDb.select().from(providerCredentials).where(eq(providerCredentials.workspaceId, ws.id))
     ).toHaveLength(0);
   });
+
+  it("enforces 0014 terminal_replay_cleared CHECK constraint & rotates approval replay key versions under nexus_app", async () => {
+    const ownerId = `p1-0014-owner-${randomUUID()}`;
+    await adminDb.insert(user).values({
+      id: ownerId,
+      name: "0014 Owner",
+      email: `${ownerId}@nexus.local`,
+      emailVerified: true,
+    });
+    const ws = await createWorkspaceWithDefaults(appDb, {
+      name: "0014 Check & Key Rotation WS",
+      ownerUserId: ownerId,
+    });
+
+    const deviceId = randomUUID();
+    const approvalId = randomUUID();
+    let projectId = "";
+    const key1 = randomBytes(32);
+    const key2 = randomBytes(32);
+    const cipher1 = new CredentialCipher({ activeKeyVersion: 1, keys: { 1: key1 } });
+    const cipher2 = new CredentialCipher({ activeKeyVersion: 2, keys: { 1: key1, 2: key2 } });
+
+    await withWorkspaceScope(
+      appDb,
+      { workspaceId: ws.id, userId: ownerId, minimumRole: "owner" },
+      async ({ tx }) => {
+        const [proj] = await tx
+          .insert(projects)
+          .values({
+            workspaceId: ws.id,
+            createdByUserId: ownerId,
+            name: "0014 Proj",
+            slug: `p1-0014-${randomUUID().slice(0, 8)}`,
+          })
+          .returning();
+        projectId = proj!.id;
+        await tx.insert(companionDevices).values({
+          id: deviceId,
+          workspaceId: ws.id,
+          userId: ownerId,
+          deviceName: "0014-Dev",
+          osPlatform: "win32",
+          publicKeyPem: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n-----END PUBLIC KEY-----",
+          keyFingerprint: "ed25519:0014test",
+          status: "active",
+        });
+
+        const sealed = cipher1.encrypt(
+          JSON.stringify({ actionKind: "fs_delete", relativePath: "foo.txt", recursive: false }),
+          {
+            workspaceId: ws.id,
+            credentialId: approvalId,
+            providerKey: `dev_approval_v1:${projectId}:${ownerId}:${deviceId}:fs_delete`,
+          }
+        );
+
+        await tx.insert(humanApprovalRequests).values({
+          id: approvalId,
+          workspaceId: ws.id,
+          projectId,
+          userId: ownerId,
+          deviceId,
+          actionKind: "fs_delete",
+          riskTier: "T2",
+          payloadSha256: "a".repeat(64),
+          replayPayload: null,
+          replayPayloadEnc: sealed.encryptedSecret,
+          replayEncryptionVersion: sealed.encryptionVersion,
+          replayKeyVersion: sealed.keyVersion,
+          summary: "Delete foo.txt",
+          targetLabel: "foo.txt",
+          status: "pending",
+          executionOutcome: "pending",
+          expiresAt: new Date(Date.now() + 600_000),
+        });
+      }
+    );
+
+    await expect(
+      withWorkspaceScope(
+        appDb,
+        { workspaceId: ws.id, userId: ownerId, minimumRole: "owner" },
+        async ({ tx }) => {
+          await tx
+            .update(humanApprovalRequests)
+            .set({ status: "consumed", executionOutcome: "succeeded" })
+            .where(eq(humanApprovalRequests.id, approvalId));
+        }
+      )
+    ).rejects.toThrow();
+
+    const rot = await rotateApprovalReplayMasterKeys(appDb, cipher2, {
+      workspaceId: ws.id,
+      userId: ownerId,
+    });
+    expect(rot.rotated).toBe(1);
+
+    // P2-1 regression: global/workspace-wide rotation omitting userId must still discover and rotate under nexus_app RLS
+    const key3 = randomBytes(32);
+    const cipher3 = new CredentialCipher({ activeKeyVersion: 3, keys: { 1: key1, 2: key2, 3: key3 } });
+    const rotWsOnly = await rotateApprovalReplayMasterKeys(appDb, cipher3, {
+      workspaceId: ws.id,
+    });
+    expect(rotWsOnly.rotated).toBe(1);
+
+    const [rotatedRow] = await adminDb
+      .select()
+      .from(humanApprovalRequests)
+      .where(eq(humanApprovalRequests.id, approvalId));
+    expect(rotatedRow?.replayKeyVersion).toBe(3);
+    expect(rotatedRow?.replayPayloadEnc).toMatch(/^enc:v1:k3:/);
+    const decrypted = cipher3.decrypt(rotatedRow!.replayPayloadEnc!, {
+      workspaceId: ws.id,
+      credentialId: approvalId,
+      providerKey: `dev_approval_v1:${projectId}:${ownerId}:${deviceId}:fs_delete`,
+    });
+    expect(JSON.parse(decrypted)).toEqual({
+      actionKind: "fs_delete",
+      relativePath: "foo.txt",
+      recursive: false,
+    });
+  });
+
+  it("globally discovers and rotates approval replay rows with no options across multiple workspaces and users under nexus_app FORCE RLS", async () => {
+    const isoDbName = `nexus_rot_global_${randomUUID().slice(0, 8).replace(/-/g, "")}`;
+    await adminPool.query(`CREATE DATABASE "${isoDbName}"`);
+    const isoUrl = replaceDatabaseNameInUrl(dbUrl!, isoDbName);
+    let isoAdminPool: ReturnType<typeof createDbPool> | null = null;
+    let isoAppPool: ReturnType<typeof createDbPool> | null = null;
+
+    try {
+      await runMigrations(isoUrl);
+      isoAdminPool = createDbPool(isoUrl);
+      const isoAdminDb = createDbClient(isoAdminPool);
+      isoAppPool = createDbPool(isoUrl, { role: "nexus_app", max: 4 });
+      const isoAppDb = createDbClient(isoAppPool);
+
+      const u1 = `rot-u1-${randomUUID()}`;
+      const u2 = `rot-u2-${randomUUID()}`;
+      await isoAdminDb.insert(user).values([
+        { id: u1, name: "Global Rot U1", email: `${u1}@nexus.local`, emailVerified: true },
+        { id: u2, name: "Global Rot U2", email: `${u2}@nexus.local`, emailVerified: true },
+      ]);
+
+      const ws1 = await createWorkspaceWithDefaults(isoAppDb, { name: "Rot Global WS1", ownerUserId: u1 });
+      const ws2 = await createWorkspaceWithDefaults(isoAppDb, { name: "Rot Global WS2", ownerUserId: u2 });
+
+      const key1 = randomBytes(32);
+      const key2 = randomBytes(32);
+      const cipher1 = new CredentialCipher({ activeKeyVersion: 1, keys: { 1: key1 } });
+      const cipher2 = new CredentialCipher({ activeKeyVersion: 2, keys: { 1: key1, 2: key2 } });
+      const cipher2Only = new CredentialCipher({ activeKeyVersion: 2, keys: { 2: key2 } });
+
+      const dev1 = randomUUID();
+      const dev2 = randomUUID();
+      const a1 = randomUUID();
+      const a1Done = randomUUID();
+      const a2 = randomUUID();
+      let proj1 = "";
+      let proj2 = "";
+
+      await withWorkspaceScope(
+        isoAppDb,
+        { workspaceId: ws1.id, userId: u1, minimumRole: "owner" },
+        async ({ tx }) => {
+          const [p1] = await tx
+            .insert(projects)
+            .values({
+              workspaceId: ws1.id,
+              createdByUserId: u1,
+              name: "Global Rot P1",
+              slug: `p1-${randomUUID().slice(0, 8)}`,
+            })
+            .returning();
+          proj1 = p1!.id;
+          await tx.insert(companionDevices).values({
+            id: dev1,
+            workspaceId: ws1.id,
+            userId: u1,
+            deviceName: "Dev1",
+            osPlatform: "win32",
+            publicKeyPem: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n-----END PUBLIC KEY-----",
+            keyFingerprint: "ed25519:rot1",
+            status: "active",
+          });
+          const sealed1 = cipher1.encrypt(
+            JSON.stringify({ actionKind: "fs_delete", relativePath: "ws1.txt", recursive: false }),
+            {
+              workspaceId: ws1.id,
+              credentialId: a1,
+              providerKey: `dev_approval_v1:${proj1}:${u1}:${dev1}:fs_delete`,
+            }
+          );
+          await tx.insert(humanApprovalRequests).values([
+            {
+              id: a1,
+              workspaceId: ws1.id,
+              projectId: proj1,
+              userId: u1,
+              deviceId: dev1,
+              actionKind: "fs_delete",
+              riskTier: "T2",
+              payloadSha256: "b".repeat(64),
+              replayPayload: null,
+              replayPayloadEnc: sealed1.encryptedSecret,
+              replayEncryptionVersion: sealed1.encryptionVersion,
+              replayKeyVersion: sealed1.keyVersion,
+              summary: "Delete ws1.txt",
+              targetLabel: "ws1.txt",
+              status: "pending",
+              executionOutcome: "pending",
+              expiresAt: new Date(Date.now() + 600_000),
+            },
+            {
+              id: a1Done,
+              workspaceId: ws1.id,
+              projectId: proj1,
+              userId: u1,
+              deviceId: dev1,
+              actionKind: "fs_delete",
+              riskTier: "T2",
+              payloadSha256: "c".repeat(64),
+              replayPayload: null,
+              replayPayloadEnc: null,
+              replayEncryptionVersion: null,
+              replayKeyVersion: null,
+              summary: "Already consumed",
+              targetLabel: "done.txt",
+              status: "consumed",
+              executionOutcome: "succeeded",
+              expiresAt: new Date(Date.now() + 600_000),
+            },
+          ]);
+        }
+      );
+
+      await withWorkspaceScope(
+        isoAppDb,
+        { workspaceId: ws2.id, userId: u2, minimumRole: "owner" },
+        async ({ tx }) => {
+          const [p2] = await tx
+            .insert(projects)
+            .values({
+              workspaceId: ws2.id,
+              createdByUserId: u2,
+              name: "Global Rot P2",
+              slug: `p2-${randomUUID().slice(0, 8)}`,
+            })
+            .returning();
+          proj2 = p2!.id;
+          await tx.insert(companionDevices).values({
+            id: dev2,
+            workspaceId: ws2.id,
+            userId: u2,
+            deviceName: "Dev2",
+            osPlatform: "win32",
+            publicKeyPem: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n-----END PUBLIC KEY-----",
+            keyFingerprint: "ed25519:rot2",
+            status: "active",
+          });
+          const sealed2 = cipher1.encrypt(
+            JSON.stringify({
+              actionKind: "structured_exec",
+              executable: "node",
+              args: ["-e", "console.log(1)"],
+              workingDirRelative: ".",
+              constraints: { shell: false, timeoutMs: 30_000, maxOutputBytes: 65_536, envAllowlist: [] },
+            }),
+            {
+              workspaceId: ws2.id,
+              credentialId: a2,
+              providerKey: `dev_approval_v1:${proj2}:${u2}:${dev2}:structured_exec`,
+            }
+          );
+          await tx.insert(humanApprovalRequests).values({
+            id: a2,
+            workspaceId: ws2.id,
+            projectId: proj2,
+            userId: u2,
+            deviceId: dev2,
+            actionKind: "structured_exec",
+            riskTier: "T2",
+            payloadSha256: "d".repeat(64),
+            replayPayload: null,
+            replayPayloadEnc: sealed2.encryptedSecret,
+            replayEncryptionVersion: sealed2.encryptionVersion,
+            replayKeyVersion: sealed2.keyVersion,
+            summary: "Execute structured command: node -e [REDACTED_INLINE_CODE]",
+            targetLabel: "node",
+            status: "approved",
+            executionOutcome: "pending",
+            expiresAt: new Date(Date.now() + 600_000),
+          });
+        }
+      );
+
+      // Verify FORCE RLS still blocks unscoped reads under nexus_app
+      expect(await isoAppDb.select().from(humanApprovalRequests)).toHaveLength(0);
+      expect(await isoAppDb.select().from(companionDevices)).toHaveLength(0);
+
+      // Global rotation with NO options must still discover and rotate across all workspaces and users
+      const globalRot = await rotateApprovalReplayMasterKeys(isoAppDb, cipher2);
+      expect(globalRot).toEqual({ scanned: 2, rotated: 2, skipped: 0 });
+
+      const allRows = await isoAdminDb.select().from(humanApprovalRequests);
+      const row1 = allRows.find((r) => r.id === a1);
+      const row1Done = allRows.find((r) => r.id === a1Done);
+      const row2 = allRows.find((r) => r.id === a2);
+
+      expect(row1?.replayKeyVersion).toBe(2);
+      expect(row1?.replayPayloadEnc).toMatch(/^enc:v1:k2:/);
+      expect(
+        JSON.parse(
+          cipher2Only.decrypt(row1!.replayPayloadEnc!, {
+            workspaceId: ws1.id,
+            credentialId: a1,
+            providerKey: `dev_approval_v1:${proj1}:${u1}:${dev1}:fs_delete`,
+          })
+        )
+      ).toEqual({ actionKind: "fs_delete", relativePath: "ws1.txt", recursive: false });
+
+      expect(row2?.replayKeyVersion).toBe(2);
+      expect(row2?.replayPayloadEnc).toMatch(/^enc:v1:k2:/);
+      expect(
+        JSON.parse(
+          cipher2Only.decrypt(row2!.replayPayloadEnc!, {
+            workspaceId: ws2.id,
+            credentialId: a2,
+            providerKey: `dev_approval_v1:${proj2}:${u2}:${dev2}:structured_exec`,
+          })
+        )
+      ).toMatchObject({ actionKind: "structured_exec", executable: "node" });
+
+      expect(row1Done?.status).toBe("consumed");
+      expect(row1Done?.replayPayload).toBeNull();
+      expect(row1Done?.replayPayloadEnc).toBeNull();
+      expect(row1Done?.replayKeyVersion).toBeNull();
+      expect(row1Done?.replayEncryptionVersion).toBeNull();
+    } finally {
+      await isoAppPool?.end().catch(() => undefined);
+      await isoAdminPool?.end().catch(() => undefined);
+      await adminPool.query(`DROP DATABASE IF EXISTS "${isoDbName}" WITH (FORCE)`).catch(() => undefined);
+    }
+  }, 30_000);
 });

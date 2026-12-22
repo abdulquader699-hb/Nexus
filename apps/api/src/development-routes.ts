@@ -11,30 +11,37 @@ import {
   withWorkspaceScope,
   type NexusDatabase,
 } from "@nexus/db";
-import {
-  computeCanonicalArgsSha256,
-  evaluateExecutionPolicy,
-  type PolicyOperationKind,
-} from "@nexus/execution-policy";
-import { redactSensitiveObject } from "@nexus/security";
+import { redactCommandArgsForDisplay, redactSensitiveObject, type CredentialCipher } from "@nexus/security";
 import {
   ApiErrorSchema,
   ApplyDevelopmentPatchSchema,
+  CreateDevelopmentPathSchema,
   CreateDevelopmentTerminalSchema,
+  DeleteDevelopmentPathSchema,
+  DevelopmentApprovalRequiredResponseSchema,
   DevelopmentExecRequestSchema,
   DevelopmentFileContentSchema,
   DevelopmentFileStatSchema,
   DevelopmentFileTreeSchema,
+  DevelopmentSearchResponseSchema,
   DevelopmentStudioStatusSchema,
   DevelopmentTerminalSessionSchema,
   IssueWsTicketResponseSchema,
+  RenameDevelopmentPathSchema,
   WriteDevelopmentFileSchema,
-  type CompanionExecutionMode,
-  type CompanionLocalGrantDto,
-  type PolicyEvaluationDecision,
   type WorkspaceRole,
 } from "@nexus/shared-types";
-import { type CompanionHub, CompanionHubError } from "./companion-hub.js";
+import { CompanionHubError, type CompanionHub } from "./companion-hub.js";
+import {
+  assertPolicyAllows,
+  buildStructuredExecEnvelope,
+  evaluateApiPolicy,
+  executeWithApprovalGate,
+  mapCompanionError,
+  registerDevelopmentApprovalRoutes,
+  syntheticProjectRoot,
+} from "./development-approvals.js";
+import { registerDevelopmentGitRoutes } from "./development-git-routes.js";
 import {
   DevelopmentWsTicketCapacityError,
   type DevelopmentWsTicketStore,
@@ -44,24 +51,6 @@ import { HttpError, type SessionInfo } from "./intelligence/context.js";
 const DEV_TAG = "Development Studio";
 const MAX_ACTIVE_TERMINALS_PER_USER_DEVICE = 4;
 const STARTING_SESSION_STALE_MS = 60_000;
-
-/**
- * The API never learns the absolute host root of a workstation project (only the
- * operator-supplied display label and a SHA-256 root fingerprint). Filesystem policy
- * pre-flight therefore runs against a synthetic, non-existent project root: it proves
- * lexical containment and the immutable sensitive-file denylist, while the Companion
- * independently proves realpath/symlink containment against the real local grant.
- */
-function syntheticProjectRoot(executionMode: CompanionExecutionMode): string {
-  return executionMode === "windows_native" ? "C:\\nexus-project-root" : "/nexus-project-root";
-}
-
-function mapCompanionError(err: unknown): never {
-  if (err instanceof CompanionHubError) {
-    throw new HttpError(err.statusCode, err.code, err.message);
-  }
-  throw err;
-}
 
 export interface DevelopmentTarget {
   binding: typeof projectLocalBindings.$inferSelect;
@@ -140,61 +129,6 @@ export async function resolveDevelopmentTarget(
   );
 }
 
-/**
- * Boundary 1 — API-side execution policy evaluation.
- *
- * The grant DTO below mirrors the operator-registered project-local binding. It can
- * never widen workstation access: the Companion re-verifies the real OS-confirmed
- * grant and the real host realpath for every single task before touching the disk.
- */
-function evaluateApiPolicy(params: {
-  workspaceId: string;
-  projectId: string;
-  role: WorkspaceRole;
-  executionMode: CompanionExecutionMode;
-  binding: typeof projectLocalBindings.$inferSelect;
-  toolKey: string;
-  args: unknown;
-  operation: PolicyOperationKind;
-}): PolicyEvaluationDecision {
-  const grantDto: CompanionLocalGrantDto = {
-    workspaceId: params.binding.workspaceId,
-    projectId: params.binding.projectId,
-    deviceId: params.binding.deviceId,
-    executionMode: params.binding.executionMode,
-    rootPathHash: params.binding.rootPathHash,
-    grantedLocally: true,
-    isActive: params.binding.isActive,
-    grantedAt: params.binding.createdAt.toISOString(),
-  };
-
-  return evaluateExecutionPolicy({
-    workspaceId: params.workspaceId,
-    projectId: params.projectId,
-    actorType: "human_user",
-    actorRole: params.role,
-    toolKey: params.toolKey,
-    argsSha256: computeCanonicalArgsSha256(params.toolKey, params.args),
-    executionMode: params.executionMode,
-    companionGrant: grantDto,
-    hostVerificationRequired: false,
-    operation: params.operation,
-  });
-}
-
-function assertPolicyAllows(decision: PolicyEvaluationDecision): void {
-  if (decision.outcome === "deny") {
-    throw new HttpError(403, decision.code, decision.reason);
-  }
-  if (decision.outcome === "require_approval") {
-    throw new HttpError(
-      403,
-      decision.code,
-      `${decision.reason} Explicit human approval is not enabled in Stage 3.2 Increment 1.`
-    );
-  }
-}
-
 function toTerminalSessionDto(
   row: typeof terminalSessions.$inferSelect
 ): {
@@ -224,9 +158,10 @@ export function registerDevelopmentRoutes(
     requireSession: (request: FastifyRequest) => Promise<SessionInfo>;
     hub: CompanionHub;
     wsTickets: DevelopmentWsTicketStore;
+    getCipher?: () => CredentialCipher;
   }
 ): void {
-  const { db, requireSession, hub, wsTickets } = deps;
+  const { db, requireSession, hub, wsTickets, getCipher } = deps;
   const typed = app.withTypeProvider<ZodTypeProvider>();
 
   // 1. Development Studio connection / capability snapshot
@@ -726,7 +661,382 @@ export function registerDevelopmentRoutes(
     }
   );
 
-  // 6. Structured command execution (shell: false, argv only)
+  // 5b. Create file or directory
+  typed.post(
+    "/api/v1/workspaces/:workspaceId/projects/:projectId/development/paths",
+    {
+      schema: {
+        tags: [DEV_TAG],
+        summary: "Create a new file or directory inside the granted workstation project root",
+        params: z.object({ workspaceId: z.string().uuid(), projectId: z.string().uuid() }),
+        body: CreateDevelopmentPathSchema,
+        response: {
+          200: z.object({
+            relativePath: z.string(),
+            kind: z.enum(["file", "directory"]),
+            byteSize: z.number().int().min(0),
+            sha256: z.string().optional(),
+          }),
+          401: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          409: ApiErrorSchema,
+          503: ApiErrorSchema,
+        },
+      },
+    },
+    async (request) => {
+      const sess = await requireSession(request);
+      const { workspaceId, projectId } = request.params;
+      const target = await resolveDevelopmentTarget(db, {
+        workspaceId,
+        projectId,
+        userId: sess.user.id,
+      });
+
+      const operation = {
+        kind: "create_path" as const,
+        entryKind: request.body.kind,
+        relativePath: request.body.relativePath,
+        content: request.body.content,
+      };
+      assertPolicyAllows(
+        evaluateApiPolicy({
+          workspaceId,
+          projectId,
+          role: target.role,
+          executionMode: target.binding.executionMode,
+          binding: target.binding,
+          toolKey: request.body.kind === "directory" ? "fs.create_dir" : "fs.write_file",
+          args: operation,
+          operation: {
+            kind: "filesystem",
+            operation: request.body.kind === "directory" ? "create_dir" : "write_file",
+            candidateRelativePath: request.body.relativePath,
+            rootPath: syntheticProjectRoot(target.binding.executionMode),
+          },
+        })
+      );
+
+      let created: {
+        relativePath: string;
+        kind: "file" | "directory";
+        byteSize: number;
+        sha256?: string;
+      };
+      try {
+        created = await hub.dispatchRpc({
+          deviceId: target.deviceId,
+          workspaceId,
+          projectId,
+          actorUserId: sess.user.id,
+          actorRole: target.role,
+          executionMode: target.binding.executionMode,
+          toolKey: request.body.kind === "directory" ? "fs.create_dir" : "fs.write_file",
+          operation,
+          timeoutMs: 30_000,
+        });
+      } catch (err) {
+        if (err instanceof CompanionHubError && err.code === "FILE_ALREADY_EXISTS") {
+          throw new HttpError(409, err.code, err.message);
+        }
+        return mapCompanionError(err);
+      }
+
+      await withWorkspaceScope(
+        db,
+        { workspaceId, userId: sess.user.id, minimumRole: "member" },
+        async ({ tx }) => {
+          await tx.insert(auditEvents).values({
+            workspaceId,
+            userId: sess.user.id,
+            action: "development.path_created",
+            resourceType: "project_file",
+            resourceId: projectId,
+            metadata: redactSensitiveObject({
+              relativePath: created.relativePath,
+              kind: created.kind,
+              deviceId: target.deviceId,
+            }),
+          });
+        }
+      );
+      return created;
+    }
+  );
+
+  // 5c. Rename or move a file or directory
+  typed.post(
+    "/api/v1/workspaces/:workspaceId/projects/:projectId/development/paths/rename",
+    {
+      schema: {
+        tags: [DEV_TAG],
+        summary: "Rename or move a file or directory within the granted workstation project root",
+        params: z.object({ workspaceId: z.string().uuid(), projectId: z.string().uuid() }),
+        body: RenameDevelopmentPathSchema,
+        response: {
+          200: z.object({
+            fromRelativePath: z.string(),
+            toRelativePath: z.string(),
+          }),
+          401: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          409: ApiErrorSchema,
+          503: ApiErrorSchema,
+        },
+      },
+    },
+    async (request) => {
+      const sess = await requireSession(request);
+      const { workspaceId, projectId } = request.params;
+      const target = await resolveDevelopmentTarget(db, {
+        workspaceId,
+        projectId,
+        userId: sess.user.id,
+      });
+
+      const operation = {
+        kind: "rename_path" as const,
+        fromRelativePath: request.body.fromRelativePath,
+        toRelativePath: request.body.toRelativePath,
+      };
+      assertPolicyAllows(
+        evaluateApiPolicy({
+          workspaceId,
+          projectId,
+          role: target.role,
+          executionMode: target.binding.executionMode,
+          binding: target.binding,
+          toolKey: "fs.rename_path",
+          args: operation,
+          operation: {
+            kind: "filesystem",
+            operation: "rename_path",
+            candidateRelativePath: request.body.fromRelativePath,
+            destinationRelativePath: request.body.toRelativePath,
+            rootPath: syntheticProjectRoot(target.binding.executionMode),
+          },
+        })
+      );
+
+      let renamed: { fromRelativePath: string; toRelativePath: string };
+      try {
+        renamed = await hub.dispatchRpc({
+          deviceId: target.deviceId,
+          workspaceId,
+          projectId,
+          actorUserId: sess.user.id,
+          actorRole: target.role,
+          executionMode: target.binding.executionMode,
+          toolKey: "fs.rename_path",
+          operation,
+          timeoutMs: 30_000,
+        });
+      } catch (err) {
+        if (err instanceof CompanionHubError && err.code === "FILE_ALREADY_EXISTS") {
+          throw new HttpError(409, err.code, err.message);
+        }
+        return mapCompanionError(err);
+      }
+
+      await withWorkspaceScope(
+        db,
+        { workspaceId, userId: sess.user.id, minimumRole: "member" },
+        async ({ tx }) => {
+          await tx.insert(auditEvents).values({
+            workspaceId,
+            userId: sess.user.id,
+            action: "development.path_renamed",
+            resourceType: "project_file",
+            resourceId: projectId,
+            metadata: redactSensitiveObject({
+              fromRelativePath: renamed.fromRelativePath,
+              toRelativePath: renamed.toRelativePath,
+              deviceId: target.deviceId,
+            }),
+          });
+        }
+      );
+      return renamed;
+    }
+  );
+
+  // 5d. Delete a file or bounded directory (requires T2 human approval)
+  typed.delete(
+    "/api/v1/workspaces/:workspaceId/projects/:projectId/development/paths",
+    {
+      schema: {
+        tags: [DEV_TAG],
+        summary: "Delete a file or directory inside the granted project root (requires T2 human approval)",
+        params: z.object({ workspaceId: z.string().uuid(), projectId: z.string().uuid() }),
+        body: DeleteDevelopmentPathSchema,
+        response: {
+          200: z.object({
+            deletedRelativePath: z.string(),
+            deletedCount: z.number().int().min(1),
+          }),
+          202: DevelopmentApprovalRequiredResponseSchema,
+          401: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          409: ApiErrorSchema,
+          503: ApiErrorSchema,
+        },
+      },
+    },
+    async (request, reply) => {
+      const sess = await requireSession(request);
+      const { workspaceId, projectId } = request.params;
+      const target = await resolveDevelopmentTarget(db, {
+        workspaceId,
+        projectId,
+        userId: sess.user.id,
+      });
+
+      const operation = {
+        kind: "delete_path" as const,
+        relativePath: request.body.relativePath,
+        recursive: request.body.recursive,
+      };
+      const gate = await executeWithApprovalGate<{
+        deletedRelativePath: string;
+        deletedCount: number;
+      }>({
+        db,
+        hub,
+        getCipher,
+        workspaceId,
+        projectId,
+        userId: sess.user.id,
+        role: target.role,
+        binding: target.binding,
+        deviceId: target.deviceId,
+        actionKind: "fs_delete",
+        toolKey: "fs.delete_file",
+        operation,
+        policyOperation: {
+          kind: "filesystem",
+          operation: "delete_file",
+          candidateRelativePath: request.body.relativePath,
+          rootPath: syntheticProjectRoot(target.binding.executionMode),
+        },
+        summary: `Delete ${request.body.recursive ? "directory recursively" : "path"}: ${request.body.relativePath}`,
+        targetLabel: request.body.relativePath,
+        replayPayload: {
+          actionKind: "fs_delete",
+          relativePath: request.body.relativePath,
+          recursive: request.body.recursive,
+        },
+        approvalId: request.body.approvalId,
+      });
+
+      if (gate.kind === "approval_required") {
+        return reply.code(202).send({ approvalRequired: true, approval: gate.approval });
+      }
+
+      await withWorkspaceScope(
+        db,
+        { workspaceId, userId: sess.user.id, minimumRole: "member" },
+        async ({ tx }) => {
+          await tx.insert(auditEvents).values({
+            workspaceId,
+            userId: sess.user.id,
+            action: "development.path_deleted",
+            resourceType: "project_file",
+            resourceId: projectId,
+            metadata: redactSensitiveObject({
+              deletedRelativePath: gate.result.deletedRelativePath,
+              deletedCount: gate.result.deletedCount,
+              deviceId: target.deviceId,
+              approvalId: gate.consumedApprovalId ?? null,
+            }),
+          });
+        }
+      );
+
+      return gate.result;
+    }
+  );
+
+  // 5e. Bounded project substring search
+  typed.get(
+    "/api/v1/workspaces/:workspaceId/projects/:projectId/development/search",
+    {
+      schema: {
+        tags: [DEV_TAG],
+        summary: "Search text files inside the granted project root (sensitive & binary files skipped)",
+        params: z.object({ workspaceId: z.string().uuid(), projectId: z.string().uuid() }),
+        querystring: z.object({
+          query: z.string().min(1).max(200),
+          caseSensitive: z
+            .enum(["true", "false"])
+            .optional()
+            .transform((v) => v === "true"),
+          maxResults: z.coerce.number().int().min(1).max(200).default(100),
+        }),
+        response: {
+          200: DevelopmentSearchResponseSchema,
+          401: ApiErrorSchema,
+          403: ApiErrorSchema,
+          404: ApiErrorSchema,
+          503: ApiErrorSchema,
+        },
+      },
+    },
+    async (request) => {
+      const sess = await requireSession(request);
+      const { workspaceId, projectId } = request.params;
+      const target = await resolveDevelopmentTarget(db, {
+        workspaceId,
+        projectId,
+        userId: sess.user.id,
+      });
+
+      const operation = {
+        kind: "search_files" as const,
+        query: request.query.query,
+        caseSensitive: request.query.caseSensitive,
+        maxResults: request.query.maxResults,
+      };
+      assertPolicyAllows(
+        evaluateApiPolicy({
+          workspaceId,
+          projectId,
+          role: target.role,
+          executionMode: target.binding.executionMode,
+          binding: target.binding,
+          toolKey: "fs.search",
+          args: operation,
+          operation: {
+            kind: "filesystem",
+            operation: "search",
+            candidateRelativePath: ".",
+            rootPath: syntheticProjectRoot(target.binding.executionMode),
+            allowRootItself: true,
+          },
+        })
+      );
+
+      try {
+        return await hub.dispatchRpc({
+          deviceId: target.deviceId,
+          workspaceId,
+          projectId,
+          actorUserId: sess.user.id,
+          actorRole: target.role,
+          executionMode: target.binding.executionMode,
+          toolKey: "fs.search",
+          operation,
+          timeoutMs: 30_000,
+        });
+      } catch (err) {
+        return mapCompanionError(err);
+      }
+    }
+  );
+
+  // 6. Structured command execution (shell: false, argv only, T2/T3 durable approval gate)
   typed.post(
     "/api/v1/workspaces/:workspaceId/projects/:projectId/development/exec",
     {
@@ -746,15 +1056,17 @@ export function registerDevelopmentRoutes(
             stderrTruncated: z.boolean(),
             durationMs: z.number().int().min(0),
           }),
+          202: DevelopmentApprovalRequiredResponseSchema,
           401: ApiErrorSchema,
           403: ApiErrorSchema,
           404: ApiErrorSchema,
+          409: ApiErrorSchema,
           503: ApiErrorSchema,
           504: ApiErrorSchema,
         },
       },
     },
-    async (request) => {
+    async (request, reply) => {
       const sess = await requireSession(request);
       const { workspaceId, projectId } = request.params;
       const target = await resolveDevelopmentTarget(db, {
@@ -764,44 +1076,22 @@ export function registerDevelopmentRoutes(
       });
 
       const body = request.body;
-      const operation = {
-        kind: "exec_structured" as const,
+      const execEnvelope = buildStructuredExecEnvelope({
+        executionMode: target.binding.executionMode,
+        rootPath: syntheticProjectRoot(target.binding.executionMode),
         executable: body.executable,
         args: body.args,
         workingDirRelative: body.workingDirRelative,
         envOverrides: body.envOverrides,
-        timeoutMs: body.constraints.timeoutMs,
-        maxOutputBytes: body.constraints.maxOutputBytes,
-      };
-      const decision = evaluateApiPolicy({
-        workspaceId,
-        projectId,
-        role: target.role,
-        executionMode: target.binding.executionMode,
-        binding: target.binding,
-        toolKey: "exec.structured",
-        args: operation,
-        operation: {
-          kind: "structured_command",
-          rootPath: syntheticProjectRoot(target.binding.executionMode),
-          command: {
-            executionMode: target.binding.executionMode,
-            executable: body.executable,
-            args: body.args,
-            workingDirRelative: body.workingDirRelative,
-            envOverrides: body.envOverrides,
-            constraints: {
-              shell: false,
-              timeoutMs: body.constraints.timeoutMs,
-              maxOutputBytes: body.constraints.maxOutputBytes,
-              envAllowlist: body.constraints.envAllowlist,
-            },
-          },
+        constraints: {
+          shell: false,
+          timeoutMs: body.constraints.timeoutMs,
+          maxOutputBytes: body.constraints.maxOutputBytes,
+          envAllowlist: body.constraints.envAllowlist,
         },
       });
-      assertPolicyAllows(decision);
 
-      let result: {
+      const gate = await executeWithApprovalGate<{
         requestId: string;
         status: "completed" | "failed" | "cancelled" | "timed_out";
         exitCode: number | null;
@@ -810,22 +1100,31 @@ export function registerDevelopmentRoutes(
         stdoutTruncated: boolean;
         stderrTruncated: boolean;
         durationMs: number;
-      };
-      try {
-        result = await hub.dispatchRpc({
-          deviceId: target.deviceId,
-          workspaceId,
-          projectId,
-          actorUserId: sess.user.id,
-          actorRole: target.role,
-          executionMode: target.binding.executionMode,
-          toolKey: "exec.structured",
-          operation,
-          timeoutMs: body.constraints.timeoutMs + 10_000,
-        });
-      } catch (err) {
-        return mapCompanionError(err);
+      }>({
+        db,
+        hub,
+        getCipher,
+        workspaceId,
+        projectId,
+        userId: sess.user.id,
+        role: target.role,
+        binding: target.binding,
+        deviceId: target.deviceId,
+        actionKind: "structured_exec",
+        toolKey: "exec.structured",
+        operation: execEnvelope.operation,
+        policyOperation: execEnvelope.policyOperation,
+        summary: `Execute structured command: ${body.executable} ${redactCommandArgsForDisplay(body.args).slice(0, 8).join(" ")}`.trim(),
+        targetLabel: body.executable,
+        replayPayload: execEnvelope.replayPayload,
+        approvalId: body.approvalId,
+        timeoutMs: execEnvelope.timeoutMs + 10_000,
+      });
+
+      if (gate.kind === "approval_required") {
+        return reply.code(202).send({ approvalRequired: true, approval: gate.approval });
       }
+      const result = gate.result;
 
       await withWorkspaceScope(
         db,
@@ -839,7 +1138,7 @@ export function registerDevelopmentRoutes(
             resourceId: projectId,
             metadata: redactSensitiveObject({
               executable: body.executable,
-              args: body.args,
+              args: redactCommandArgsForDisplay(body.args),
               workingDirRelative: body.workingDirRelative,
               status: result.status,
               exitCode: result.exitCode,
@@ -1218,4 +1517,19 @@ export function registerDevelopmentRoutes(
       };
     }
   );
+
+  registerDevelopmentApprovalRoutes(app, {
+    db,
+    hub,
+    getCipher,
+    requireSession,
+    resolveTarget: resolveDevelopmentTarget,
+  });
+  registerDevelopmentGitRoutes(app, {
+    db,
+    requireSession,
+    hub,
+    getCipher,
+    resolveTarget: resolveDevelopmentTarget,
+  });
 }

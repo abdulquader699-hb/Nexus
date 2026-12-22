@@ -216,6 +216,8 @@ export type AgentToolPermissionDto = z.infer<typeof AgentToolPermissionSchema>;
 export const HumanApprovalStatusSchema = z.enum([
   "pending",
   "approved",
+  "executing",
+  "consumed",
   "denied",
   "expired",
 ]);
@@ -368,6 +370,9 @@ export const DevelopmentFileStatSchema = z.object({
   byteSize: z.number().int().min(0),
   modifiedAt: z.string(),
   isReadOnly: z.boolean().optional(),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/i).optional(),
+  isBinary: z.boolean().optional(),
+  tooLargeForEditor: z.boolean().optional(),
 });
 export type DevelopmentFileStatDto = z.infer<typeof DevelopmentFileStatSchema>;
 
@@ -430,6 +435,7 @@ export const DevelopmentExecRequestSchema = z.object({
     shell: false,
     envAllowlist: [],
   }),
+  approvalId: z.string().uuid().optional(),
 });
 export type DevelopmentExecRequestDto = z.infer<typeof DevelopmentExecRequestSchema>;
 
@@ -529,3 +535,237 @@ export const ProjectContextSearchResponseSchema = z.object({
   skippedSecretCount: z.number().int().min(0),
 });
 export type ProjectContextSearchResponseDto = z.infer<typeof ProjectContextSearchResponseSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Stage 3.2 Increment 2 — Filesystem Lifecycle, Git, Checkpoints & Approvals */
+/* -------------------------------------------------------------------------- */
+
+export const DevelopmentApprovalActionKindSchema = z.enum([
+  "fs_delete",
+  "git_discard",
+  "git_reset",
+  "git_branch_delete",
+  "git_switch_discard",
+  "git_checkpoint_restore",
+  "structured_exec",
+]);
+export type DevelopmentApprovalActionKind = z.infer<typeof DevelopmentApprovalActionKindSchema>;
+
+export const DevelopmentApprovalExecutionOutcomeSchema = z.enum([
+  "pending",
+  "succeeded",
+  "failed",
+  "ambiguous_disconnect",
+]);
+export type DevelopmentApprovalExecutionOutcome = z.infer<
+  typeof DevelopmentApprovalExecutionOutcomeSchema
+>;
+
+export const DevelopmentApprovalRequestSchema = z.object({
+  id: z.string().uuid(),
+  workspaceId: z.string().uuid(),
+  projectId: z.string().uuid(),
+  userId: z.string(),
+  deviceId: z.string().uuid().nullable(),
+  actionKind: DevelopmentApprovalActionKindSchema,
+  riskTier: z.enum(["T2", "T3"]),
+  payloadSha256: z.string().regex(/^[0-9a-f]{64}$/i),
+  summary: z.string().min(1).max(2_000),
+  targetLabel: z.string().min(1).max(512),
+  status: HumanApprovalStatusSchema,
+  executionOutcome: DevelopmentApprovalExecutionOutcomeSchema,
+  executionError: z.string().nullable(),
+  decisionReason: z.string().nullable(),
+  canReplay: z.boolean().default(false),
+  expiresAt: z.string(),
+  decidedAt: z.string().nullable(),
+  consumedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type DevelopmentApprovalRequestDto = z.infer<typeof DevelopmentApprovalRequestSchema>;
+
+export const CreateDevelopmentPathSchema = z.object({
+  kind: z.enum(["file", "directory"]),
+  relativePath: z.string().trim().min(1).max(512),
+  content: z.string().max(2 * 1024 * 1024).optional(),
+});
+export type CreateDevelopmentPathDto = z.infer<typeof CreateDevelopmentPathSchema>;
+
+export const RenameDevelopmentPathSchema = z.object({
+  fromRelativePath: z.string().trim().min(1).max(512),
+  toRelativePath: z.string().trim().min(1).max(512),
+});
+export type RenameDevelopmentPathDto = z.infer<typeof RenameDevelopmentPathSchema>;
+
+export const DeleteDevelopmentPathSchema = z.object({
+  relativePath: z.string().trim().min(1).max(512),
+  recursive: z.boolean().default(false),
+  approvalId: z.string().uuid().optional(),
+});
+export type DeleteDevelopmentPathDto = z.infer<typeof DeleteDevelopmentPathSchema>;
+
+export const DevelopmentSearchRequestSchema = z.object({
+  query: z.string().min(1).max(200),
+  caseSensitive: z.boolean().default(false),
+  maxResults: z.number().int().min(1).max(200).default(100),
+});
+export type DevelopmentSearchRequestDto = z.infer<typeof DevelopmentSearchRequestSchema>;
+
+export const DevelopmentSearchMatchSchema = z.object({
+  relativePath: z.string().min(1).max(512),
+  lineNumber: z.number().int().min(1),
+  column: z.number().int().min(1),
+  lineText: z.string().max(500),
+});
+export type DevelopmentSearchMatchDto = z.infer<typeof DevelopmentSearchMatchSchema>;
+
+export const DevelopmentSearchResponseSchema = z.object({
+  query: z.string(),
+  matches: z.array(DevelopmentSearchMatchSchema),
+  truncated: z.boolean(),
+  scannedFiles: z.number().int().min(0),
+});
+export type DevelopmentSearchResponseDto = z.infer<typeof DevelopmentSearchResponseSchema>;
+
+export const GitFileChangeEntrySchema = z.object({
+  relativePath: z.string().min(1).max(512),
+  indexStatus: z.string().min(1).max(4),
+  workTreeStatus: z.string().min(1).max(4),
+  staged: z.boolean(),
+  unstaged: z.boolean(),
+  untracked: z.boolean(),
+  conflicted: z.boolean(),
+  renamedFrom: z.string().max(512).nullable().optional(),
+});
+export type GitFileChangeEntryDto = z.infer<typeof GitFileChangeEntrySchema>;
+
+export const GitStatusResponseSchema = z.object({
+  isGitRepo: z.boolean(),
+  branch: z.string().nullable(),
+  headSha: z.string().nullable(),
+  isDetached: z.boolean(),
+  ahead: z.number().int().min(0),
+  behind: z.number().int().min(0),
+  staged: z.array(GitFileChangeEntrySchema),
+  unstaged: z.array(GitFileChangeEntrySchema),
+  untracked: z.array(GitFileChangeEntrySchema),
+  conflicted: z.array(GitFileChangeEntrySchema),
+  truncated: z.boolean(),
+  skippedSensitiveCount: z.number().int().min(0).default(0),
+});
+export type GitStatusResponseDto = z.infer<typeof GitStatusResponseSchema>;
+
+export const GitDiffModeSchema = z.enum(["working", "staged", "commit", "checkpoint"]);
+export type GitDiffMode = z.infer<typeof GitDiffModeSchema>;
+
+export const GitDiffResponseSchema = z.object({
+  relativePath: z.string().min(1).max(512),
+  mode: GitDiffModeSchema,
+  originalLabel: z.string(),
+  modifiedLabel: z.string(),
+  originalContent: z.string(),
+  modifiedContent: z.string(),
+  isBinary: z.boolean(),
+  truncated: z.boolean(),
+  unifiedPatch: z.string().max(512_000).optional(),
+});
+export type GitDiffResponseDto = z.infer<typeof GitDiffResponseSchema>;
+
+export const GitLogEntrySchema = z.object({
+  sha: z.string().min(7).max(64),
+  shortSha: z.string().min(4).max(16),
+  subject: z.string(),
+  authorName: z.string(),
+  authoredAt: z.string(),
+});
+export type GitLogEntryDto = z.infer<typeof GitLogEntrySchema>;
+
+export const GitStageRequestSchema = z.object({
+  paths: z.array(z.string().trim().min(1).max(512)).max(200).optional(),
+  all: z.boolean().default(false),
+});
+export type GitStageRequestDto = z.infer<typeof GitStageRequestSchema>;
+
+export const GitCommitRequestSchema = z.object({
+  message: z.string().trim().min(1).max(2_000),
+});
+export type GitCommitRequestDto = z.infer<typeof GitCommitRequestSchema>;
+
+export const GitBranchInfoSchema = z.object({
+  name: z.string().min(1).max(255),
+  isCurrent: z.boolean(),
+  headSha: z.string().nullable(),
+});
+export type GitBranchInfoDto = z.infer<typeof GitBranchInfoSchema>;
+
+export const GitSwitchBranchRequestSchema = z.object({
+  branch: z.string().trim().min(1).max(255),
+  create: z.boolean().default(false),
+});
+export type GitSwitchBranchRequestDto = z.infer<typeof GitSwitchBranchRequestSchema>;
+
+export const GitDiscardRequestSchema = z.object({
+  paths: z.array(z.string().trim().min(1).max(512)).min(1).max(100),
+  includeUntracked: z.boolean().default(false),
+  approvalId: z.string().uuid().optional(),
+});
+export type GitDiscardRequestDto = z.infer<typeof GitDiscardRequestSchema>;
+
+export const GitCheckpointSummarySchema = z.object({
+  id: z.string().uuid(),
+  workspaceId: z.string().uuid(),
+  projectId: z.string().uuid(),
+  userId: z.string(),
+  deviceId: z.string().uuid(),
+  label: z.string(),
+  note: z.string().nullable(),
+  gitRef: z.string(),
+  commitSha: z.string(),
+  baseHeadSha: z.string(),
+  branchName: z.string(),
+  checkpointKind: z.enum(["manual", "pre_restore_auto"]),
+  hasStagedChanges: z.boolean(),
+  hasUnstagedChanges: z.boolean(),
+  untrackedFileCount: z.number().int().min(0),
+  status: z.enum(["active", "restored", "deleted"]),
+  createdAt: z.string(),
+  restoredAt: z.string().nullable(),
+});
+export type GitCheckpointSummaryDto = z.infer<typeof GitCheckpointSummarySchema>;
+
+export const CreateGitCheckpointRequestSchema = z.object({
+  label: z.string().trim().min(1).max(120),
+  note: z.string().trim().max(500).optional(),
+});
+export type CreateGitCheckpointRequestDto = z.infer<typeof CreateGitCheckpointRequestSchema>;
+
+export const GitCheckpointCompareFileSchema = z.object({
+  relativePath: z.string(),
+  changeKind: z.enum(["added", "modified", "deleted"]),
+});
+export type GitCheckpointCompareFileDto = z.infer<typeof GitCheckpointCompareFileSchema>;
+
+export const GitCheckpointCompareResponseSchema = z.object({
+  checkpoint: GitCheckpointSummarySchema,
+  files: z.array(GitCheckpointCompareFileSchema),
+  newlyCreatedFiles: z.array(z.string()),
+  conflictingFiles: z.array(z.string()),
+  baseHeadChanged: z.boolean(),
+  currentHeadSha: z.string().nullable(),
+  truncated: z.boolean(),
+});
+export type GitCheckpointCompareResponseDto = z.infer<typeof GitCheckpointCompareResponseSchema>;
+
+export const RestoreGitCheckpointRequestSchema = z.object({
+  approvalId: z.string().uuid().optional(),
+  createSafetyCheckpoint: z.literal(true).default(true),
+});
+export type RestoreGitCheckpointRequestDto = z.infer<typeof RestoreGitCheckpointRequestSchema>;
+
+export const DevelopmentApprovalRequiredResponseSchema = z.object({
+  approvalRequired: z.literal(true),
+  approval: DevelopmentApprovalRequestSchema,
+});
+export type DevelopmentApprovalRequiredResponseDto = z.infer<
+  typeof DevelopmentApprovalRequiredResponseSchema
+>;

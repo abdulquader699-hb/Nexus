@@ -85,6 +85,27 @@
       "when": 1796875000000,
       "tag": "0011_p3_companion_foundation",
       "breakpoints": false
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797600000000,
+      "tag": "0012_p3_dev_git_approvals",
+      "breakpoints": false
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797900000000,
+      "tag": "0013_p3_approval_replay_payload",
+      "breakpoints": false
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1798000000000,
+      "tag": "0014_p3_approval_replay_ciphertext",
+      "breakpoints": false
     }
   ]
 }

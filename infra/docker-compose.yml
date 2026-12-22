@@ -2,7 +2,7 @@ services:
   postgres:
     image: pgvector/pgvector:pg17
     container_name: nexus-postgres
-    restart: "no"
+    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-nexus}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nexus_dev_change_me}

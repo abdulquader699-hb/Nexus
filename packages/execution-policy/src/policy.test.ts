@@ -543,4 +543,170 @@ describe("@nexus/execution-policy — T0-T3 Intersection, Role & Approval Enforc
     });
     expect(validSymlink.outcome).toBe("allow");
   });
+
+  it("enforces Stage 3.2.2 rename_path destination checks, refined Git tiers, and consumed approval anti-replay", () => {
+    const renameToSensitive = evaluateExecutionPolicy({
+      workspaceId: WS_ID,
+      projectId: PROJ_ID,
+      actorType: "human_user",
+      actorRole: "member",
+      toolKey: "fs.rename_path",
+      argsSha256: computeCanonicalArgsSha256("fs.rename_path", {
+        fromRelativePath: "src/app.ts",
+        toRelativePath: ".env",
+      }),
+      executionMode: "windows_native",
+      companionGrant: activeGrant(),
+      hostVerificationRequired: true,
+      operation: {
+        kind: "filesystem",
+        operation: "rename_path",
+        candidateRelativePath: "src/app.ts",
+        destinationRelativePath: ".env",
+        rootPath: "C:\\Projects\\nexus",
+        resolvedHostRealRoot: "C:\\Projects\\nexus",
+        resolvedHostRealTarget: "C:\\Projects\\nexus\\src\\app.ts",
+        resolvedHostRealDestination: "C:\\Projects\\nexus\\.env",
+      },
+    });
+    expect(renameToSensitive.outcome).toBe("deny");
+    expect(renameToSensitive.immutableRestrictionViolated).toBe(true);
+
+    expect(
+      validateStructuredCommand({
+        executionMode: "windows_native",
+        executable: "git",
+        args: ["branch", "--list"],
+        workingDirRelative: ".",
+      }).classifiedTier
+    ).toBe("T0");
+
+    expect(
+      validateStructuredCommand({
+        executionMode: "windows_native",
+        executable: "git",
+        args: ["restore", "--staged", "--", "a.ts"],
+        workingDirRelative: ".",
+      }).classifiedTier
+    ).toBe("T1");
+
+    expect(
+      validateStructuredCommand({
+        executionMode: "windows_native",
+        executable: "git",
+        args: ["restore", "--worktree", "--", "a.ts"],
+        workingDirRelative: ".",
+      }).classifiedTier
+    ).toBe("T2");
+
+    expect(
+      validateStructuredCommand({
+        executionMode: "windows_native",
+        executable: "git",
+        args: ["switch", "-C", "main"],
+        workingDirRelative: ".",
+      }).classifiedTier
+    ).toBe("T2");
+
+    expect(
+      validateStructuredCommand({
+        executionMode: "windows_native",
+        executable: "git",
+        args: ["switch", "--discard-changes", "main"],
+        workingDirRelative: ".",
+      }).classifiedTier
+    ).toBe("T3");
+
+    const argsSha = computeCanonicalArgsSha256("fs.delete_file", { relativePath: "src/tmp.ts" });
+    const replay = evaluateExecutionPolicy({
+      workspaceId: WS_ID,
+      projectId: PROJ_ID,
+      actorType: "human_user",
+      actorRole: "member",
+      toolKey: "fs.delete_file",
+      argsSha256: argsSha,
+      executionMode: "windows_native",
+      companionGrant: activeGrant(),
+      hostVerificationRequired: false,
+      operation: {
+        kind: "filesystem",
+        operation: "delete_file",
+        candidateRelativePath: "src/tmp.ts",
+        rootPath: "C:\\Projects\\nexus",
+      },
+      approval: {
+        id: "33333333-3333-4333-8333-333333333333",
+        toolKey: "fs.delete_file",
+        riskTier: "T2",
+        argsSha256: argsSha,
+        status: "consumed",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+    });
+    expect(replay.outcome).toBe("deny");
+    expect(replay.code).toBe("HUMAN_APPROVAL_ALREADY_CONSUMED");
+  });
+
+  it("blocks dangerous structured git flags, .env/root reads, -c overrides, and .git/* write/patch mutations", () => {
+    const blockedGitCommands: string[][] = [
+      ["diff", "--no-index", ".env", "README.md"],
+      ["show", "HEAD:.env"],
+      ["log", "-p", ".env.local"],
+      ["--git-dir=C:\\other\\.git", "log", "-p"],
+      ["--work-tree=C:\\other", "diff"],
+      ["-C", "../outside", "status"],
+      ["-c", "protocol.ext.allow=always", "status"],
+      ["diff", "--output=.git/hooks/pre-commit", "HEAD"],
+      ["log", "--", ":(glob)**/.env"],
+      ["diff", "../secret.txt"],
+    ];
+
+    for (const args of blockedGitCommands) {
+      const check = validateStructuredCommand({
+        executionMode: "windows_native",
+        executable: "git",
+        args,
+        workingDirRelative: ".",
+      });
+      expect(check.allowed).toBe(false);
+      expect(check.immutableViolation).toBe(true);
+    }
+
+    expect(
+      validateStructuredCommand({
+        executionMode: "windows_native",
+        executable: "git",
+        args: ["--no-pager", "log", "-n", "5", "--oneline"],
+        workingDirRelative: ".",
+      }).allowed
+    ).toBe(true);
+
+    for (const gitMeta of [
+      ".git/HEAD",
+      ".git/index",
+      ".git/refs/heads/main",
+      ".git/objects/00/112233",
+      ".git/modules/sub/config",
+    ]) {
+      const writeDecision = evaluateExecutionPolicy({
+        workspaceId: WS_ID,
+        projectId: PROJ_ID,
+        actorType: "human_user",
+        actorRole: "owner",
+        toolKey: "fs.write_file",
+        argsSha256: computeCanonicalArgsSha256("fs.write_file", { relativePath: gitMeta }),
+        executionMode: "windows_native",
+        companionGrant: activeGrant(),
+        hostVerificationRequired: false,
+        operation: {
+          kind: "filesystem",
+          operation: "write_file",
+          candidateRelativePath: gitMeta,
+          rootPath: "C:\\Projects\\nexus",
+        },
+      });
+      expect(writeDecision.outcome).toBe("deny");
+      expect(writeDecision.immutableRestrictionViolated).toBe(true);
+    }
+  });
 });

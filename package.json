@@ -21,6 +21,7 @@
     "db:up": "node infra/scripts/db.mjs up",
     "db:down": "node infra/scripts/db.mjs down",
     "db:health": "node infra/scripts/db.mjs health",
+    "db:ensure": "powershell -NoProfile -ExecutionPolicy Bypass -File infra/scripts/ensure-db.ps1",
     "db:generate": "pnpm --filter @nexus/db db:generate",
     "db:migrate": "pnpm --filter @nexus/db db:migrate",
     "db:gc": "pnpm --filter @nexus/db db:gc",

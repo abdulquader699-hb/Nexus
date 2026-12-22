@@ -150,3 +150,12 @@
 | **`node-pty@1.1.0`** | **MIT** (ships `win32-x64` & `win32-arm64` prebuilds) | **Adopt (with Phase 3 Node 24 ABI smoke test)** inside `apps/companion` |
 | **Activepieces / n8n** | Activepieces: Core MIT + **`packages/ee` Commercial** (Embed SDK `$36k+/yr`); n8n: **SUL** (forbids multi-tenant/end-user workflow building) | **Reject Embedding**; Phase 9 Automation is 100% NEXUS-native (`@xyflow/react` + `pg-boss`) with outbound/inbound user n8n webhooks |
 | **Temporal vs `pg-boss@12.41.0`** | Temporal: MIT (multi-service Go cluster `~16–32 GB RAM`); `pg-boss`: MIT (PG 13+/17 `SKIP LOCKED`) | **Adopt `pg-boss` (Phases 3–10); Defer Temporal** behind `WorkflowRuntimePort` until measured multi-region scale requires it |
+
+---
+
+## Stage 3.2 Increment 2 Installed Additions (2026-12-19)
+
+| Package | Version | Licence | Scope | Integration Method |
+| :--- | :--- | :--- | :--- | :--- |
+| **`monaco-editor`** | `0.58.0` | **MIT** | `apps/web` only | Dynamically lazy-loaded (`ssr: false`) via `loader.config({ monaco })` and bundled local Web Workers (`editor`, `ts`, `json`, `css`, `html`); zero runtime CDN script fetches. |
+| **`@monaco-editor/react`** | `4.7.0` | **MIT** | `apps/web` only | Thin React wrapper for `<Editor>` and `<DiffEditor>` pinned cleanly to local `monaco-editor@0.58.0`. |

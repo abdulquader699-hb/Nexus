@@ -40,7 +40,7 @@ test.describe("NEXUS Phase 3 Stage 3.2 — Development Studio E2E", () => {
 
     let healthRes = await page.request.get("/api/v1/health");
     const remaining = Number(healthRes.headers()["x-ratelimit-remaining"] ?? "120");
-    if (healthRes.status() === 429 || remaining < 65) {
+    if (healthRes.status() === 429 || remaining < 105) {
       const resetSec = Number(healthRes.headers()["x-ratelimit-reset"] ?? "40");
       await page.waitForTimeout(Math.max(5, Math.min(62, resetSec + 2)) * 1000);
       healthRes = await page.request.get("/api/v1/health");
@@ -51,8 +51,15 @@ test.describe("NEXUS Phase 3 Stage 3.2 — Development Studio E2E", () => {
     }
 
     const consoleErrors: string[] = [];
+    let expectingConflict409 = false;
     page.on("console", (msg) => {
-      if (msg.type() === "error") consoleErrors.push(msg.text());
+      if (msg.type() === "error") {
+        const text = msg.text();
+        if (expectingConflict409 && text.includes("409 (Conflict)")) {
+          return;
+        }
+        consoleErrors.push(text);
+      }
     });
     page.on("pageerror", (err) => consoleErrors.push(err.message));
 
@@ -101,8 +108,36 @@ test.describe("NEXUS Phase 3 Stage 3.2 — Development Studio E2E", () => {
     const projectDir = path.join(tempRoot, "project-dir");
     await fs.mkdir(projectDir, { recursive: true });
     await fs.writeFile(path.join(projectDir, "README.md"), "# E2E Project\n\nalpha\n", "utf8");
-    // A sensitive file that must never be surfaced in the explorer.
+    await fs.writeFile(path.join(projectDir, "second.ts"), "export const tabB = 1;\n", "utf8");
+    // A sensitive file that must never be surfaced in the explorer or Git diffs.
     await fs.writeFile(path.join(projectDir, ".env"), "SECRET=must-not-leak\n", "utf8");
+
+    // Initialize real Git repository for E2E Git & Checkpoint flows
+    await new Promise<void>((resolveGit, rejectGit) => {
+      execFile("git", ["init", "-b", "main"], { cwd: projectDir }, (err) =>
+        err ? rejectGit(err) : resolveGit()
+      );
+    });
+    await new Promise<void>((resolveGit, rejectGit) => {
+      execFile("git", ["config", "user.name", "E2E Dev"], { cwd: projectDir }, (err) =>
+        err ? rejectGit(err) : resolveGit()
+      );
+    });
+    await new Promise<void>((resolveGit, rejectGit) => {
+      execFile("git", ["config", "user.email", "e2e@localhost"], { cwd: projectDir }, (err) =>
+        err ? rejectGit(err) : resolveGit()
+      );
+    });
+    await new Promise<void>((resolveGit, rejectGit) => {
+      execFile("git", ["add", "README.md", "second.ts"], { cwd: projectDir }, (err) =>
+        err ? rejectGit(err) : resolveGit()
+      );
+    });
+    await new Promise<void>((resolveGit, rejectGit) => {
+      execFile("git", ["commit", "-m", "initial commit"], { cwd: projectDir }, (err) =>
+        err ? rejectGit(err) : resolveGit()
+      );
+    });
 
     const envVars = { NEXUS_COMPANION_HOME: companionHome };
     let daemonChild: ChildProcess | null = null;
@@ -200,43 +235,128 @@ test.describe("NEXUS Phase 3 Stage 3.2 — Development Studio E2E", () => {
       });
       await expect(tree.getByRole("button", { name: "Open file .env" })).toHaveCount(0);
 
-      // 6. Open the file, inspect metadata, edit it and save it through the API + Companion
+      // Track external CDN requests to guarantee Monaco workers/assets load locally only
+      const externalCdnRequests: string[] = [];
+      page.on("request", (req) => {
+        const u = req.url();
+        if (u.includes("cdn.jsdelivr.net") || u.includes("unpkg.com") || u.includes("cdnjs.cloudflare.com")) {
+          externalCdnRequests.push(u);
+        }
+      });
+
+      // 6. Open files in multi-tab Monaco Editor, verify metadata & zero external CDN requests
       await tree.getByRole("button", { name: "Open file README.md" }).click();
-      await expect(page.getByTestId("development-file-meta")).toBeVisible({ timeout: 15_000 });
-      const editor = page.getByLabel("File contents");
-      await expect(editor).toBeVisible({ timeout: 15_000 });
-      await expect(editor).toHaveValue(/alpha/);
-      await editor.fill("# E2E Project\n\nomega\n");
-      await page.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByTestId("development-file-meta")).toBeVisible({ timeout: 30_000 });
+      const monacoRoot = page.getByTestId("monaco-code-editor");
+      await expect(monacoRoot).toBeVisible({ timeout: 30_000 });
+      await expect(monacoRoot.locator(".view-lines")).toContainText("alpha", { timeout: 20_000 });
+      expect(externalCdnRequests).toEqual([]);
+
+      // Edit in Monaco, save via Ctrl+S
+      await monacoRoot.locator(".view-lines").click();
+      await page.keyboard.press("ControlOrMeta+A");
+      await page.keyboard.type("# E2E Project\n\nomega\n");
+      await page.keyboard.press("ControlOrMeta+S");
       await expect(page.getByText(/Saved README\.md/i)).toBeVisible({ timeout: 15_000 });
       expect(await fs.readFile(path.join(projectDir, "README.md"), "utf8")).toContain("omega");
 
-      // 7. Apply a deterministic exact-match patch
-      await page.getByLabel("Patch find text").fill("omega");
+      // Multi-tab switch to second.ts and back
+      await tree.getByRole("button", { name: "Open file second.ts" }).click();
+      await expect(page.getByRole("tab", { name: /second\.ts/ })).toBeVisible({ timeout: 30_000 });
+      await page.getByRole("tab", { name: /README\.md/ }).click();
+      await expect(monacoRoot.locator(".view-lines")).toContainText("omega", { timeout: 15_000 });
+
+      // 6b. Trigger 409 FILE_MODIFIED_CONFLICT & resolve via Monaco DiffEditor
+      await monacoRoot.locator(".view-lines").click();
+      await page.keyboard.type("local-edit\n");
+      await fs.writeFile(path.join(projectDir, "README.md"), "# External Edit\n\ndisk-version\n", "utf8");
+      expectingConflict409 = true;
+      await page.getByRole("button", { name: "Save" }).click();
+      await expect(page.getByTestId("file-conflict-resolver")).toBeVisible({ timeout: 15_000 });
+      expectingConflict409 = false;
+      await page.getByRole("button", { name: "Reload Disk Version" }).click();
+      await expect(monacoRoot.locator(".view-lines")).toContainText("disk-version", { timeout: 15_000 });
+
+      // F-3: Cursor callback updates active tab (README.md) metadata after switching tabs
+      await monacoRoot.locator(".view-lines").click();
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("End");
+      await expect(page.getByTestId("development-file-meta")).not.toContainText("Ln 1, Col 1", {
+        timeout: 10_000,
+      });
+
+      // F-2 & F-1: Unsaved buffer blocks silent disk patch overwrite AND Discard & Close disposes model cleanly
+      await page.keyboard.type("unsaved-scratch");
+      await page.getByLabel("Patch find text").fill("disk-version");
+      await page.getByLabel("Patch replacement text").fill("patched");
+      await page.getByRole("button", { name: "Apply Patch" }).click();
+      await expect(
+        page.getByText(/Save or discard unsaved editor changes/i)
+      ).toBeVisible({ timeout: 10_000 });
+
+      await page.getByLabel("Close tab README.md").click();
+      await page.getByRole("button", { name: "Discard & Close" }).click();
+      await tree.getByRole("button", { name: "Open file README.md" }).click();
+      await expect(monacoRoot.locator(".view-lines")).toContainText("disk-version", { timeout: 15_000 });
+      await expect(monacoRoot.locator(".view-lines")).not.toContainText("unsaved-scratch");
+
+      // 7. Apply a deterministic exact-match patch on clean buffer
+      await page.getByLabel("Patch find text").fill("disk-version");
       await page.getByLabel("Patch replacement text").fill("patched");
       await page.getByRole("button", { name: "Apply Patch" }).click();
       await expect(page.getByText(/Applied 1 patch hunk/i)).toBeVisible({ timeout: 15_000 });
       expect(await fs.readFile(path.join(projectDir, "README.md"), "utf8")).toContain("patched");
 
-      // 8. Run an allowlisted structured command (argv only, shell disabled)
+      // 7b. Git status, commit, checkpoint creation & T2-approved checkpoint restore
+      await page.getByRole("button", { name: "Git & Checkpoints" }).click();
+      await expect(page.getByTestId("development-git-panel")).toBeVisible({ timeout: 15_000 });
+      await page.getByLabel("Stage README.md").click();
+      await page.getByLabel("Commit message").fill("e2e: update README");
+      await page.getByRole("button", { name: /Commit Staged \(1\)/i }).click();
+      await expect(page.getByText(/Committed /i)).toBeVisible({ timeout: 15_000 });
+
+      // Create checkpoint including untracked file
+      await fs.writeFile(path.join(projectDir, "ckpt-note.txt"), "before-restore-note\n", "utf8");
+      await page.getByRole("button", { name: "Sync" }).click();
+      await page.getByLabel("Checkpoint label").fill("E2E Checkpoint");
+      await page.getByTestId("development-git-panel").getByRole("button", { name: "Save" }).click();
+      await expect(page.getByText(/Saved checkpoint/i)).toBeVisible({ timeout: 15_000 });
+
+      // Mutate and restore checkpoint through T2 Approval UI
+      await fs.writeFile(path.join(projectDir, "README.md"), "# Mutated After Ckpt\n", "utf8");
+      await page.getByTestId("git-checkpoints-list").getByRole("button", { name: "Restore" }).first().click();
+      await expect(page.getByTestId("development-approvals-list")).toBeVisible({ timeout: 15_000 });
+      await page.getByRole("button", { name: "Approve & Run" }).first().click();
+      await expect(page.getByText(/Checkpoint restored cleanly/i)).toBeVisible({ timeout: 20_000 });
+      expect(await fs.readFile(path.join(projectDir, "README.md"), "utf8")).toContain("patched");
+      expect(await fs.readFile(path.join(projectDir, "ckpt-note.txt"), "utf8")).toContain("before-restore-note");
+
+      // 8. Switch to Run Command dock tab & run allowlisted structured command
+      await page.getByRole("button", { name: "Run Command" }).click();
       await page.getByLabel("Executable").selectOption("git");
       await page.getByLabel("Arguments (one per line)").fill("rev-parse\n--is-inside-work-tree");
-      await page.getByRole("button", { name: "Run" }).click();
+      await page.getByRole("button", { name: "Run", exact: true }).click();
       const execOutput = page.getByTestId("development-exec-output");
       await expect(execOutput).toBeVisible({ timeout: 30_000 });
       await expect(execOutput).toContainText("status=");
 
-      // 9. Drive the interactive @xterm/xterm terminal over the ticket-protected browser WebSocket
+      // 9. Switch to Terminal dock tab & drive interactive @xterm/xterm over WS
+      await page.getByRole("button", { name: "Terminal", exact: true }).click();
       const startBtn = page.getByRole("button", { name: "Start Terminal" });
       await startBtn.click();
       await expect(page.getByText("connected", { exact: true })).toBeVisible({ timeout: 30_000 });
 
-      const terminalOutput = page.getByTestId("development-terminal-output");
+      const terminalOutput = page.getByLabel("Interactive terminal");
       await expect(terminalOutput).toBeVisible({ timeout: 10_000 });
       await terminalOutput.click();
       await page.keyboard.type("Write-Output S32_E2E_MARKER");
       await page.keyboard.press("Enter");
       await expect(terminalOutput).toContainText("S32_E2E_MARKER", { timeout: 30_000 });
+
+      // P2 #11: Switching bottom dock tabs preserves active PTY xterm scrollback
+      await page.getByRole("button", { name: /Approvals/i }).click();
+      await page.getByRole("button", { name: "Terminal", exact: true }).click();
+      await expect(terminalOutput).toContainText("S32_E2E_MARKER", { timeout: 10_000 });
 
       const overflow = await page.evaluate(
         () => document.documentElement.scrollWidth > document.documentElement.clientWidth
@@ -257,12 +377,13 @@ test.describe("NEXUS Phase 3 Stage 3.2 — Development Studio E2E", () => {
       expect(projBOption).toBeTruthy();
       await activeProjectSwitcher.selectOption(projBOption!);
 
-      await expect(page.getByLabel("File contents")).toHaveCount(0);
+      await expect(page.getByTestId("monaco-code-editor")).toHaveCount(0);
       await expect(page.getByTestId("development-file-meta")).toHaveCount(0);
       await expect(page.getByTestId("development-exec-output")).toHaveCount(0);
       await expect(
         page.getByText("No active project-local Companion binding for this project.")
       ).toBeVisible({ timeout: 15_000 });
+      await page.getByRole("button", { name: "Terminal", exact: true }).click();
       await expect(page.getByRole("button", { name: "Start Terminal" })).toBeVisible({
         timeout: 15_000,
       });

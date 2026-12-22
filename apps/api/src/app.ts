@@ -75,7 +75,11 @@ import { registerMembershipRoutes } from "./membership-routes.js";
 import { CompanionHub } from "./companion-hub.js";
 import { registerCompanionRoutes } from "./companion-routes.js";
 import { registerDevelopmentRoutes } from "./development-routes.js";
-import { registerDevelopmentWebSocket } from "./development-ws.js";
+import {
+  DevelopmentWsSessionRegistry,
+  registerDevelopmentWebSocket,
+  terminateUserTerminalSessionsInWorkspace,
+} from "./development-ws.js";
 import { DevelopmentWsTicketStore } from "./development-ws-tickets.js";
 import {
   assertPlatformAdminAndAudit,
@@ -1330,6 +1334,8 @@ export async function buildApp({
   });
 
   const companionHub = new CompanionHub(db);
+  const developmentWsTickets = new DevelopmentWsTicketStore({ ttlMs: 30_000 });
+  const developmentWsSessions = new DevelopmentWsSessionRegistry();
 
   registerCredentialRoutes(app, intelligenceCtx);
   registerModelsAndRoutingRoutes(app, intelligenceCtx);
@@ -1339,7 +1345,34 @@ export async function buildApp({
     db,
     attachmentStorage: intelligenceCtx.attachmentStorage,
     onMemberRemoved: (workspaceId, targetUserId) => {
+      developmentWsTickets.revokeForWorkspaceUser(workspaceId, targetUserId);
+      developmentWsSessions.revokeForWorkspaceUser(
+        workspaceId,
+        targetUserId,
+        "Workspace membership removed."
+      );
       companionHub.disconnectUserDevicesInWorkspace(workspaceId, targetUserId);
+    },
+    onMemberRoleChanged: (workspaceId, targetUserId, newRole) => {
+      if (newRole === "viewer") {
+        developmentWsTickets.revokeForWorkspaceUser(workspaceId, targetUserId);
+        developmentWsSessions.revokeForWorkspaceUser(
+          workspaceId,
+          targetUserId,
+          "Workspace role demoted to viewer."
+        );
+        companionHub.suspendUserDevicesInWorkspace(
+          workspaceId,
+          targetUserId,
+          "Workspace role demoted to viewer."
+        );
+        void terminateUserTerminalSessionsInWorkspace({
+          db,
+          hub: companionHub,
+          workspaceId,
+          userId: targetUserId,
+        });
+      }
     },
     requireSession,
   });
@@ -1348,17 +1381,18 @@ export async function buildApp({
     requireSession,
     hub: companionHub,
   });
-  const developmentWsTickets = new DevelopmentWsTicketStore({ ttlMs: 30_000 });
   registerDevelopmentRoutes(app, {
     db,
     requireSession,
     hub: companionHub,
     wsTickets: developmentWsTickets,
+    getCipher: intelligenceCtx.getCipher,
   });
   registerDevelopmentWebSocket(app, {
     db,
     hub: companionHub,
     wsTickets: developmentWsTickets,
+    wsSessions: developmentWsSessions,
     allowedOrigins: allowedOriginSet,
   });
   app.addHook("onClose", async () => {

@@ -19,6 +19,7 @@ interface WorkspaceContextValue {
   health: HealthResponse | null;
   selectWorkspace: (workspaceId: string) => Promise<void>;
   selectProject: (projectId: string | null) => void;
+  registerScopeSwitchGuard: (guard: (() => boolean) | null) => void;
   refreshWorkspaceData: () => Promise<void>;
   updateSettings: (
     patch: Partial<Omit<WorkspaceSettingsDto, "workspaceId" | "updatedAt">>
@@ -58,6 +59,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }): 
   const [settings, setSettings] = React.useState<WorkspaceSettingsDto | null>(null);
   const [auditEvents, setAuditEvents] = React.useState<AuditEventDto[]>([]);
   const [health, setHealth] = React.useState<HealthResponse | null>(null);
+  const scopeSwitchGuardRef = React.useRef<(() => boolean) | null>(null);
+
+  const registerScopeSwitchGuard = React.useCallback((guard: (() => boolean) | null) => {
+    scopeSwitchGuardRef.current = guard;
+  }, []);
 
   const loadWorkspaceDetails = React.useCallback(async (workspaceId: string, role?: string) => {
     const auditPromise =
@@ -127,8 +133,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }): 
 
   const selectWorkspace = React.useCallback(
     async (workspaceId: string) => {
+      if (
+        workspaceId !== activeWorkspaceId &&
+        scopeSwitchGuardRef.current &&
+        !scopeSwitchGuardRef.current()
+      ) {
+        return;
+      }
       setError(null);
       setActiveWorkspaceId(workspaceId);
+      setProjects([]);
+      setActiveProjectId(null);
       if (typeof window !== "undefined") {
         window.localStorage.setItem(ACTIVE_WS_KEY, workspaceId);
       }
@@ -143,19 +158,29 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }): 
         setError(err instanceof Error ? err.message : "Failed to load workspace.");
       }
     },
-    [loadWorkspaceDetails, router, workspaces]
+    [activeWorkspaceId, loadWorkspaceDetails, router, workspaces]
   );
 
-  const selectProject = React.useCallback((projectId: string | null) => {
-    setActiveProjectId(projectId);
-    if (typeof window !== "undefined") {
-      if (projectId) {
-        window.localStorage.setItem(ACTIVE_PROJ_KEY, projectId);
-      } else {
-        window.localStorage.removeItem(ACTIVE_PROJ_KEY);
+  const selectProject = React.useCallback(
+    (projectId: string | null) => {
+      if (
+        projectId !== activeProjectId &&
+        scopeSwitchGuardRef.current &&
+        !scopeSwitchGuardRef.current()
+      ) {
+        return;
       }
-    }
-  }, []);
+      setActiveProjectId(projectId);
+      if (typeof window !== "undefined") {
+        if (projectId) {
+          window.localStorage.setItem(ACTIVE_PROJ_KEY, projectId);
+        } else {
+          window.localStorage.removeItem(ACTIVE_PROJ_KEY);
+        }
+      }
+    },
+    [activeProjectId]
+  );
 
   const refreshWorkspaceData = React.useCallback(async () => {
     const meRes = await nexusApi.me();
@@ -206,6 +231,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }): 
         health,
         selectWorkspace,
         selectProject,
+        registerScopeSwitchGuard,
         refreshWorkspaceData,
         updateSettings,
         signOut,

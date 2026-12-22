@@ -1,5 +1,5 @@
 import { createHash, createPublicKey, randomBytes } from "node:crypto";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
@@ -7,6 +7,7 @@ import {
   auditEvents,
   companionDevices,
   companionPairings,
+  humanApprovalRequests,
   projectLocalBindings,
   projects,
   securityAuditEvents,
@@ -519,6 +520,27 @@ export function registerCompanionRoutes(
                 eq(projectLocalBindings.workspaceId, workspaceId),
                 eq(projectLocalBindings.userId, sess.user.id),
                 eq(projectLocalBindings.deviceId, deviceId)
+              )
+            );
+
+          await tx
+            .update(humanApprovalRequests)
+            .set({
+              status: "denied",
+              decisionReason: "Revoked when Companion device was revoked.",
+              decidedAt: new Date(),
+              claimToken: null,
+              replayPayload: null,
+              replayPayloadEnc: null,
+              replayEncryptionVersion: null,
+              replayKeyVersion: null,
+            })
+            .where(
+              and(
+                eq(humanApprovalRequests.workspaceId, workspaceId),
+                eq(humanApprovalRequests.userId, sess.user.id),
+                eq(humanApprovalRequests.deviceId, deviceId),
+                inArray(humanApprovalRequests.status, ["pending", "approved"])
               )
             );
 

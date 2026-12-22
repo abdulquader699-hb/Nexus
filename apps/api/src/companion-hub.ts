@@ -66,11 +66,13 @@ interface PendingChallenge {
 export class CompanionHubError extends Error {
   readonly statusCode: number;
   readonly code: string;
+  readonly preDispatch: boolean;
 
-  constructor(statusCode: number, code: string, message: string) {
+  constructor(statusCode: number, code: string, message: string, preDispatch = false) {
     super(message);
     this.statusCode = statusCode;
     this.code = code;
+    this.preDispatch = preDispatch;
   }
 }
 
@@ -84,6 +86,68 @@ export type CompanionRpcOperation =
       relativePath: string;
       hunks: Array<{ find: string; replace: string }>;
       expectedSha256?: string | null;
+    }
+  | {
+      kind: "create_path";
+      entryKind: "file" | "directory";
+      relativePath: string;
+      content?: string;
+    }
+  | {
+      kind: "rename_path";
+      fromRelativePath: string;
+      toRelativePath: string;
+    }
+  | {
+      kind: "delete_path";
+      relativePath: string;
+      recursive?: boolean;
+    }
+  | {
+      kind: "search_files";
+      query: string;
+      caseSensitive?: boolean;
+      maxResults?: number;
+    }
+  | { kind: "git_status" }
+  | {
+      kind: "git_diff";
+      relativePath: string;
+      mode: "working" | "staged" | "commit" | "checkpoint";
+      commitSha?: string;
+    }
+  | { kind: "git_log"; limit?: number }
+  | { kind: "git_stage"; paths?: string[]; all?: boolean }
+  | { kind: "git_unstage"; paths?: string[]; all?: boolean }
+  | { kind: "git_commit"; message: string; authorName?: string; authorEmail?: string }
+  | { kind: "git_branches" }
+  | { kind: "git_switch"; branch: string; create?: boolean }
+  | { kind: "git_discard"; paths: string[]; includeUntracked?: boolean }
+  | {
+      kind: "git_checkpoint_create";
+      checkpointId: string;
+      label: string;
+      authorName?: string;
+      authorEmail?: string;
+    }
+  | {
+      kind: "git_checkpoint_compare";
+      gitRef: string;
+      commitSha: string;
+      baseHeadSha: string;
+    }
+  | {
+      kind: "git_checkpoint_restore";
+      checkpointId: string;
+      gitRef: string;
+      commitSha: string;
+      baseHeadSha: string;
+      branchName: string;
+      createSafetyCheckpoint: boolean;
+      safetyCheckpointId: string;
+      safetyLabel: string;
+      authorName?: string;
+      authorEmail?: string;
     }
   | {
       kind: "exec_structured";
@@ -600,6 +664,42 @@ export class CompanionHub {
     return closed;
   }
 
+  /**
+   * Aborts active RPCs and closes live sockets when a member is demoted to viewer
+   * without erasing local pairing identity (WS close 4008, non-4003).
+   * In-flight RPCs reject cleanly with VIEWER_EXECUTION_FORBIDDEN so durable approvals
+   * record `ambiguous_disconnect` rather than false cancellation.
+   */
+  suspendUserDevicesInWorkspace(
+    workspaceId: string,
+    userId: string,
+    reason = "Workspace role demoted to viewer."
+  ): number {
+    let closed = 0;
+    for (const sess of [...this.sessionsByDeviceId.values()]) {
+      if (sess.workspaceId === workspaceId && sess.userId === userId) {
+        this.rejectPendingForDevice(
+          sess.deviceId,
+          new CompanionHubError(403, "VIEWER_EXECUTION_FORBIDDEN", reason)
+        );
+        this.sessionsByDeviceId.delete(sess.deviceId);
+        this.emitDeviceEvent(sess.deviceId, {
+          type: "device_offline",
+          reason,
+          revoked: false,
+        });
+        void this.markDeviceTerminalSessionsTerminated(sess.workspaceId, sess.userId, sess.deviceId);
+        try {
+          sess.socket.close(4008, reason);
+        } catch {
+          // ignore close failure
+        }
+        closed += 1;
+      }
+    }
+    return closed;
+  }
+
   async dispatchRpc<T = unknown>(params: {
     deviceId: string;
     workspaceId: string;
@@ -609,6 +709,14 @@ export class CompanionHub {
     executionMode: CompanionExecutionMode;
     toolKey: string;
     operation: CompanionRpcOperation;
+    approval?: {
+      id: string;
+      toolKey: string;
+      riskTier: "T0" | "T1" | "T2" | "T3";
+      argsSha256: string;
+      status: "pending" | "approved" | "executing" | "consumed" | "denied" | "expired";
+      expiresAt: string;
+    } | null;
     timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<T> {
@@ -617,20 +725,22 @@ export class CompanionHub {
       throw new CompanionHubError(
         503,
         "COMPANION_OFFLINE",
-        "Target Companion workstation is not currently connected."
+        "Target Companion workstation is not currently connected.",
+        true
       );
     }
     if (sess.workspaceId !== params.workspaceId || sess.userId !== params.actorUserId) {
       throw new CompanionHubError(
         403,
         "COMPANION_DEVICE_FORBIDDEN",
-        "Paired Companion device does not belong to the requesting user/workspace."
+        "Paired Companion device does not belong to the requesting user/workspace.",
+        true
       );
     }
 
     const requestId = randomUUID();
     const nonce = randomBytes(24).toString("base64url");
-    const timeoutMs = Math.max(1_000, Math.min(params.timeoutMs ?? 30_000, 120_000));
+    const timeoutMs = Math.max(1_000, Math.min(params.timeoutMs ?? 30_000, 615_000));
     const issuedAt = new Date();
     const expiresAt = new Date(issuedAt.getTime() + timeoutMs);
     const argsSha256 = computeCanonicalArgsSha256(params.toolKey, params.operation);
@@ -651,7 +761,7 @@ export class CompanionHub {
       toolKey: params.toolKey,
       argsSha256,
       operation: params.operation,
-      approval: null,
+      approval: params.approval ?? null,
     };
 
     const signatureBase64 = sign(
@@ -662,7 +772,9 @@ export class CompanionHub {
 
     return new Promise<T>((resolvePromise, rejectPromise) => {
       if (params.signal?.aborted) {
-        rejectPromise(new CompanionHubError(499, "REQUEST_CANCELLED", "Request aborted prior to dispatch."));
+        rejectPromise(
+          new CompanionHubError(499, "REQUEST_CANCELLED", "Request aborted prior to dispatch.", true)
+        );
         return;
       }
 
@@ -698,7 +810,21 @@ export class CompanionHub {
         },
       });
 
-      sess.socket.send(JSON.stringify({ ...unsignedEnvelope, signatureBase64 }));
+      try {
+        sess.socket.send(JSON.stringify({ ...unsignedEnvelope, signatureBase64 }));
+      } catch {
+        clearTimeout(timer);
+        this.pendingRpcById.delete(requestId);
+        params.signal?.removeEventListener("abort", onAbort);
+        rejectPromise(
+          new CompanionHubError(
+            503,
+            "COMPANION_OFFLINE",
+            "Failed to send task to Companion workstation socket.",
+            true
+          )
+        );
+      }
     });
   }
 

@@ -2,6 +2,7 @@ import {
   boolean,
   index,
   integer,
+  jsonb,
   pgTable,
   text,
   timestamp,
@@ -115,5 +116,100 @@ export const terminalSessions = pgTable(
   },
   (table) => [
     index("terminal_sessions_ws_user_idx").on(table.workspaceId, table.userId, table.startedAt),
+  ]
+);
+
+export const humanApprovalRequests = pgTable(
+  "human_approval_requests",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    workspaceId: uuid("workspace_id").notNull(),
+    projectId: uuid("project_id").notNull(),
+    userId: text("user_id").notNull(),
+    deviceId: uuid("device_id").notNull(),
+    actionKind: text("action_kind")
+      .$type<
+        | "fs_delete"
+        | "git_discard"
+        | "git_reset"
+        | "git_branch_delete"
+        | "git_switch_discard"
+        | "git_checkpoint_restore"
+        | "structured_exec"
+      >()
+      .notNull(),
+    riskTier: text("risk_tier").$type<"T2" | "T3">().notNull().default("T2"),
+    payloadSha256: text("payload_sha256").notNull(),
+    replayPayload: jsonb("replay_payload").$type<Record<string, unknown> | null>(),
+    replayPayloadEnc: text("replay_payload_enc"),
+    replayEncryptionVersion: integer("replay_encryption_version"),
+    replayKeyVersion: integer("replay_key_version"),
+    summary: text("summary").notNull(),
+    targetLabel: text("target_label").notNull(),
+    status: text("status")
+      .$type<"pending" | "approved" | "executing" | "consumed" | "denied" | "expired">()
+      .notNull()
+      .default("pending"),
+    executionOutcome: text("execution_outcome")
+      .$type<"pending" | "succeeded" | "failed" | "ambiguous_disconnect">()
+      .notNull()
+      .default("pending"),
+    executionError: text("execution_error"),
+    claimToken: text("claim_token"),
+    decisionReason: text("decision_reason"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    decidedAt: timestamp("decided_at", { withTimezone: true }),
+    claimedAt: timestamp("claimed_at", { withTimezone: true }),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("human_approval_requests_ws_proj_user_idx").on(
+      table.workspaceId,
+      table.projectId,
+      table.userId,
+      table.createdAt
+    ),
+  ]
+);
+
+export const gitCheckpoints = pgTable(
+  "git_checkpoints",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    workspaceId: uuid("workspace_id").notNull(),
+    projectId: uuid("project_id").notNull(),
+    userId: text("user_id").notNull(),
+    deviceId: uuid("device_id").notNull(),
+    label: text("label").notNull(),
+    note: text("note"),
+    gitRef: text("git_ref").notNull(),
+    commitSha: text("commit_sha").notNull(),
+    baseHeadSha: text("base_head_sha").notNull(),
+    branchName: text("branch_name").notNull(),
+    checkpointKind: text("checkpoint_kind")
+      .$type<"manual" | "pre_restore_auto">()
+      .notNull()
+      .default("manual"),
+    hasStagedChanges: boolean("has_staged_changes").notNull().default(false),
+    hasUnstagedChanges: boolean("has_unstaged_changes").notNull().default(false),
+    untrackedFileCount: integer("untracked_file_count").notNull().default(0),
+    status: text("status").$type<"active" | "restored" | "deleted">().notNull().default("active"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    restoredAt: timestamp("restored_at", { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex("git_checkpoints_ws_proj_user_ref_uq").on(
+      table.workspaceId,
+      table.projectId,
+      table.userId,
+      table.gitRef
+    ),
+    index("git_checkpoints_ws_proj_user_idx").on(
+      table.workspaceId,
+      table.projectId,
+      table.userId,
+      table.createdAt
+    ),
   ]
 );

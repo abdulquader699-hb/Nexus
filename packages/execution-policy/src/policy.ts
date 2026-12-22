@@ -14,6 +14,7 @@ import { inspectShellCommandGuards, validateStructuredCommand, type StructuredCo
 import {
   checkImmutableSensitivePath,
   evaluateSymlinkContainmentContract,
+  isGitInternalMetadataPath,
   matchesAllowedPathGlobs,
   platformForExecutionMode,
   resolveCanonicalTargetRelativePath,
@@ -22,11 +23,21 @@ import {
 export type PolicyOperationKind =
   | {
       kind: "filesystem";
-      operation: "list_dir" | "read_file" | "search" | "write_file" | "apply_patch" | "delete_file";
+      operation:
+        | "list_dir"
+        | "read_file"
+        | "search"
+        | "write_file"
+        | "apply_patch"
+        | "create_dir"
+        | "rename_path"
+        | "delete_file";
       candidateRelativePath: string;
       rootPath: string;
       resolvedHostRealRoot?: string | null;
       resolvedHostRealTarget?: string | null;
+      destinationRelativePath?: string;
+      resolvedHostRealDestination?: string | null;
       allowRootItself?: boolean;
     }
   | {
@@ -60,7 +71,7 @@ export interface VerifiedApprovalContext {
   toolKey: string;
   riskTier: ExecutionRiskTier;
   argsSha256: string;
-  status: "pending" | "approved" | "denied" | "expired";
+  status: "pending" | "approved" | "executing" | "consumed" | "denied" | "expired";
   expiresAt: string;
 }
 
@@ -111,6 +122,12 @@ export function computeCanonicalArgsSha256(toolKey: string, args: unknown): stri
     .digest("hex");
 }
 
+export function computeApprovalPayloadSha256(actionKind: string, payload: unknown): string {
+  return createHash("sha256")
+    .update(stableCanonicalJson({ actionKind, payload }))
+    .digest("hex");
+}
+
 function classifyBaselineTier(op: PolicyOperationKind): {
   tier: ExecutionRiskTier;
   pathToCheck: string | null;
@@ -120,7 +137,12 @@ function classifyBaselineTier(op: PolicyOperationKind): {
       if (op.operation === "list_dir" || op.operation === "read_file" || op.operation === "search") {
         return { tier: "T0", pathToCheck: op.candidateRelativePath };
       }
-      if (op.operation === "write_file" || op.operation === "apply_patch") {
+      if (
+        op.operation === "write_file" ||
+        op.operation === "apply_patch" ||
+        op.operation === "create_dir" ||
+        op.operation === "rename_path"
+      ) {
         return { tier: "T1", pathToCheck: op.candidateRelativePath };
       }
       return { tier: "T2", pathToCheck: op.candidateRelativePath };
@@ -178,6 +200,7 @@ function checkImmutableLayer(
       };
     }
 
+    const isMutatingFsOp = op.operation !== "read_file" && op.operation !== "list_dir";
     const sensitive = checkImmutableSensitivePath(containment.canonicalRelativePath);
     if (sensitive.blocked) {
       return {
@@ -186,6 +209,17 @@ function checkImmutableLayer(
           outcome: "deny",
           code: sensitive.code,
           reason: sensitive.reason,
+        },
+        canonicalPath: containment.canonicalRelativePath,
+      };
+    }
+    if (isMutatingFsOp && isGitInternalMetadataPath(containment.canonicalRelativePath)) {
+      return {
+        verdict: {
+          layer: "immutable_denylist",
+          outcome: "deny",
+          code: "IMMUTABLE_GIT_METADATA_BLOCKED",
+          reason: "Direct modification of internal .git metadata is immutably prohibited.",
         },
         canonicalPath: containment.canonicalRelativePath,
       };
@@ -219,6 +253,104 @@ function checkImmutableLayer(
           },
           canonicalPath: resolvedRel,
         };
+      }
+      if (isMutatingFsOp && isGitInternalMetadataPath(resolvedRel)) {
+        return {
+          verdict: {
+            layer: "immutable_denylist",
+            outcome: "deny",
+            code: "IMMUTABLE_GIT_METADATA_BLOCKED",
+            reason: "Canonical target resolves inside internal .git metadata, which is immutably prohibited.",
+          },
+          canonicalPath: resolvedRel,
+        };
+      }
+    }
+
+    if (op.destinationRelativePath) {
+      const destContainment = evaluateSymlinkContainmentContract({
+        executionMode: request.executionMode,
+        rootPath: op.rootPath,
+        candidateRelativePath: op.destinationRelativePath,
+        resolvedHostRealRoot: op.resolvedHostRealRoot,
+        resolvedHostRealTarget: op.resolvedHostRealDestination,
+        allowRootItself: false,
+        hostVerificationRequired: request.hostVerificationRequired,
+      });
+      if (!destContainment.allowed || !destContainment.canonicalRelativePath) {
+        return {
+          verdict: {
+            layer: "immutable_denylist",
+            outcome: "deny",
+            code: destContainment.code,
+            reason: destContainment.reason,
+          },
+          canonicalPath: destContainment.canonicalRelativePath,
+        };
+      }
+      const destSensitive = checkImmutableSensitivePath(destContainment.canonicalRelativePath);
+      if (destSensitive.blocked) {
+        return {
+          verdict: {
+            layer: "immutable_denylist",
+            outcome: "deny",
+            code: destSensitive.code,
+            reason: destSensitive.reason,
+          },
+          canonicalPath: destContainment.canonicalRelativePath,
+        };
+      }
+      if (isMutatingFsOp && isGitInternalMetadataPath(destContainment.canonicalRelativePath)) {
+        return {
+          verdict: {
+            layer: "immutable_denylist",
+            outcome: "deny",
+            code: "IMMUTABLE_GIT_METADATA_BLOCKED",
+            reason: "Direct modification of internal .git metadata is immutably prohibited.",
+          },
+          canonicalPath: destContainment.canonicalRelativePath,
+        };
+      }
+      if (op.resolvedHostRealRoot && op.resolvedHostRealDestination) {
+        const destResolvedRel = resolveCanonicalTargetRelativePath(
+          op.resolvedHostRealRoot,
+          op.resolvedHostRealDestination,
+          platformForExecutionMode(request.executionMode)
+        );
+        if (!destResolvedRel) {
+          return {
+            verdict: {
+              layer: "immutable_denylist",
+              outcome: "deny",
+              code: "SYMLINK_OR_JUNCTION_ESCAPE_BLOCKED",
+              reason: "Canonical destination target resolves outside the authorized project root boundary.",
+            },
+            canonicalPath: null,
+          };
+        }
+        const destRealSensitive = checkImmutableSensitivePath(destResolvedRel);
+        if (destRealSensitive.blocked) {
+          return {
+            verdict: {
+              layer: "immutable_denylist",
+              outcome: "deny",
+              code: destRealSensitive.code,
+              reason: destRealSensitive.reason,
+            },
+            canonicalPath: destResolvedRel,
+          };
+        }
+        if (isMutatingFsOp && isGitInternalMetadataPath(destResolvedRel)) {
+          return {
+            verdict: {
+              layer: "immutable_denylist",
+              outcome: "deny",
+              code: "IMMUTABLE_GIT_METADATA_BLOCKED",
+              reason: "Canonical destination target resolves inside internal .git metadata.",
+            },
+            canonicalPath: destResolvedRel,
+          };
+        }
       }
     }
 
@@ -548,7 +680,15 @@ function checkPolicyTierAndApprovalLayer(
         reason: `Approval tier ${approval.riskTier} is insufficient for ${effectiveTier}.`,
       };
     }
-    if (approval.status === "approved") {
+    if (approval.status === "consumed") {
+      return {
+        layer: "policy",
+        outcome: "deny",
+        code: "HUMAN_APPROVAL_ALREADY_CONSUMED",
+        reason: "Approval has already been consumed and cannot be replayed.",
+      };
+    }
+    if (approval.status === "approved" || approval.status === "executing") {
       return {
         layer: "policy",
         outcome: "allow",
